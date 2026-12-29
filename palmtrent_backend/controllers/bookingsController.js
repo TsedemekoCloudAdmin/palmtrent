@@ -5,6 +5,7 @@ const PricingConfig = require('../models/PricingConfig');
 const Booking = require('../models/Booking');
 const Shipment = require('../models/Shipment');
 const User = require('../models/User');
+const CorporateAccount = require('../models/CorporateAccount');
 const { validationResult } = require('express-validator');
 const whatsappController = require('./whatsappController');
 const { recordAudit } = require('../services/auditService');
@@ -1127,6 +1128,14 @@ exports.calculatePricing = async (req, res) => {
         success: false,
         message: 'Pickup and delivery locations are required for pricing calculation'
       });
+    }
+
+    // Invoice bookings are priced on the account's credit terms
+    const paymentMethod = String(bookingData.paymentMethod || '').toLowerCase();
+    if (req.user?.corporateAccount && (paymentMethod === 'corporate' || paymentMethod === 'invoice')) {
+      const account = await CorporateAccount.findById(req.user.corporateAccount).select('paymentTerms');
+      bookingData.corporateAccount = req.user.corporateAccount;
+      bookingData.paymentTerms = account?.paymentTerms;
     }
 
     // Calculate pricing using the service

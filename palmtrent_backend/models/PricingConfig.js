@@ -48,19 +48,20 @@ const pricingConfigSchema = new mongoose.Schema({
       rate: { type: Number, default: 0.15 },        // 15% — same as cash on pickup
       description: { type: String, default: 'Recipient pays driver' }
     },
+    // Credit terms: base rate + configurable surcharge (Net 30 also covers Net 7/15)
     corporateNet30: {
-      rate: { type: Number, default: 0.10 },        // 10%
-      surcharge: { type: Number, default: 0.00 },   // No surcharge for Net 30
-      description: { type: String, default: 'Corporate Net 30 days' }
+      rate: { type: Number, default: 0.12 },        // 12% base
+      surcharge: { type: Number, default: 0.03 },   // +3% surcharge
+      description: { type: String, default: 'Invoice Net 30 days' }
     },
     corporateNet60: {
-      rate: { type: Number, default: 0.10 },        // 10%
-      surcharge: { type: Number, default: 0.02 },   // +2% surcharge
-      description: { type: String, default: 'Corporate Net 60 days' }
+      rate: { type: Number, default: 0.12 },        // 12% base
+      surcharge: { type: Number, default: 0.04 },   // +4% surcharge
+      description: { type: String, default: 'Invoice Net 60 days' }
     },
     corporateNet90: {
-      rate: { type: Number, default: 0.10 },        // 10%
-      surcharge: { type: Number, default: 0.04 },   // +4% surcharge
+      rate: { type: Number, default: 0.12 },        // 12% base
+      surcharge: { type: Number, default: 0.05 },   // +5% surcharge (corporate only)
       description: { type: String, default: 'Corporate Net 90 days' }
     }
   },

@@ -172,6 +172,8 @@ class PricingService {
    * This amount goes to the platform
    */
   async calculatePlatformFee(baseAmount, paymentMethod = 'digital', isCrossBorder = false, config, bookingData = {}) {
+    paymentMethod = paymentMethod || 'digital';
+    const creditTermKey = this.resolveCreditTermKey(paymentMethod, bookingData.paymentTerms);
     const monetizationFees = await monetizationService.calculateShipmentFees(baseAmount, baseAmount, {
       audience: bookingData.corporateAccount || bookingData.userType === 'corporate' ? 'corporate' : 'all',
       paymentMethod,
@@ -179,6 +181,10 @@ class PricingService {
     });
     if (monetizationFees.rule) {
       let rate = monetizationFees.platformFeeRate;
+      // Credit terms carry their surcharge on top of any matched commission rule
+      if (creditTermKey) {
+        rate += config.platformFees[creditTermKey]?.surcharge || 0;
+      }
       if (isCrossBorder) {
         rate += config.crossBorder.platformFeeIncrease || 0;
       }
@@ -192,9 +198,9 @@ class PricingService {
 
     const method = paymentMethod.toLowerCase().replace(/[_-]/g, '');
     let feeConfig;
-    
+
     // Map payment method to config
-    switch (method) {
+    switch (creditTermKey ? creditTermKey.toLowerCase() : method) {
       case 'digital':
       case 'clicknpay':
       case 'openapiafrica':
@@ -258,6 +264,24 @@ class PricingService {
       description: feeConfig.description,
       method: method
     };
+  }
+
+  /**
+   * Map an invoice/corporate payment to its credit-term fee tier.
+   * Returns null for immediate payment methods.
+   */
+  resolveCreditTermKey(paymentMethod, paymentTerms) {
+    const method = String(paymentMethod || '').toLowerCase().replace(/[_-]/g, '');
+    const explicit = { net30: 'corporateNet30', net60: 'corporateNet60', net90: 'corporateNet90' };
+    const fromMethod = explicit[method.replace('corporate', '')];
+    if (fromMethod) return fromMethod;
+    if (method !== 'corporate' && method !== 'invoice') return null;
+
+    const days = Number(String(paymentTerms || '').replace('net_', ''));
+    if (!days) return null; // 'immediate' or unknown terms pay the standard rate
+    if (days > 60) return 'corporateNet90';
+    if (days > 30) return 'corporateNet60';
+    return 'corporateNet30';
   }
 
   /**

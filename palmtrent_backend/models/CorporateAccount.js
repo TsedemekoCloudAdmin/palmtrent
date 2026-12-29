@@ -40,7 +40,7 @@ const corporateAccountSchema = new mongoose.Schema({
   },
   paymentTerms: {
     type: String,
-    enum: ['net_7', 'net_15', 'net_30', 'immediate'],
+    enum: ['net_7', 'net_15', 'net_30', 'net_60', 'net_90', 'immediate'],
     default: 'net_15'
   },
   creditLimit: {
