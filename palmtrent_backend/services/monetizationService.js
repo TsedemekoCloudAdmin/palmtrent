@@ -259,10 +259,16 @@ const PAID_SUBSCRIPTION_STATUSES = ['paid', 'not_required', 'waived'];
 // Commission discount a transporter earns from an active, paid-up plan.
 async function getSubscriptionCommissionDiscount(userId) {
   if (!userId) return 0;
+  // A paid period that has run out no longer earns the plan's reduced rate.
   const subscription = await Subscription.findOne({
     user: userId,
     status: 'active',
-    'payment.status': { $in: PAID_SUBSCRIPTION_STATUSES }
+    'payment.status': { $in: PAID_SUBSCRIPTION_STATUSES },
+    $or: [
+      { currentPeriodEnd: { $exists: false } },
+      { currentPeriodEnd: null },
+      { currentPeriodEnd: { $gte: new Date() } }
+    ]
   }).populate('plan');
   return Math.max(0, Number(subscription?.plan?.commissionAdjustments?.shipmentCommissionDiscount || 0));
 }
@@ -273,6 +279,14 @@ function commissionDiscountAmount(booking, rate) {
   const commission = Number(booking?.pricing?.breakdown?.transporterCommission || 0);
   if (!(rate > 0) || !(gross > 0)) return 0;
   return Math.min(commission, Math.round(gross * rate * 100) / 100);
+}
+
+function getPeriodEnd(start, billingCycle) {
+  const end = new Date(start);
+  if (billingCycle === 'annual') end.setFullYear(end.getFullYear() + 1);
+  else if (billingCycle === 'quarterly') end.setMonth(end.getMonth() + 3);
+  else end.setMonth(end.getMonth() + 1);
+  return end;
 }
 
 async function recordLedgerEntryOnce(match, entry) {
@@ -325,6 +339,7 @@ module.exports = {
   recordLedgerEntryOnce,
   getSubscriptionCommissionDiscount,
   commissionDiscountAmount,
+  getPeriodEnd,
   createPayout,
   createPayoutOnce,
   listMonetizationSummary

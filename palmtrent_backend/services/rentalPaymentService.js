@@ -123,16 +123,28 @@ async function confirmRentalPayment(paymentReference, metadata = {}) {
   const payment = await Payment.findOne({ paymentReference });
   if (!payment) throw new Error('Payment not found');
   if (!payment.rental) throw new Error('Payment is not linked to a rental');
+  if (payment.status === 'refunded') throw new Error('Refunded payments cannot be confirmed again');
 
-  payment.status = 'confirmed';
-  payment.confirmedAt = new Date();
-  payment.metadata = { ...payment.metadata, ...metadata };
-  await payment.save();
+  const wasConfirmed = payment.status === 'confirmed';
+  if (!wasConfirmed) {
+    payment.status = 'confirmed';
+    payment.confirmedAt = new Date();
+    payment.metadata = { ...payment.metadata, ...metadata };
+    await payment.save();
+  }
 
   const rental = await Rental.findById(payment.rental);
   if (!rental) throw new Error('Rental not found');
 
-  rental.status = 'confirmed';
+  // Status checks re-confirm the same payment: once the rental has recorded it,
+  // do nothing (no status rollback from active/completed, no repeat notices).
+  if (wasConfirmed && rental.payment?.rentalPayment?.status === 'paid') {
+    return rental;
+  }
+
+  if (canConfirmRentalPayment(rental)) {
+    rental.status = 'confirmed';
+  }
   rental.payment.rentalPayment.status = 'paid';
   rental.payment.rentalPayment.paidAt = new Date();
   rental.payment.depositPayment.status = 'paid';
@@ -145,7 +157,7 @@ async function confirmRentalPayment(paymentReference, metadata = {}) {
     status: 'held'
   };
   rental.statusHistory.push({
-    status: 'confirmed',
+    status: rental.status,
     notes: 'Rental payment confirmed and funds held for settlement'
   });
   await rental.save();

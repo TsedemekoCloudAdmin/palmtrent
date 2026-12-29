@@ -153,6 +153,17 @@ const initiatePayment = async (req, res) => {
       return notAuthorized(res, 'Only the payer can initiate this payment');
     }
 
+    // A paid, cancelled or failed payment cannot be started again: that would
+    // move a confirmed payment back to "initiated" and charge the payer twice.
+    if (['confirmed', 'cancelled', 'failed', 'refunded'].includes(payment.status)) {
+      return res.status(409).json({
+        success: false,
+        message: payment.status === 'confirmed'
+          ? 'This payment has already been completed'
+          : `This payment is ${payment.status}. Start a new payment instead.`
+      });
+    }
+
     // Update payment status to initiated
     payment.status = 'initiated';
     payment.initiatedAt = new Date();
@@ -431,18 +442,19 @@ exports.handlePaynowWebhook = async (req, res) => {
     }
 
     // Update payment status based on webhook
-    if (status.toLowerCase() === 'paid' && payment.status !== 'confirmed') {
+    const webhookStatus = String(status || '').toLowerCase();
+    if (webhookStatus === 'paid' && payment.status !== 'confirmed') {
       await paymentService.confirmPayment(reference, {
         gatewayReference: paynowreference,
         metadata: { webhookData: req.body }
       });
       console.log('Payment confirmed via webhook:', reference);
-    } else if (status.toLowerCase() === 'cancelled') {
+    } else if (webhookStatus === 'cancelled') {
       await paymentService.updatePaymentStatus(reference, 'cancelled', {
         webhookData: req.body
       });
       console.log('Payment cancelled via webhook:', reference);
-    } else if (status.toLowerCase() === 'disputed') {
+    } else if (webhookStatus === 'disputed') {
       await paymentService.updatePaymentStatus(reference, 'failed', {
         webhookData: req.body
       });
@@ -991,8 +1003,9 @@ exports.handleEcocashAgentWebhook = async (req, res) => {
     }
 
     // Step 3: Verify amount matches (with small tolerance for rounding)
-    const amountDiff = Math.abs(parseFloat(amount) - payment.amount);
-    if (amountDiff > 0.50) {
+    // An overpayment is accepted; any shortfall beyond a cent is not.
+    const receivedAmount = parseFloat(amount);
+    if (!Number.isFinite(receivedAmount) || receivedAmount + 0.01 < Number(payment.amount)) {
       console.error('Amount mismatch:', { expected: payment.amount, received: amount });
       return res.status(400).json({
         success: false,

@@ -18,10 +18,17 @@ const paymentSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Emergency'
   },
+  // Defaulted (not left to pre-save): validation runs before pre('save') hooks,
+  // so a create() without a reference would otherwise fail as "required".
   paymentReference: {
     type: String,
     required: true,
-    unique: true
+    unique: true,
+    default: () => {
+      const timestamp = Date.now().toString(36);
+      const random = Math.random().toString(36).substring(2, 8).toUpperCase();
+      return `PAY-${timestamp}-${random}`;
+    }
   },
   amount: {
     type: Number,

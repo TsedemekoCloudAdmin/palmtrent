@@ -2,6 +2,7 @@ const axios = require('axios');
 const Payment = require('../models/Payment');
 const paymentService = require('./paymentService');
 const { getIntegrationConfig } = require('./integrationSettingsService');
+const { isTerminalPaymentStatus } = require('./paymentStateMachine');
 
 const DEFAULT_BASE_URL = 'https://backendservices.clicknpay.africa:2081';
 
@@ -282,28 +283,47 @@ class OpenApiAfricaService {
       paymentChannel: response.data?.paymentChannel
     });
 
-    const mappedStatus = this.mapStatus(response.data.status);
+    let mappedStatus = this.mapStatus(response.data.status);
     const gatewayMetadata = {
       gatewayReference: response.data.paymentGatewayReference || response.data.openapiGatewayReference,
       metadata: { openApiAfricaStatus: response.data }
     };
 
+    // Never confirm on a short payment: the order is looked up by our
+    // reference, so what the gateway says was paid must cover the amount due.
+    const paidAmount = Number(response.data?.totalPaid);
+    const amountShort = mappedStatus === 'confirmed' &&
+      response.data?.totalPaid !== undefined && response.data?.totalPaid !== null &&
+      (!Number.isFinite(paidAmount) || paidAmount + 0.01 < Number(payment.amount || 0));
+    if (amountShort) {
+      mappedStatus = 'processing';
+      gatewayMetadata.metadata.openApiAfricaAmountMismatch = {
+        expected: Number(payment.amount || 0),
+        received: response.data.totalPaid,
+        checkedAt: new Date()
+      };
+    }
+
+    // A confirmed (or otherwise settled) payment is never moved by a later status.
+    const settled = isTerminalPaymentStatus(payment.status);
+
     if (payment.rental) {
-      if (mappedStatus === 'confirmed' && payment.status !== 'confirmed') {
-        payment.status = 'confirmed';
-        payment.confirmedAt = new Date();
+      if (mappedStatus === 'confirmed' && payment.status !== 'confirmed' && payment.status !== 'refunded') {
+        // Lazy require: rentalPaymentService depends on this service.
+        const rentalPaymentService = require('./rentalPaymentService');
         payment.gatewayReference = gatewayMetadata.gatewayReference || payment.gatewayReference;
         payment.metadata = {
           ...payment.metadata,
           openApiAfricaStatus: response.data
         };
         await payment.save();
-      } else if (['failed', 'cancelled', 'processing'].includes(mappedStatus) && payment.status !== mappedStatus) {
+        await rentalPaymentService.confirmRentalPayment(paymentReference, { source: 'gateway_status_check' });
+      } else if (!settled && ['failed', 'cancelled', 'processing'].includes(mappedStatus) && payment.status !== mappedStatus) {
         payment.status = mappedStatus;
         payment.gatewayReference = gatewayMetadata.gatewayReference || payment.gatewayReference;
         payment.metadata = {
           ...payment.metadata,
-          openApiAfricaStatus: response.data
+          ...gatewayMetadata.metadata
         };
         await payment.save();
       }
@@ -318,12 +338,12 @@ class OpenApiAfricaService {
     if (payment.subscription) {
       if (mappedStatus === 'confirmed' && payment.status !== 'confirmed') {
         await paymentService.confirmPayment(paymentReference, gatewayMetadata);
-      } else if (['failed', 'cancelled', 'processing'].includes(mappedStatus) && payment.status !== mappedStatus) {
+      } else if (!settled && ['failed', 'cancelled', 'processing'].includes(mappedStatus) && payment.status !== mappedStatus) {
         payment.status = mappedStatus;
         payment.gatewayReference = gatewayMetadata.gatewayReference || payment.gatewayReference;
         payment.metadata = {
           ...payment.metadata,
-          openApiAfricaStatus: response.data
+          ...gatewayMetadata.metadata
         };
         await payment.save();
       }
@@ -341,13 +361,9 @@ class OpenApiAfricaService {
         metadata: gatewayMetadata.metadata
       });
     } else if (['failed', 'cancelled'].includes(mappedStatus) && payment.status !== mappedStatus) {
-      await paymentService.updatePaymentStatus(paymentReference, mappedStatus, {
-        openApiAfricaStatus: response.data
-      });
-    } else if (mappedStatus === 'processing' && payment.status === 'initiated') {
-      await paymentService.updatePaymentStatus(paymentReference, 'processing', {
-        openApiAfricaStatus: response.data
-      });
+      await paymentService.updatePaymentStatus(paymentReference, mappedStatus, gatewayMetadata.metadata);
+    } else if (mappedStatus === 'processing' && ['pending', 'initiated'].includes(payment.status)) {
+      await paymentService.updatePaymentStatus(paymentReference, 'processing', gatewayMetadata.metadata);
     }
 
     return {

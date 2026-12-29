@@ -160,8 +160,9 @@ class EcocashOpenApiService {
     const lookupCurrency = lookup.data?.amount?.currency || payment.currency;
     const lookupReference = lookup.data?.ecocashReference;
     const expectedEcocashReference = options.expectedEcocashReference;
+    // An overpayment confirms; a shortfall of more than a cent does not.
     const amountMatches = Number.isFinite(lookupAmount)
-      ? Math.abs(lookupAmount - Number(payment.amount)) <= 0.50
+      ? lookupAmount + 0.01 >= Number(payment.amount)
       : false;
     const currencyMatches = !lookupCurrency || String(lookupCurrency).toUpperCase() === String(payment.currency || 'USD').toUpperCase();
     const referenceMatches = !expectedEcocashReference || lookupReference === expectedEcocashReference;

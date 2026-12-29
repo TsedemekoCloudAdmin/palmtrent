@@ -31,11 +31,13 @@ test('only paid-up active subscriptions earn a commission discount', async () =>
   mockActiveSubscription({ commissionAdjustments: { shipmentCommissionDiscount: 0.05 } });
 
   await expect(monetizationService.getSubscriptionCommissionDiscount('transporter-1')).resolves.toBe(0.05);
-  expect(Subscription.findOne).toHaveBeenCalledWith({
+  expect(Subscription.findOne).toHaveBeenCalledWith(expect.objectContaining({
     user: 'transporter-1',
     status: 'active',
-    'payment.status': { $in: ['paid', 'not_required', 'waived'] }
-  });
+    'payment.status': { $in: ['paid', 'not_required', 'waived'] },
+    // a lapsed period no longer earns the discount
+    $or: expect.arrayContaining([{ currentPeriodEnd: { $gte: expect.any(Date) } }])
+  }));
 });
 
 test('transporters without a plan pay the full commission', async () => {

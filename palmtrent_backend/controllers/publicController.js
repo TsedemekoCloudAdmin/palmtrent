@@ -133,6 +133,27 @@ async function createMySubscription(req, res) {
     const amountDue = Number(plan.price || 0) + joiningFee;
 
     const now = new Date();
+
+    // Choosing the plan you already have, paid and in period, must not reset it
+    // to unpaid (and drop the plan's benefits until paid a second time).
+    const current = await Subscription.findOne({
+      user: req.user._id,
+      status: { $in: ACTIVE_SUBSCRIPTION_STATUSES }
+    }).populate('plan');
+    const currentPlanId = current?.plan?._id || current?.plan;
+    if (
+      current &&
+      String(currentPlanId) === String(plan._id) &&
+      ['paid', 'not_required', 'waived'].includes(current.payment?.status) &&
+      (!current.currentPeriodEnd || new Date(current.currentPeriodEnd) >= now)
+    ) {
+      return res.json({
+        success: true,
+        message: 'You are already subscribed to this plan.',
+        data: current
+      });
+    }
+
     const periodEnd = getPeriodEnd(now, plan.billingCycle);
     const subscriptionData = {
       user: req.user._id,
@@ -223,7 +244,12 @@ async function createSubscriptionPayment(req, res) {
       });
     }
 
-    if (subscription.payment?.status === 'paid') {
+    // Once the paid period has run out the same subscription is renewed: the
+    // joining fee is not charged again, only the plan price.
+    const periodEnded = subscription.currentPeriodEnd && new Date(subscription.currentPeriodEnd) < new Date();
+    const renewal = subscription.payment?.status === 'paid' && Boolean(periodEnded);
+
+    if (subscription.payment?.status === 'paid' && !renewal) {
       return res.json({
         success: true,
         message: 'Subscription payment is already confirmed.',
@@ -263,7 +289,8 @@ async function createSubscriptionPayment(req, res) {
         planCode: subscription.plan?.code,
         planName: subscription.plan?.name,
         subscriptionFee: Number(subscription.amount || 0),
-        joiningFee: amountDue - Number(subscription.amount || 0)
+        joiningFee: amountDue - Number(subscription.amount || 0),
+        renewal
       }
     });
 

@@ -3,6 +3,13 @@ const Escrow = require('../models/Escrow');
 const Payment = require('../models/Payment');
 const Booking = require('../models/Booking');
 const monetizationService = require('./monetizationService');
+const { releaseCorporateCredit } = require('./flowControlService');
+
+const roundMoney = (value) => Math.round(Number(value || 0) * 100) / 100;
+
+// The transporter collected these fares from the customer themselves, so the
+// escrow only tracks the job; paying them out again would pay them twice.
+const CASH_COLLECTED_METHODS = ['cash_on_pickup', 'cash_on_delivery'];
 
 class EscrowService {
 
@@ -326,6 +333,13 @@ class EscrowService {
       throw new Error('Escrow not found');
     }
 
+    // A second refund request must not refund again, and money already
+    // released to the transporter cannot also go back to the shipper.
+    if (escrow.status === 'refunded') return escrow;
+    if (['released', 'partially_refunded'].includes(escrow.status)) {
+      throw new Error(`Cannot refund an escrow that is ${escrow.status}`);
+    }
+
     escrow.status = 'refunded';
     escrow.refundedAt = new Date();
     escrow.refund = {
@@ -335,6 +349,25 @@ class EscrowService {
     };
 
     await escrow.save();
+
+    // A corporate booking reserved credit on its account. When this refund is
+    // what cancels it (dispute ruling, cancel-and-refund), release that credit.
+    // Booking cancellation releases it itself and has already set "cancelled".
+    const bookingBeforeRefund = await Booking.findById(escrow.booking);
+    if (
+      bookingBeforeRefund?.corporateAccount &&
+      bookingBeforeRefund.payment?.method === 'corporate' &&
+      bookingBeforeRefund.status !== 'cancelled'
+    ) {
+      try {
+        await releaseCorporateCredit(
+          bookingBeforeRefund.corporateAccount,
+          bookingBeforeRefund.totalAmount || bookingBeforeRefund.pricing?.totals?.total || 0
+        );
+      } catch (creditError) {
+        console.error(`Corporate credit release failed for escrow ${escrow.escrowReference}:`, creditError);
+      }
+    }
 
     // Update booking status
     await Booking.findByIdAndUpdate(escrow.booking, {
@@ -370,15 +403,29 @@ class EscrowService {
       throw new Error('Escrow not found');
     }
 
+    if (['released', 'refunded', 'partially_refunded'].includes(escrow.status)) {
+      throw new Error(`Cannot partially refund an escrow that is ${escrow.status}`);
+    }
+
+    const amount = Number(escrow.amount || 0);
+    const refund = roundMoney(Math.min(Math.max(0, Number(refundAmount) || 0), amount));
+    const platformFee = Number(escrow.platformFee || 0);
+    const transporterPayout = Number(escrow.transporterPayout || 0);
+
     escrow.status = 'partially_refunded';
     escrow.refund = {
-      amount: refundAmount,
+      amount: refund,
       reason,
       processedAt: new Date()
     };
 
-    // Recalculate transporter payout
-    escrow.transporterPayout = Math.max(0, escrow.amount - escrow.platformFee - refundAmount);
+    // The refund comes out of the transporter's share first, then the platform
+    // fee. The insurer's share (amount - platform - transporter: cargo cover,
+    // Yellow Card) is left alone, so the parts never add up to more than the amount.
+    const fromTransporter = Math.min(transporterPayout, refund);
+    const fromPlatform = Math.min(platformFee, refund - fromTransporter);
+    escrow.transporterPayout = roundMoney(transporterPayout - fromTransporter);
+    escrow.platformFee = roundMoney(platformFee - fromPlatform);
 
     await escrow.save();
 
@@ -390,7 +437,7 @@ class EscrowService {
         user: escrow.shipper,
         direction: 'debit',
         category: 'refund',
-        amount: refundAmount,
+        amount: refund,
         currency: escrow.currency || 'USD',
         status: 'posted',
         metadata: { escrowReference: escrow.escrowReference, reason }
@@ -419,6 +466,12 @@ class EscrowService {
       throw new Error('Grace period has not expired yet');
     }
 
+    // Releasing with nobody to pay would mark the money released while no
+    // payout is ever created for it.
+    if (!escrow.transporter && Number(escrow.transporterPayout || 0) > 0) {
+      throw new Error('Escrow has no transporter assigned to release funds to');
+    }
+
     escrow.releaseConditions.gracePeriodExpired = true;
     escrow.status = 'released';
     escrow.releasedAt = new Date();
@@ -437,6 +490,9 @@ class EscrowService {
 
   async ensureReleasedEscrowPayout(escrow) {
     if (!escrow?.transporter || Number(escrow.transporterPayout || 0) <= 0) {
+      return null;
+    }
+    if (CASH_COLLECTED_METHODS.includes(escrow.paymentMethod)) {
       return null;
     }
 
@@ -476,7 +532,8 @@ class EscrowService {
     const releasedEscrows = await Escrow.find({
       status: 'released',
       transporter: { $exists: true, $ne: null },
-      transporterPayout: { $gt: 0 }
+      transporterPayout: { $gt: 0 },
+      paymentMethod: { $nin: CASH_COLLECTED_METHODS }
     });
     const results = [];
 
@@ -525,6 +582,10 @@ class EscrowService {
       throw new Error('Transporter already assigned. Use cancellation with penalty.');
     }
 
+    if (!['held', 'refunded'].includes(escrow.status)) {
+      throw new Error(`Cannot cancel a booking whose escrow is ${escrow.status}`);
+    }
+
     return this.processRefund(escrow._id, escrow.amount, 'Cancelled before transporter match');
   }
 
@@ -538,18 +599,20 @@ class EscrowService {
       throw new Error('Escrow not found');
     }
 
-    const cancellationFee = escrow.amount * (cancellationFeePercentage / 100);
-    const refundAmount = escrow.amount - cancellationFee;
+    if (['refunded', 'partially_refunded'].includes(escrow.status)) return escrow;
+    if (!['held', 'pending_release'].includes(escrow.status)) {
+      throw new Error(`Cannot cancel a booking whose escrow is ${escrow.status}`);
+    }
 
-    escrow.status = 'partially_refunded';
-    escrow.refundedAt = new Date();
-    escrow.refund = {
-      amount: refundAmount,
-      reason: `Cancelled after match. ${cancellationFeePercentage}% cancellation fee applied.`,
-      processedAt: new Date()
-    };
+    const cancellationFee = roundMoney(escrow.amount * (cancellationFeePercentage / 100));
+    const refundAmount = roundMoney(escrow.amount - cancellationFee);
+    const reason = `Cancelled after match. ${cancellationFeePercentage}% cancellation fee applied.`;
 
-    await escrow.save();
+    // Same money movement as a split ruling: the refund is recorded in the
+    // ledger and taken out of the shares, and what is kept is released rather
+    // than left "partially refunded" with no way to ever pay it out.
+    const refunded = await this.processPartialRefund(escrow._id, refundAmount, reason);
+    refunded.refundedAt = new Date();
 
     // Update booking
     await Booking.findByIdAndUpdate(escrow.booking, {
@@ -557,7 +620,7 @@ class EscrowService {
       status: 'cancelled'
     });
 
-    return escrow;
+    return this.releaseSplitRemainder(refunded);
   }
 
   /**

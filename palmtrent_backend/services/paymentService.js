@@ -36,7 +36,17 @@ class PaymentService {
         throw new Error('Payment amount must be a positive number');
       }
 
-      if (bookingAmount > 0 && Math.abs(requestedAmount - bookingAmount) > 0.01) {
+      // Internal funding methods are created by the server, never chosen by a payer.
+      if (['courier_prepaid', 'freight_allocation'].includes(paymentMethod)) {
+        throw new Error('This payment method cannot be used for a booking payment');
+      }
+
+      // The amount always comes from the server-priced booking, never the client.
+      if (!(bookingAmount > 0)) {
+        throw new Error('This booking has no payable total yet');
+      }
+
+      if (Math.abs(requestedAmount - bookingAmount) > 0.01) {
         throw new Error('Payment amount does not match the booking total');
       }
 
@@ -57,7 +67,7 @@ class PaymentService {
 
       const paymentData = {
         booking: bookingId,
-        amount: bookingAmount > 0 ? bookingAmount : requestedAmount,
+        amount: bookingAmount,
         currency: 'USD',
         paymentMethod,
         gateway,
@@ -265,6 +275,51 @@ class PaymentService {
       throw new Error('Subscription not found for confirmed payment');
     }
 
+    // A payment raised for a cheaper plan (the plan was switched afterwards)
+    // must not unlock the dearer one. Keep it pending for an admin to settle.
+    const pendingJoiningFee = subscription.joiningFee?.status === 'pending'
+      ? Number(subscription.joiningFee.amount || 0)
+      : 0;
+    const amountDue = Number(subscription.amount || 0) + pendingJoiningFee;
+    if (Number(payment.amount || 0) + 0.01 < amountDue) {
+      subscription.metadata = {
+        ...(subscription.metadata || {}),
+        underpaidPayment: {
+          paymentReference: payment.paymentReference,
+          amountPaid: Number(payment.amount || 0),
+          amountDue,
+          at: new Date()
+        }
+      };
+      subscription.markModified?.('metadata');
+      await subscription.save();
+      return;
+    }
+
+    // Each paid payment covers one billing period: a renewal extends from the
+    // end of the current period, a late first payment starts from today.
+    const paidAt = payment.confirmedAt || new Date();
+    if (subscription.metadata?.periodPaymentReference !== payment.paymentReference) {
+      const currentEnd = subscription.currentPeriodEnd ? new Date(subscription.currentPeriodEnd) : null;
+      let periodStart = null;
+      if (payment.metadata?.renewal) {
+        periodStart = currentEnd && currentEnd > paidAt ? currentEnd : paidAt;
+      } else if (!currentEnd || currentEnd < paidAt) {
+        periodStart = paidAt;
+      }
+      if (periodStart) {
+        const periodEnd = monetizationService.getPeriodEnd(periodStart, subscription.billingCycle);
+        subscription.currentPeriodStart = periodStart;
+        subscription.currentPeriodEnd = periodEnd;
+        subscription.nextBillingAt = periodEnd;
+      }
+      subscription.metadata = {
+        ...(subscription.metadata || {}),
+        periodPaymentReference: payment.paymentReference
+      };
+      subscription.markModified?.('metadata');
+    }
+
     subscription.payment = {
       ...(subscription.payment || {}),
       lastPayment: payment._id,
@@ -469,14 +524,23 @@ class PaymentService {
       throw new Error('Payment not found');
     }
 
-    if (payment.status === 'pending' && payment.expiresAt < new Date()) {
+    if (['pending', 'initiated'].includes(payment.status) && payment.expiresAt < new Date()) {
       payment.status = 'cancelled';
       await payment.save();
 
-      // Update booking status
-      await Booking.findByIdAndUpdate(payment.booking, {
-        status: 'cancelled'
-      });
+      // Only a booking still waiting on payment is cancelled: an old unpaid
+      // attempt must not cancel a booking another payment already paid for.
+      if (payment.booking && payment.metadata?.purpose !== 'commission') {
+        await Booking.updateOne(
+          { _id: payment.booking, status: 'pending_payment' },
+          {
+            status: 'cancelled',
+            'cancellation.cancelled': true,
+            'cancellation.reason': 'Payment not received before the deadline',
+            'cancellation.cancelledAt': new Date()
+          }
+        );
+      }
 
       return { expired: true, payment };
     }

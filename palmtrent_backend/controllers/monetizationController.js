@@ -212,7 +212,9 @@ exports.updatePayout = async (req, res) => {
         pending: ['approved', 'processing', 'failed', 'cancelled'],
         approved: ['processing', 'paid', 'failed', 'cancelled'],
         processing: ['paid', 'failed', 'cancelled'],
-        failed: [],
+        // A failed transfer goes back to the recipient's balance to be retried;
+        // otherwise the money they earned would be stuck for good.
+        failed: ['pending', 'cancelled'],
         cancelled: [],
         paid: []
       };
@@ -236,7 +238,25 @@ exports.updatePayout = async (req, res) => {
       updates.approvedAt = new Date();
     }
     if (updates.status === 'paid') updates.paidAt = new Date();
-    const payout = await Payout.findByIdAndUpdate(req.params.id, updates, { new: true, runValidators: true });
+    const update = { $set: updates };
+    if (updates.status === 'pending' && payoutToUpdate.status === 'failed') {
+      // Release the withdrawal reservation so it can be withdrawn again.
+      delete updates.failureReason;
+      update.$unset = {
+        'metadata.withdrawalReference': '',
+        'metadata.withdrawalRequestedAt': '',
+        failureReason: ''
+      };
+    }
+    const payout = await Payout.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true });
+    if (updates.status === 'cancelled' && payoutToUpdate.status !== 'cancelled') {
+      // The payout debit was posted when the payout was created; a cancelled
+      // payout never pays anything, so that entry no longer stands.
+      await PlatformLedger.updateMany(
+        { sourceType: 'payout', sourceId: payout._id, category: 'payout', status: 'posted' },
+        { $set: { status: 'reversed', 'metadata.reversedReason': updates.failureReason } }
+      );
+    }
     if (updates.status === 'paid') {
       await monetizationService.recordLedgerEntryOnce(
         { sourceType: 'payout', sourceId: payout._id, category: 'payout', status: 'posted' },
