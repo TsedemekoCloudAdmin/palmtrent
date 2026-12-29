@@ -8,6 +8,16 @@ const crypto = require('crypto');
 const { recordAudit } = require('../services/auditService');
 const { finalizeUploadedFile } = require('../services/uploadFinalizationService');
 
+const corporateInvoiceService = require('../services/corporateInvoiceService');
+
+const isPalmtrentAdmin = (user) => user?.userType === 'admin';
+
+// Invoice JSON plus what would settle it today (early-payment discount applied).
+const withAmountDue = (invoice) => {
+  const plain = typeof invoice.toObject === 'function' ? invoice.toObject() : { ...invoice };
+  return { ...plain, ...corporateInvoiceService.getAmountDue(invoice) };
+};
+
 const getCorporateAccountForUser = async (userId) => {
   return CorporateAccount.findOne({
     $or: [
@@ -175,8 +185,11 @@ exports.getProfile = async (req, res) => {
 // Update corporate profile
 exports.updateProfile = async (req, res) => {
   try {
-    const updates = req.body;
-    
+    const updates = { ...req.body };
+    // Invoicing terms and billing holds are set by Palmtrent finance only.
+    delete updates.invoicing;
+    delete updates.billingHold;
+
     const corporateAccount = await CorporateAccount.findOneAndUpdate(
       {
         $or: [
@@ -213,29 +226,50 @@ exports.updateProfile = async (req, res) => {
 // Get invoices
 exports.getInvoices = async (req, res) => {
   try {
-    const { startDate, endDate } = req.query;
-    
+    const { startDate, endDate, status } = req.query;
+
     const corporateAccount = await getCorporateAccountForUser(req.user.id);
     if (!corporateAccount) {
       return res.status(404).json({ success: false, message: 'Corporate account not found' });
     }
 
     const query = { corporateAccount: corporateAccount._id };
-    
-    if (startDate && endDate) {
-      query.billingPeriod = {
-        start: { $gte: new Date(startDate) },
-        end: { $lte: new Date(endDate) }
-      };
-    }
 
-    const invoices = await Invoice.find(query)
-      .sort({ createdAt: -1 });
+    if (startDate && endDate) {
+      query['billingPeriod.start'] = { $gte: new Date(startDate) };
+      query['billingPeriod.end'] = { $lte: new Date(endDate) };
+    }
+    if (status) query.status = status;
+
+    const invoices = (await Invoice.find(query)
+      .sort({ createdAt: -1 }))
+      .map(withAmountDue);
+
+    // Credit used by delivered/active bookings not yet on an invoice, what is
+    // owed on issued invoices, and the remaining credit line.
+    const now = new Date();
+    const unpaid = invoices.filter(invoice => ['draft', 'sent', 'overdue'].includes(invoice.status));
+    const invoicedCredit = unpaid.reduce((sum, invoice) => sum + Number(invoice.creditAmount || 0), 0);
+    const pendingPayments = unpaid
+      .filter(invoice => invoice.status !== 'draft')
+      .reduce((sum, invoice) => sum + Number(invoice.amountDue || 0), 0);
+    const balance = Number(corporateAccount.currentBalance || 0);
 
     res.status(200).json({
       success: true,
       count: invoices.length,
-      data: { invoices },
+      data: {
+        invoices,
+        billing: {
+          currentCharges: Math.max(0, Math.round((balance - invoicedCredit) * 100) / 100),
+          pendingPayments: Math.round(pendingPayments * 100) / 100,
+          creditBalance: Math.max(0, Math.round((Number(corporateAccount.creditLimit || 0) - balance) * 100) / 100),
+          nextBillingDate: new Date(now.getFullYear(), now.getMonth() + 1, 1)
+        },
+        billingHold: corporateAccount.billingHold?.active
+          ? { active: true, reason: corporateAccount.billingHold.reason, since: corporateAccount.billingHold.since }
+          : { active: false }
+      },
       invoices
     });
   } catch (error) {
@@ -721,93 +755,76 @@ exports.regenerateApiKey = async (req, res) => {
   }
 };
 
+// Corporate members see their own account's invoices; Palmtrent admins any.
+const findInvoiceForRequest = async (req) => {
+  if (isPalmtrentAdmin(req.user)) {
+    const invoice = await Invoice.findById(req.params.id);
+    if (!invoice) return { invoice: null };
+    return { invoice, corporateAccount: await CorporateAccount.findById(invoice.corporateAccount) };
+  }
+
+  const corporateAccount = await getCorporateAccountForUser(req.user.id);
+  if (!corporateAccount) return { missingAccount: true };
+  const invoice = await Invoice.findOne({ _id: req.params.id, corporateAccount: corporateAccount._id });
+  return { invoice, corporateAccount };
+};
+
 exports.getInvoiceById = async (req, res) => {
   try {
-    const corporateAccount = await getCorporateAccountForUser(req.user.id);
-    if (!corporateAccount) {
+    const { invoice, corporateAccount, missingAccount } = await findInvoiceForRequest(req);
+    if (missingAccount) {
       return res.status(404).json({ success: false, message: 'Corporate account not found' });
     }
-
-    const invoice = await Invoice.findOne({ _id: req.params.id, corporateAccount: corporateAccount._id });
     if (!invoice) {
       return res.status(404).json({ success: false, message: 'Invoice not found' });
     }
 
     if (req.path.endsWith('/download')) {
-      const rows = (invoice.items || []).map(item =>
-        `<tr><td>${item.bookingReference || ''}</td><td>${item.description || ''}</td><td>${item.quantity || 1}</td><td>${item.unitPrice || 0}</td><td>${item.amount || 0}</td></tr>`
-      ).join('');
-      const html = `<!doctype html><html><head><meta charset="utf-8"><title>${invoice.invoiceNumber}</title><style>body{font-family:Arial,sans-serif;padding:32px;color:#111}table{width:100%;border-collapse:collapse;margin-top:24px}td,th{border:1px solid #ddd;padding:8px;text-align:left}.total{text-align:right;font-weight:bold}</style></head><body><h1>Palmtrent Invoice</h1><p><strong>Invoice:</strong> ${invoice.invoiceNumber}</p><p><strong>Status:</strong> ${invoice.status}</p><p><strong>Due:</strong> ${invoice.dueDate ? new Date(invoice.dueDate).toDateString() : 'N/A'}</p><table><thead><tr><th>Booking</th><th>Description</th><th>Qty</th><th>Unit</th><th>Amount</th></tr></thead><tbody>${rows}</tbody></table><p class="total">Subtotal: ${invoice.subtotal || 0} ${invoice.currency}</p><p class="total">Tax: ${invoice.taxAmount || 0} ${invoice.currency}</p><h2 class="total">Total: ${invoice.total || 0} ${invoice.currency}</h2></body></html>`;
+      const html = corporateInvoiceService.renderInvoiceHtml(invoice, corporateAccount);
+      const disposition = req.query.inline ? 'inline' : 'attachment';
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="${invoice.invoiceNumber}.html"`);
+      res.setHeader('Content-Disposition', `${disposition}; filename="${invoice.invoiceNumber}.html"`);
       return res.send(html);
     }
 
-    res.json({ success: true, data: invoice });
+    res.json({ success: true, data: withAmountDue(invoice) });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Error fetching invoice', error: error.message });
   }
 };
 
+// Palmtrent finance raises an off-cycle invoice for a corporate account. It
+// uses the same consolidation as the month-end job, so bookings it bills are
+// never billed again by that job.
 exports.generateInvoice = async (req, res) => {
   try {
-    const corporateAccount = await getCorporateAccountForUser(req.user.id);
+    const corporateAccount = await CorporateAccount.findById(req.body.corporateAccountId);
     if (!corporateAccount) {
       return res.status(404).json({ success: false, message: 'Corporate account not found' });
     }
 
-    const periodStart = req.body.startDate ? new Date(req.body.startDate) : new Date(new Date().getFullYear(), new Date().getMonth(), 1);
-    const periodEnd = req.body.endDate ? new Date(req.body.endDate) : new Date();
+    const now = new Date();
+    const start = req.body.startDate ? new Date(req.body.startDate) : new Date(now.getFullYear(), now.getMonth(), 1);
+    const end = req.body.endDate ? new Date(req.body.endDate) : now;
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start > end) {
+      return res.status(400).json({ success: false, message: 'A valid billing period is required' });
+    }
 
-    const bookings = await Booking.find({
-      corporateAccount: corporateAccount._id,
-      createdAt: { $gte: periodStart, $lte: periodEnd },
-      status: { $nin: ['cancelled'] }
-    }).sort({ createdAt: 1 });
-
-    const items = bookings.map(booking => {
-      const amount = booking.totalAmount || booking.pricing?.totals?.total || 0;
-      return {
-        description: `${booking.origin || booking.route?.pickup?.address || 'Pickup'} to ${booking.destination || booking.route?.delivery?.address || 'Delivery'}`,
-        bookingReference: booking.bookingReference,
-        shipmentId: booking.shipments?.[0]?.toString(),
-        quantity: 1,
-        unitPrice: amount,
-        amount
-      };
-    });
-
-    const subtotal = items.reduce((sum, item) => sum + (item.amount || 0), 0);
-    const taxAmount = Number(req.body.taxAmount || 0);
-    const dueDate = new Date(periodEnd);
-    const days = Number((corporateAccount.paymentTerms || 'net_15').replace('net_', '')) || 15;
-    dueDate.setDate(dueDate.getDate() + days);
-
-    const invoice = await Invoice.create({
-      corporateAccount: corporateAccount._id,
-      billingPeriod: { start: periodStart, end: periodEnd },
-      dueDate,
-      status: req.body.sendNow ? 'sent' : 'draft',
-      sentAt: req.body.sendNow ? new Date() : undefined,
-      items,
-      subtotal,
-      taxAmount,
-      total: subtotal + taxAmount,
-      generatedBy: req.user.id,
+    const result = await corporateInvoiceService.invoiceAccount(corporateAccount, {
+      now,
+      source: 'manual',
+      period: { start, end, cutoff: new Date(end.getTime() + 1) },
+      issue: Boolean(req.body.sendNow),
+      generatedBy: req.user._id || req.user.id,
+      actor: req.user,
       notes: req.body.notes
     });
 
-    await recordAudit({
-      actor: req.user,
-      action: 'corporate.invoice_generated',
-      entityType: 'Invoice',
-      entityId: invoice._id,
-      entityRef: invoice.invoiceNumber,
-      after: { total: invoice.total, status: invoice.status, itemCount: items.length },
-      req
-    });
+    if (result.status === 'empty') {
+      return res.status(400).json({ success: false, message: 'No uninvoiced delivered corporate bookings in this period' });
+    }
 
-    res.status(201).json({ success: true, message: 'Invoice generated', data: invoice });
+    res.status(201).json({ success: true, message: 'Invoice generated', data: withAmountDue(result.invoice) });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Error generating invoice', error: error.message });
   }
@@ -816,15 +833,10 @@ exports.generateInvoice = async (req, res) => {
 exports.updateInvoiceStatus = async (req, res) => {
   try {
     const { status, paymentReference, paymentMethod, amount, notes } = req.body;
-    const corporateAccount = await getCorporateAccountForUser(req.user.id);
-    if (!corporateAccount && req.user.userType !== 'admin') {
+    const { invoice, missingAccount } = await findInvoiceForRequest(req);
+    if (missingAccount) {
       return res.status(404).json({ success: false, message: 'Corporate account not found' });
     }
-
-    const query = { _id: req.params.id };
-    if (corporateAccount) query.corporateAccount = corporateAccount._id;
-
-    const invoice = await Invoice.findOne(query);
     if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
 
     // Settling or cancelling what an account owes is a Palmtrent finance action,
@@ -832,31 +844,80 @@ exports.updateInvoiceStatus = async (req, res) => {
     if (['paid', 'cancelled'].includes(status) && req.user.userType !== 'admin') {
       return res.status(403).json({ success: false, message: 'Only Palmtrent finance can mark invoices paid or cancelled.' });
     }
+    // Moving an overdue invoice back to draft/sent would also dodge the
+    // reminders and booking restriction, so every status change is finance's.
+    if (status && status !== invoice.status && req.user.userType !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Only Palmtrent finance can change invoice status.' });
+    }
     if (status === 'paid' && invoice.status === 'paid') {
       return res.status(409).json({ success: false, message: 'Invoice is already paid.' });
     }
+    if (['paid', 'cancelled'].includes(invoice.status) && status && status !== invoice.status) {
+      return res.status(409).json({ success: false, message: `Invoice is already ${invoice.status}.` });
+    }
 
+    const now = new Date();
     const before = { status: invoice.status, total: invoice.total };
+    const wasDraft = invoice.status === 'draft';
     invoice.status = status || invoice.status;
     if (notes) invoice.notes = notes;
 
-    if (status === 'sent' && !invoice.sentAt) invoice.sentAt = new Date();
+    if (status === 'sent' && wasDraft) {
+      // Terms run from the day the invoice actually goes out.
+      const corporateAccount = await CorporateAccount.findById(invoice.corporateAccount);
+      const settings = corporateInvoiceService.resolveInvoicingSettings(corporateAccount);
+      const termDays = corporateInvoiceService.getPaymentTermDays(corporateAccount?.paymentTerms);
+      invoice.issuedAt = now;
+      invoice.sentAt = now;
+      invoice.dueDate = new Date(now.getTime() + termDays * 24 * 60 * 60 * 1000);
+      if (settings.earlyPaymentDiscountRate > 0 && settings.earlyPaymentDiscountDays > 0) {
+        const deadline = new Date(now.getTime() + settings.earlyPaymentDiscountDays * 24 * 60 * 60 * 1000);
+        invoice.earlyPayment = {
+          rate: settings.earlyPaymentDiscountRate,
+          deadline: deadline > invoice.dueDate ? invoice.dueDate : deadline
+        };
+      }
+      invoice.reminders.push({ kind: 'issued', sentAt: now });
+    }
+    if (status === 'sent' && !invoice.sentAt) invoice.sentAt = now;
+
+    let paidAmount = 0;
     if (status === 'paid') {
-      const paidAmount = Number(amount || invoice.total || 0);
-      invoice.paidAt = new Date();
+      const { amountDue, discountAmount } = corporateInvoiceService.getAmountDue(invoice, now);
+      paidAmount = Number(amount || amountDue || 0);
+      invoice.discountAmount = discountAmount;
+      invoice.amountPaid = paidAmount;
+      invoice.paidAt = now;
       invoice.payments.push({
         amount: paidAmount,
         method: paymentMethod || 'bank_transfer',
         reference: paymentReference,
-        paidAt: new Date()
-      });
-      await CorporateAccount.findByIdAndUpdate(invoice.corporateAccount, {
-        $inc: { currentBalance: -Math.abs(paidAmount) }
+        paidAt: now
       });
     }
-    if (status === 'cancelled') invoice.cancelledAt = new Date();
+    if (status === 'cancelled') invoice.cancelledAt = now;
 
     await invoice.save();
+
+    if (status === 'paid') {
+      // Release the credit the bookings reserved (fees and discounts never
+      // touched currentBalance). Older invoices without creditAmount fall back
+      // to the amount paid, as before.
+      const creditToRelease = invoice.creditAmount ?? paidAmount;
+      await CorporateAccount.findByIdAndUpdate(invoice.corporateAccount, {
+        $inc: { currentBalance: -Math.abs(creditToRelease) }
+      });
+    }
+    if (status === 'cancelled') {
+      await corporateInvoiceService.releaseInvoiceBookings(invoice);
+    }
+    if (['paid', 'cancelled'].includes(status)) {
+      await corporateInvoiceService.refreshBillingHold(invoice.corporateAccount, now);
+    }
+    if (status === 'sent' && wasDraft) {
+      const corporateAccount = await CorporateAccount.findById(invoice.corporateAccount);
+      if (corporateAccount) await corporateInvoiceService.deliverInvoice(invoice, corporateAccount, 'issued');
+    }
 
     await recordAudit({
       actor: req.user,
@@ -865,13 +926,128 @@ exports.updateInvoiceStatus = async (req, res) => {
       entityId: invoice._id,
       entityRef: invoice.invoiceNumber,
       before,
-      after: { status: invoice.status, paymentReference },
+      after: { status: invoice.status, paymentReference, amountPaid: invoice.amountPaid, discountAmount: invoice.discountAmount },
       req
     });
 
-    res.json({ success: true, message: 'Invoice updated', data: invoice });
+    res.json({ success: true, message: 'Invoice updated', data: withAmountDue(invoice) });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Error updating invoice', error: error.message });
+  }
+};
+
+// ---- Palmtrent admin: all corporate invoices and per-account invoicing terms ----
+
+exports.adminListInvoices = async (req, res) => {
+  try {
+    const { status, corporateAccount, search } = req.query;
+    const query = {};
+    if (status && status !== 'all') query.status = status;
+    if (corporateAccount) query.corporateAccount = corporateAccount;
+    if (search) query.invoiceNumber = { $regex: String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+
+    const invoices = await Invoice.find(query)
+      .populate('corporateAccount', 'companyName status paymentTerms billingHold')
+      .sort({ createdAt: -1 })
+      .limit(Math.min(Number(req.query.limit) || 200, 500));
+
+    res.json({ success: true, count: invoices.length, data: invoices.map(withAmountDue) });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Error fetching invoices', error: error.message });
+  }
+};
+
+const accountInvoicingSummary = (account) => ({
+  _id: account._id,
+  companyName: account.companyName,
+  status: account.status,
+  paymentTerms: account.paymentTerms,
+  creditLimit: account.creditLimit,
+  currentBalance: account.currentBalance,
+  billingHold: account.billingHold,
+  invoicing: account.invoicing,
+  effectiveSettings: corporateInvoiceService.resolveInvoicingSettings(account)
+});
+
+exports.adminListAccounts = async (req, res) => {
+  try {
+    const accounts = await CorporateAccount.find({})
+      .select('companyName status paymentTerms creditLimit currentBalance billingHold invoicing')
+      .sort({ companyName: 1 });
+    res.json({
+      success: true,
+      data: accounts.map(accountInvoicingSummary),
+      defaults: corporateInvoiceService.INVOICING_DEFAULTS
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Error fetching corporate accounts', error: error.message });
+  }
+};
+
+exports.adminUpdateAccountInvoicing = async (req, res) => {
+  try {
+    const account = await CorporateAccount.findById(req.params.id);
+    if (!account) return res.status(404).json({ success: false, message: 'Corporate account not found' });
+
+    const before = accountInvoicingSummary(account);
+    const input = req.body.invoicing || {};
+    const { INVOICING_DEFAULTS, RATE_SETTINGS } = corporateInvoiceService;
+
+    for (const key of Object.keys(INVOICING_DEFAULTS)) {
+      if (!(key in input)) continue;
+      const raw = input[key];
+      if (raw === null || raw === '') {
+        account.set(`invoicing.${key}`, undefined);
+        continue;
+      }
+      const value = Number(raw);
+      const isRate = RATE_SETTINGS.includes(key);
+      if (!Number.isFinite(value) || value < 0 || (isRate && value > 1) || (!isRate && !Number.isInteger(value))) {
+        return res.status(400).json({
+          success: false,
+          message: isRate ? `${key} must be a fraction between 0 and 1` : `${key} must be a whole number of days`
+        });
+      }
+      account.set(`invoicing.${key}`, value);
+    }
+    if (typeof input.enabled === 'boolean') account.set('invoicing.enabled', input.enabled);
+
+    if (req.body.paymentTerms !== undefined) account.paymentTerms = req.body.paymentTerms;
+    if (req.body.creditLimit !== undefined) {
+      const creditLimit = Number(req.body.creditLimit);
+      if (!Number.isFinite(creditLimit) || creditLimit < 0) {
+        return res.status(400).json({ success: false, message: 'creditLimit must be a positive number' });
+      }
+      account.creditLimit = creditLimit;
+    }
+
+    await account.save();
+
+    await recordAudit({
+      actor: req.user,
+      action: 'corporate.invoicing_settings_updated',
+      entityType: 'CorporateAccount',
+      entityId: account._id,
+      entityRef: account.companyName,
+      before: { paymentTerms: before.paymentTerms, creditLimit: before.creditLimit, invoicing: before.invoicing },
+      after: { paymentTerms: account.paymentTerms, creditLimit: account.creditLimit, invoicing: account.invoicing },
+      req
+    });
+
+    res.json({ success: true, message: 'Invoicing settings saved', data: accountInvoicingSummary(account) });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Error saving invoicing settings', error: error.message });
+  }
+};
+
+// Runs the same idempotent jobs as the scheduled maintenance tasks.
+exports.adminRunInvoicing = async (req, res) => {
+  try {
+    const invoicing = await corporateInvoiceService.runMonthEndInvoicing();
+    const reminders = await corporateInvoiceService.processInvoiceReminders();
+    res.json({ success: true, data: { invoicing, reminders } });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Error running corporate invoicing', error: error.message });
   }
 };
 

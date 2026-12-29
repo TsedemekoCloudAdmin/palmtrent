@@ -60,6 +60,30 @@ const corporateAccountSchema = new mongoose.Schema({
     enum: ['bank_transfer', 'corporate_credit', 'monthly_invoice'],
     default: 'monthly_invoice'
   },
+  // Per-account invoicing overrides set by Palmtrent finance. Anything left unset
+  // falls back to the platform defaults in services/corporateInvoiceService.js.
+  invoicing: {
+    enabled: { type: Boolean, default: true },
+    taxRate: Number,                     // fraction, e.g. 0.15
+    reminderDaysBeforeDue: Number,
+    lateFeeRatePerMonth: Number,         // fraction of the outstanding amount
+    lateFeeCapRate: Number,              // 0 = no cap
+    restrictAfterDaysOverdue: Number,    // no new bookings
+    suspendAfterDaysOverdue: Number,     // account suspended
+    legalAfterDaysOverdue: Number,       // flagged to Palmtrent for legal action
+    terminationAfterDaysOverdue: Number, // flagged to Palmtrent for contract termination
+    earlyPaymentDiscountRate: Number,
+    earlyPaymentDiscountDays: Number
+  },
+  // Set by the invoice reminder job when an invoice is overdue past the
+  // restriction threshold; cleared once the overdue invoices are settled.
+  billingHold: {
+    active: { type: Boolean, default: false },
+    reason: String,
+    invoice: { type: mongoose.Schema.Types.ObjectId, ref: 'Invoice' },
+    since: Date,
+    suspendedForNonPayment: { type: Boolean, default: false }
+  },
   plan: {
     type: String,
     enum: ['standard', 'premium', 'enterprise'],

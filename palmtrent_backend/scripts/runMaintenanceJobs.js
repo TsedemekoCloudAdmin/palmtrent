@@ -6,6 +6,7 @@ const documentExpiryService = require('../services/documentExpiryService');
 const escrowService = require('../services/escrowService');
 const shipmentMaintenanceService = require('../services/shipmentMaintenanceService');
 const corporateReportService = require('../services/corporateReportService');
+const corporateInvoiceService = require('../services/corporateInvoiceService');
 const ecocashOpenApiService = require('../services/ecocashOpenApiService');
 const paymentReconciliationService = require('../services/paymentReconciliationService');
 const paymentService = require('../services/paymentService');
@@ -15,8 +16,10 @@ const requestedTasks = process.argv
   .slice(2)
   .map(task => task.trim().toLowerCase())
   .filter(Boolean);
-// expire-payments runs last so reconciliation can confirm late payments first
-const defaultTasks = ['escrow', 'payouts', 'documents', 'shipments', 'corporate-reports', 'payments', 'ecocash-agent', 'expire-payments'];
+// expire-payments runs last so reconciliation can confirm late payments first.
+// corporate-invoices bills the previous month once per account (safe to run
+// daily or late); corporate-invoice-reminders handles due and overdue invoices.
+const defaultTasks = ['escrow', 'payouts', 'documents', 'shipments', 'corporate-reports', 'corporate-invoices', 'corporate-invoice-reminders', 'payments', 'ecocash-agent', 'expire-payments'];
 
 const runMaintenanceJobs = async () => {
   if (!process.env.MONGODB_URI) {
@@ -31,6 +34,8 @@ const runMaintenanceJobs = async () => {
     documents: () => documentExpiryService.checkAllDocuments(),
     shipments: () => shipmentMaintenanceService.backfillShipmentBookingLinks(),
     'corporate-reports': () => corporateReportService.processDueSchedules(),
+    'corporate-invoices': () => corporateInvoiceService.runMonthEndInvoicing(),
+    'corporate-invoice-reminders': () => corporateInvoiceService.processInvoiceReminders(),
     payments: () => paymentReconciliationService.reconcileAllPendingPayments(),
     'openapi-payments': () => paymentReconciliationService.reconcilePendingOpenApiPayments(),
     'ecocash-agent': () => ecocashOpenApiService.reconcilePendingCashAgentPayments(),

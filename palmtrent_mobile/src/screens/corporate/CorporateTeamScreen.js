@@ -128,6 +128,9 @@ const CorporateTeamScreen = ({ navigation }) => {
           <MaterialIcons name="arrow-back" size={24} color="#fff" />
         </TouchableOpacity>
         <Text style={styles.headerTitle}>Team Members</Text>
+        <TouchableOpacity onPress={() => navigation.navigate('CorporateInvoices')} style={styles.addButton}>
+          <MaterialIcons name="receipt-long" size={22} color="#fff" />
+        </TouchableOpacity>
         <TouchableOpacity onPress={() => setShowInvite(true)} style={styles.addButton}>
           <MaterialIcons name="person-add" size={22} color="#fff" />
         </TouchableOpacity>

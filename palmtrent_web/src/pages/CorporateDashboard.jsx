@@ -1107,6 +1107,7 @@ const BillingTab = () => {
   const [billingMessage, setBillingMessage] = useState('');
   const [payingSubscription, setPayingSubscription] = useState(false);
   const [selectedInvoice, setSelectedInvoice] = useState(null);
+  const [billingHold, setBillingHold] = useState(null);
   const [paymentMethodForm, setPaymentMethodForm] = useState('monthly_invoice');
 
   useEffect(() => {
@@ -1120,6 +1121,7 @@ const BillingTab = () => {
         ]);
         if (response.success && response.data) {
           setInvoices(response.data.invoices || []);
+          setBillingHold(response.data.billingHold?.active ? response.data.billingHold : null);
           if (response.data.billing) {
             setCurrentBilling(response.data.billing);
           }
@@ -1143,6 +1145,7 @@ const BillingTab = () => {
     ]);
     if (response.success && response.data) {
       setInvoices(response.data.invoices || []);
+      setBillingHold(response.data.billingHold?.active ? response.data.billingHold : null);
       if (response.data.billing) setCurrentBilling(response.data.billing);
     }
     setSubscription(subscriptionResponse.data || null);
@@ -1199,6 +1202,23 @@ const BillingTab = () => {
     }
   };
 
+  // Opens the server-rendered invoice in a new window and prints it.
+  const printInvoice = async (invoice) => {
+    const printWindow = window.open('', '_blank');
+    try {
+      const html = await corporateAPI.getInvoiceHtml(invoice._id || invoice.id);
+      if (!printWindow) throw new Error('Allow pop-ups to print invoices.');
+      printWindow.document.open();
+      printWindow.document.write(html);
+      printWindow.document.close();
+      printWindow.focus();
+      setTimeout(() => printWindow.print(), 300);
+    } catch (error) {
+      if (printWindow) printWindow.close();
+      setBillingMessage(error.message || 'Unable to print invoice.');
+    }
+  };
+
   const viewInvoice = async (invoice) => {
     try {
       const response = await corporateAPI.getInvoiceById(invoice._id || invoice.id);
@@ -1221,6 +1241,11 @@ const BillingTab = () => {
   return (
     <div className="billing-container">
       {billingMessage && <div className="corp-inline-message">{billingMessage}</div>}
+      {billingHold && (
+        <div className="corp-inline-message">
+          <AlertCircle className="icon" /> {billingHold.reason || 'An invoice is overdue. New bookings are paused until it is paid.'}
+        </div>
+      )}
       {selectedInvoice && (
         <div className="corp-detail-panel">
           <div className="corp-detail-panel-header">
@@ -1228,14 +1253,47 @@ const BillingTab = () => {
               <h3>{selectedInvoice.invoiceNumber || selectedInvoice._id}</h3>
               <p>Invoice details</p>
             </div>
-            <button className="btn-secondary" onClick={() => setSelectedInvoice(null)}>Close</button>
+            <div className="corp-section-actions">
+              <button className="btn-secondary" onClick={() => printInvoice(selectedInvoice)}><FileText className="icon" /> Print</button>
+              <button className="btn-secondary" onClick={() => downloadInvoice(selectedInvoice)}><Download className="icon" /> Download</button>
+              <button className="btn-secondary" onClick={() => setSelectedInvoice(null)}>Close</button>
+            </div>
           </div>
           <div className="corp-detail-grid">
             <div><span>Status</span><strong>{selectedInvoice.status}</strong></div>
-            <div><span>Total</span><strong>{selectedInvoice.currency || '$'}{Number(selectedInvoice.total || selectedInvoice.amount || 0).toLocaleString()}</strong></div>
+            <div><span>Total</span><strong>{selectedInvoice.currency || '$'} {Number(selectedInvoice.total || selectedInvoice.amount || 0).toLocaleString()}</strong></div>
+            <div><span>Invoice Date</span><strong>{selectedInvoice.issuedAt || selectedInvoice.createdAt ? new Date(selectedInvoice.issuedAt || selectedInvoice.createdAt).toLocaleDateString() : 'N/A'}</strong></div>
             <div><span>Due Date</span><strong>{selectedInvoice.dueDate ? new Date(selectedInvoice.dueDate).toLocaleDateString() : 'N/A'}</strong></div>
             <div><span>Billing Period</span><strong>{selectedInvoice.billingPeriod?.start ? new Date(selectedInvoice.billingPeriod.start).toLocaleDateString() : 'N/A'} - {selectedInvoice.billingPeriod?.end ? new Date(selectedInvoice.billingPeriod.end).toLocaleDateString() : 'N/A'}</strong></div>
+            {Number(selectedInvoice.lateFee) > 0 && (
+              <div><span>Late Fee</span><strong>{selectedInvoice.currency || '$'} {Number(selectedInvoice.lateFee).toLocaleString()}</strong></div>
+            )}
+            {selectedInvoice.earlyPaymentApplies && !['paid', 'cancelled'].includes(selectedInvoice.status) && (
+              <div>
+                <span>Pay by {new Date(selectedInvoice.earlyPayment.deadline).toLocaleDateString()}</span>
+                <strong>{selectedInvoice.currency || '$'} {Number(selectedInvoice.amountDue).toLocaleString()} ({Math.round(Number(selectedInvoice.earlyPayment.rate) * 100)}% off)</strong>
+              </div>
+            )}
           </div>
+          {(selectedInvoice.items || []).length > 0 && (
+            <div className="corp-table-container">
+              <table className="corp-table">
+                <thead>
+                  <tr><th>Date</th><th>Job ID</th><th>Route</th><th>Amount</th></tr>
+                </thead>
+                <tbody>
+                  {selectedInvoice.items.map((item, index) => (
+                    <tr key={item._id || item.bookingReference || index}>
+                      <td>{item.date ? new Date(item.date).toLocaleDateString() : ''}</td>
+                      <td>{item.bookingReference}</td>
+                      <td>{item.description}</td>
+                      <td className="amount">{Number(item.amount || 0).toLocaleString()}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
       {/* Billing Summary */}
@@ -1308,7 +1366,7 @@ const BillingTab = () => {
         <div className="corp-table-container">
           <table className="corp-table">
             <thead>
-              <tr><th>Invoice #</th><th>Date</th><th>Billing Period</th><th>Amount</th><th>Status</th><th>Actions</th></tr>
+              <tr><th>Invoice #</th><th>Date</th><th>Billing Period</th><th>Amount</th><th>Due Date</th><th>Status</th><th>Actions</th></tr>
             </thead>
             <tbody>
               {invoices.map(invoice => (
@@ -1317,10 +1375,12 @@ const BillingTab = () => {
                   <td>{new Date(invoice.createdAt || invoice.date).toLocaleDateString()}</td>
                   <td>{invoice.period || `${invoice.billingPeriod?.start ? new Date(invoice.billingPeriod.start).toLocaleDateString() : ''} - ${invoice.billingPeriod?.end ? new Date(invoice.billingPeriod.end).toLocaleDateString() : ''}`}</td>
                   <td className="amount">${Number(invoice.total || invoice.amount || 0).toLocaleString()}</td>
+                  <td>{invoice.dueDate ? new Date(invoice.dueDate).toLocaleDateString() : ''}</td>
                   <td><span className={`status-badge status-${invoice.status}`}>{invoice.status}</span></td>
                   <td>
                     <button className="action-btn" onClick={() => downloadInvoice(invoice)} title="Download invoice"><Download className="icon" /></button>
                     <button className="action-btn" onClick={() => viewInvoice(invoice)} title="View invoice"><Eye className="icon" /></button>
+                    <button className="action-btn" onClick={() => printInvoice(invoice)} title="Print invoice"><FileText className="icon" /></button>
                   </td>
                 </tr>
               ))}
