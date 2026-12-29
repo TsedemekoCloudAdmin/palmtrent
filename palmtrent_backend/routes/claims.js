@@ -50,6 +50,7 @@ router.post('/', evidenceUpload.array('evidence', 10), createDispute);
 
 // User routes
 router.get('/me', getMyClaims);
+router.get('/my', getMyClaims);
 router.post('/booking/:bookingId', createClaim);
 
 // Admin routes must be registered before /:claimId

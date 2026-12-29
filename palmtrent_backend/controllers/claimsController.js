@@ -10,6 +10,12 @@ const insurerClaimService = require('../services/insurerClaimService');
 
 // Statuses after which a case no longer holds escrow or blocks a new claim
 const CLOSED_CLAIM_STATUSES = ['closed', 'withdrawn', 'rejected', 'paid', 'insurer_rejected'];
+const CLAIM_DOCUMENT_TYPES = ['photo_damage', 'photo_cargo', 'delivery_receipt', 'police_report', 'invoice', 'waybill', 'driver_statement', 'other'];
+
+function idOf(value) {
+  const id = value?._id || value;
+  return id ? id.toString() : undefined;
+}
 
 // Platform disputes share the InsuranceClaim model but are settled by
 // Palmtrent; everything else is an insurance claim decided by the insurer.
@@ -247,6 +253,7 @@ exports.createDispute = async (req, res) => {
       success: true,
       message: 'Dispute submitted successfully',
       data: {
+        claimId: claim._id,
         claimReference: claim.claimReference,
         status: claim.status,
         documents: uploadedDocuments.length
@@ -379,6 +386,7 @@ exports.createClaim = async (req, res) => {
     res.status(201).json({
       success: true,
       data: {
+        claimId: claim._id,
         claimReference: claim.claimReference,
         status: claim.status,
         message: 'Claim created. Please upload supporting documents to submit.'
@@ -419,10 +427,20 @@ exports.uploadDocument = async (req, res) => {
       });
     }
 
+    // Only the caller's own /uploads/claims files can be attached: attaching a
+    // URL grants claim parties read access to that file.
+    const url = ownClaimUploadPath(documentUrl, userId);
+    if (!url) {
+      return res.status(400).json({
+        success: false,
+        message: 'Upload the file to /uploads/claims first, then attach the returned path'
+      });
+    }
+
     claim.documents.push({
-      type: documentType,
-      name: documentName,
-      url: documentUrl,
+      type: CLAIM_DOCUMENT_TYPES.includes(documentType) ? documentType : 'other',
+      name: String(documentName || url.split('/').pop()).slice(0, 200),
+      url,
       uploadedAt: new Date()
     });
 
@@ -430,10 +448,12 @@ exports.uploadDocument = async (req, res) => {
 
     await claim.save();
 
+    const view = toPartyView(claim, userId);
     res.json({
       success: true,
       data: {
-        documents: claim.documents
+        status: view.status,
+        documents: view.documents
       },
       message: 'Document uploaded successfully'
     });
@@ -545,11 +565,12 @@ exports.getClaim = async (req, res) => {
     }
 
     // Check access
-    const isClaimant = claim.claimant.user._id.toString() === userId;
+    const isClaimant = idOf(claim.claimant?.user) === userId;
+    const isRespondent = idOf(claim.respondent?.user) === userId;
     const isAdmin = req.user.userType === 'admin';
-    const isBookingParty = canAccessBooking(claim.booking, userId);
+    const isBookingParty = Boolean(claim.booking) && canAccessBooking(claim.booking, userId);
 
-    if (!isClaimant && !isAdmin && !isBookingParty) {
+    if (!isClaimant && !isRespondent && !isAdmin && !isBookingParty) {
       return res.status(403).json({
         success: false,
         message: 'Not authorized to view this claim'
@@ -558,7 +579,7 @@ exports.getClaim = async (req, res) => {
 
     res.json({
       success: true,
-      data: isAdmin ? claim : toPartyView(claim)
+      data: isAdmin ? claim : toPartyView(claim, userId)
     });
 
   } catch (error) {
@@ -574,31 +595,37 @@ exports.getClaim = async (req, res) => {
 exports.getMyClaims = async (req, res) => {
   try {
     const userId = req.user.id;
-    const { status, page = 1, limit = 10 } = req.query;
+    const { status, type, role } = req.query;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 10));
 
-    const query = {
-      $or: [
-        { 'claimant.user': userId },
-        { 'respondent.user': userId }
-      ]
-    };
-    if (status) query.status = status;
+    // Claims the user filed and cases filed against them (respondent)
+    const parties = role === 'claimant'
+      ? [{ 'claimant.user': userId }]
+      : role === 'respondent'
+        ? [{ 'respondent.user': userId }]
+        : [{ 'claimant.user': userId }, { 'respondent.user': userId }];
+    const query = { $or: parties };
+    if (status) query.status = String(status);
+    if (type === 'dispute') query['metadata.caseType'] = 'platform_dispute';
+    if (type === 'insurance') query['metadata.caseType'] = { $ne: 'platform_dispute' };
 
     const claims = await InsuranceClaim.find(query)
+      .select('-insurer.package')
       .populate('booking', 'bookingReference')
-      .sort({ createdAt: -1 })
+      .sort({ updatedAt: -1 })
       .skip((page - 1) * limit)
-      .limit(parseInt(limit));
+      .limit(limit);
 
     const total = await InsuranceClaim.countDocuments(query);
 
     res.json({
       success: true,
       data: {
-        claims: claims.map(toPartyView),
+        claims: claims.map(claim => toPartyView(claim, userId)),
         pagination: {
-          page: parseInt(page),
-          limit: parseInt(limit),
+          page,
+          limit,
           total,
           pages: Math.ceil(total / limit)
         }
@@ -641,10 +668,34 @@ exports.addCommunication = async (req, res) => {
       });
     }
 
+    const text = String(message || '').trim();
+    const files = (Array.isArray(attachments) ? attachments : []).slice(0, 10).map(file => ({
+      name: String(file?.name || '').slice(0, 200),
+      url: isAdmin ? file?.url : ownClaimUploadPath(file?.url, userId)
+    }));
+    if (files.some(file => !file.url)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Attachments must be files you uploaded to /uploads/claims'
+      });
+    }
+    if (!text && !files.length) {
+      return res.status(400).json({
+        success: false,
+        message: 'Write a message or attach a file'
+      });
+    }
+    if (text.length > 4000) {
+      return res.status(400).json({
+        success: false,
+        message: 'Messages are limited to 4000 characters'
+      });
+    }
+
     claim.communication.push({
       from: isAdmin ? 'platform' : isRespondent ? 'respondent' : 'claimant',
-      message,
-      attachments: attachments || [],
+      message: text,
+      attachments: files.map(file => ({ ...file, name: file.name || file.url.split('/').pop() })),
       sentAt: new Date()
     });
 
@@ -654,6 +705,7 @@ exports.addCommunication = async (req, res) => {
 
     res.json({
       success: true,
+      data: { status: claim.status },
       message: 'Message sent successfully'
     });
 
@@ -910,17 +962,111 @@ function markAdditionalInfoReceived(claim) {
   claim.timeline.additionalInfoReceivedAt = new Date();
 }
 
-// Hides the insurer package (evidence links, counterparty details) and
-// delivery logs from claim parties; admins see the full record.
-function toPartyView(claim) {
+// Uploaded files are named `${userId}-...`, so ownership is read from the name.
+function isOwnUpload(url, userId) {
+  if (!url || !userId) return false;
+  const filename = String(url).split(/[?#]/)[0].split('/').pop();
+  return filename.startsWith(`${userId}-`);
+}
+
+// Accepts an /uploads/claims URL or path the caller uploaded and returns the
+// canonical download path (what the upload access check matches), else null.
+function ownClaimUploadPath(url, userId) {
+  const match = /\/uploads\/claims\/([^/?#]+)(?:[?#].*)?$/.exec(String(url || ''));
+  if (!match || !isOwnUpload(match[1], userId)) return null;
+  return `/api/v1/uploads/claims/${match[1]}`;
+}
+
+function publicParty(party) {
+  if (!party) return party;
+  return { user: idOf(party.user), name: party.name || party.user?.name, role: party.role };
+}
+
+function stripStaff(entry, ...fields) {
+  if (!entry) return entry;
+  const copy = { ...entry };
+  fields.forEach(field => delete copy[field]);
+  return copy;
+}
+
+// Party-facing view. Everyone loses the insurer package, delivery log, staff
+// ids, escrow internals and the other party's contact details. Each party sees
+// Palmtrent's messages and its own; messages and evidence between the parties
+// are relayed by the dispute desk, never shown directly. Respondents (and other
+// booking parties) see the allegation, status, timeline and outcome, but not the
+// claimant's evidence, review notes, assessment or desired outcome.
+// Admins get the full record from getClaim instead.
+function toPartyView(claim, viewerId) {
   const data = typeof claim?.toObject === 'function' ? claim.toObject() : { ...claim };
+  const viewer = viewerId ? String(viewerId) : idOf(data.claimant?.user);
+  const viewerIsClaimant = idOf(data.claimant?.user) === viewer;
+  const caseType = data.metadata?.caseType === 'platform_dispute' ? 'platform_dispute' : 'insurance_claim';
+  const metadata = data.metadata || {};
+
   if (data.insurer) {
     const { package: ignoredPackage, submissions, ...insurer } = data.insurer;
     data.insurer = {
       ...insurer,
+      decision: stripStaff(insurer.decision, 'recordedBy', 'notes'),
+      payment: stripStaff(insurer.payment, 'recordedBy'),
       submissionCount: (submissions || []).filter(entry => entry.status === 'sent').length
     };
   }
+
+  data.claimant = publicParty(data.claimant);
+  data.respondent = publicParty(data.respondent);
+  data.settlement = stripStaff(data.settlement, 'paidBy');
+  data.rejection = stripStaff(data.rejection, 'rejectedBy');
+  data.review = stripStaff(data.review, 'reviewedBy');
+  data.assessment = stripStaff(data.assessment, 'assessor');
+  data.statusHistory = (data.statusHistory || []).map(entry => ({
+    _id: entry._id,
+    status: entry.status,
+    changedAt: entry.changedAt,
+    ...(viewerIsClaimant && entry.notes ? { notes: entry.notes } : {})
+  }));
+  data.metadata = {
+    caseType,
+    category: metadata.category,
+    ...(viewerIsClaimant && metadata.desiredOutcome ? { desiredOutcome: metadata.desiredOutcome } : {}),
+    ...(metadata.escrowHold ? { escrowHold: { status: metadata.escrowHold.status, heldAt: metadata.escrowHold.heldAt } } : {}),
+    ...(metadata.escrowResolution ? {
+      escrowResolution: {
+        resolvedInFavorOf: metadata.escrowResolution.resolvedInFavorOf,
+        splitPercentage: metadata.escrowResolution.splitPercentage,
+        resolution: metadata.escrowResolution.resolution,
+        resolvedAt: metadata.escrowResolution.resolvedAt
+      }
+    } : {})
+  };
+
+  const ownSide = viewerIsClaimant ? ['claimant', 'provider'] : ['respondent'];
+  data.communication = (data.communication || [])
+    .filter(entry => entry.from === 'platform' || ownSide.includes(entry.from));
+
+  const otherParty = viewerIsClaimant ? idOf(data.respondent?.user) : null;
+  const documents = data.documents || [];
+  const visibleDocuments = viewerIsClaimant
+    ? documents.filter(doc => !otherParty || !isOwnUpload(doc.url, otherParty))
+    : documents.filter(doc => isOwnUpload(doc.url, viewer));
+  data.documents = visibleDocuments.map(doc => stripStaff(doc, 'storageKey', 'storageProvider'));
+  data.hiddenDocumentCount = documents.length - visibleDocuments.length;
+
+  if (!viewerIsClaimant) {
+    delete data.review;
+    delete data.assessment;
+    delete data.appeal;
+    delete data.sla;
+    data.policy = data.policy && { providerName: data.policy.providerName, coverageType: data.policy.coverageType };
+    data.rejection = data.rejection && { reason: data.rejection.reason, rejectedAt: data.rejection.rejectedAt };
+    if (data.incident) {
+      const { location, policeReportNumber, reportedToPolice, ...incident } = data.incident;
+      data.incident = incident;
+    }
+  }
+
+  data.caseType = caseType;
+  data.viewerRole = viewerIsClaimant ? 'claimant' : 'respondent';
   return data;
 }
 
@@ -1183,6 +1329,7 @@ exports.submitInsuranceClaimToInsurer = submitInsuranceClaimToInsurer;
 exports.recordInsurerDecision = recordInsurerDecision;
 exports.recordInsurerPayment = recordInsurerPayment;
 exports.releaseInsuranceEscrowHold = releaseInsuranceEscrowHold;
+exports.toPartyView = toPartyView;
 
 function insuranceAdminHandler(work, failureMessage) {
   return async (req, res) => {

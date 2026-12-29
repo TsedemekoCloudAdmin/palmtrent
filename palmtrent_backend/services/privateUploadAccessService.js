@@ -3,7 +3,7 @@ const InsuranceClaim = require('../models/InsuranceClaim');
 const Shipment = require('../models/Shipment');
 const podService = require('./podService');
 const {
-  canReadBooking,
+  isAdmin,
   isUploadOwnedByUser
 } = require('./resourceAccessService');
 
@@ -58,9 +58,11 @@ const canReadClaimUpload = async (user, filename) => {
     'documents.url': { $in: urlVariants('claims', filename) }
   }).populate('booking');
 
+  // Claim evidence is private to the claimant (uploaders are allowed earlier) and
+  // Palmtrent staff; the other booking party sees only what the claims desk shares
   if (!claim) return false;
-  if (claim.claimant?.user?.toString() === user._id.toString()) return true;
-  return canReadBooking(user, claim.booking);
+  if (isAdmin(user)) return true;
+  return claim.claimant?.user?.toString() === user._id.toString();
 };
 
 const canReadBookingDocument = async (user, filename) => {
