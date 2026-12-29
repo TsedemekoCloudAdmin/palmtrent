@@ -173,7 +173,7 @@ const PickupChecklistScreen = ({ navigation, route }) => {
 
     try {
       // Call the confirm-pickup API endpoint
-      const response = await apiService.post(`/transporter/shipments/${currentShipmentId}/confirm-pickup`, {
+      const response = await apiService.post(`/shipments/${currentShipmentId}/confirm-pickup`, {
         photos: checklist.photos.map(photo => photo.path),
         notes: `Goods inspected and match description. ${checklist.photos.length} photos taken.`,
         signature: checklist.signature.path

@@ -13,6 +13,9 @@ const {
 // The checklist can be (re)submitted any time before the cargo is picked up
 const PRE_TRIP_STATUSES = ['assigned', 'en_route_pickup'];
 
+// The transporter, the assigned driver or an admin operates a shipment
+const { canOperateShipment } = require('./shipmentsController');
+
 function ownsShipment(shipment, userId, userType) {
   return userType === 'admin' ||
     shipment?.transporter?.toString() === userId ||
@@ -35,7 +38,7 @@ exports.getPreTripChecklistStatus = async (req, res) => {
   try {
     const shipment = await Shipment.findById(req.params.shipmentId);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
-    if (!ownsShipment(shipment, req.user.id, req.user.userType)) {
+    if (!(await canOperateShipment(shipment, req.user))) {
       return res.status(403).json({ success: false, message: 'Not authorized for this shipment' });
     }
 
@@ -55,8 +58,8 @@ exports.submitPreTripChecklist = async (req, res) => {
     }
     const shipment = await Shipment.findById(shipmentId);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
-    // Only the assigned transporter signs the vehicle off for the trip
-    if (req.user.userType !== 'admin' && shipment.transporter?.toString() !== req.user.id) {
+    // The transporter or the driver taking the trip signs the vehicle off
+    if (!(await canOperateShipment(shipment, req.user))) {
       return res.status(403).json({ success: false, message: 'Not authorized for this shipment' });
     }
     if (!PRE_TRIP_STATUSES.includes(shipment.status)) {
@@ -138,7 +141,7 @@ exports.reportIncident = async (req, res) => {
   try {
     const { shipmentId, bookingId, vehicleId, driverId, incidentType, severity = 'high', description, location, attachments = [] } = req.body;
     const shipment = shipmentId ? await Shipment.findById(shipmentId) : null;
-    if (shipmentId && !ownsShipment(shipment, req.user.id, req.user.userType)) {
+    if (shipmentId && !(ownsShipment(shipment, req.user.id, req.user.userType) || await canOperateShipment(shipment, req.user))) {
       return res.status(403).json({ success: false, message: 'Not authorized for this shipment' });
     }
 

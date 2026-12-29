@@ -64,7 +64,7 @@ export const DeliveryChecklistScreen = ({ navigation, route, onNavigate }) => {
 
     try {
       // Call the confirm-delivery API endpoint
-      const response = await apiService.post(`/transporter/shipments/${currentShipmentId}/confirm-delivery`, {
+      const response = await apiService.post(`/shipments/${currentShipmentId}/confirm-delivery`, {
         photos: checklist.photos.map(photo => photo.path),
         notes: `Cargo delivered and inspected. ${checklist.photos.length} photos taken. Recipient verified.`,
         signature: checklist.signature.path,

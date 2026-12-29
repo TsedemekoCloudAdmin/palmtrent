@@ -172,6 +172,7 @@ describe('transporterController.confirmPickup', () => {
     return {
       _id: 'shipment-1',
       bookingReference: 'PT-1',
+      transporter: 'transporter-1',
       vehicle: 'vehicle-1',
       status: 'en_route_pickup',
       save: jest.fn().mockResolvedValue(undefined)
@@ -182,7 +183,7 @@ describe('transporterController.confirmPickup', () => {
 
   test('is blocked until a pre-trip checklist is submitted', async () => {
     const shipment = shipmentForPickup();
-    Shipment.findOne.mockResolvedValue(shipment);
+    Shipment.findById.mockResolvedValue(shipment);
     latestReport(null);
     const res = response();
 
@@ -195,7 +196,7 @@ describe('transporterController.confirmPickup', () => {
 
   test('is blocked when the latest checklist failed a critical item', async () => {
     const shipment = shipmentForPickup();
-    Shipment.findOne.mockResolvedValue(shipment);
+    Shipment.findById.mockResolvedValue(shipment);
     latestReport({ vehicle: 'vehicle-1', createdAt: new Date(), preTrip: { passed: false, criticalFailures: ['Brake lights working'] } });
     const res = response();
 
@@ -207,7 +208,7 @@ describe('transporterController.confirmPickup', () => {
   });
 
   test('is blocked when the checklist is stale', async () => {
-    Shipment.findOne.mockResolvedValue(shipmentForPickup());
+    Shipment.findById.mockResolvedValue(shipmentForPickup());
     latestReport({ vehicle: 'vehicle-1', createdAt: new Date(Date.now() - 30 * 60 * 60 * 1000), preTrip: { passed: true } });
     const res = response();
 
@@ -218,7 +219,7 @@ describe('transporterController.confirmPickup', () => {
 
   test('proceeds once a recent passing checklist exists', async () => {
     const shipment = shipmentForPickup();
-    Shipment.findOne.mockResolvedValue(shipment);
+    Shipment.findById.mockResolvedValue(shipment);
     latestReport({ vehicle: 'vehicle-1', createdAt: new Date(), preTrip: { passed: true, criticalFailures: [] } });
     Booking.findOneAndUpdate.mockResolvedValue(null);
     const res = response();
@@ -227,6 +228,15 @@ describe('transporterController.confirmPickup', () => {
 
     expect(res.status).toHaveBeenCalledWith(200);
     expect(shipment.status).toBe('picked_up');
+  });
+
+  test('someone who does not operate the shipment cannot confirm pickup', async () => {
+    Shipment.findById.mockResolvedValue(shipmentForPickup());
+    const res = response();
+
+    await confirmPickup({ ...request, user: { id: 'transporter-2', userType: 'transporter' } }, res);
+
+    expect(res.status).toHaveBeenCalledWith(404);
   });
 });
 

@@ -21,6 +21,7 @@ const {
   getShipmentAnalytics
 } = require('../controllers/shipmentsController');
 const { protect } = require('../middleware/auth');
+const { confirmPickup, confirmDelivery } = require('../controllers/transporterController');
 
 const podDir = path.join(__dirname, '..', 'uploads', 'pod');
 fs.mkdirSync(podDir, { recursive: true });
@@ -69,6 +70,10 @@ router.put('/:id/location', updateLocation);
 
 // PUT /api/v1/shipments/:id/status - Update status (transporter only)
 router.put('/:id/status', updateStatus);
+
+// Pickup and delivery confirmation for the transporter or the assigned driver
+router.post('/:shipmentId/confirm-pickup', confirmPickup);
+router.post('/:shipmentId/confirm-delivery', confirmDelivery);
 
 // PUT /api/v1/shipments/:id/vehicle - Assign/change the vehicle on a shipment
 router.put('/:id/vehicle', assignVehicle);

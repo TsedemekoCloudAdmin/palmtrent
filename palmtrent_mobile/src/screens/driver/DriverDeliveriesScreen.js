@@ -174,6 +174,15 @@ const DriverDeliveriesScreen = () => {
   const advanceStatus = async (shipment) => {
     const action = NEXT_ACTION[shipment.status];
     if (!action) return;
+    // Pickup and delivery need the checklist, photos and signature
+    if (action.next === 'picked_up') {
+      navigation.navigate('PickupChecklist', { shipmentId: shipment._id, job: shipment });
+      return;
+    }
+    if (action.next === 'delivered') {
+      navigation.navigate('DeliveryChecklist', { shipmentId: shipment._id, job: shipment });
+      return;
+    }
     setBusyId(shipment._id);
     try {
       const response = await apiService.updateStatus(shipment._id, action.next, `${action.label} by driver`);

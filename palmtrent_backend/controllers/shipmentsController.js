@@ -399,6 +399,18 @@ exports.updateStatus = async (req, res) => {
       });
     }
 
+    // Pickup and delivery carry evidence (safety checklist, photos, signature,
+    // POD, escrow and cash commission), so they only go through their own endpoints
+    if (status === 'picked_up' || status === 'delivered') {
+      return res.status(409).json({
+        success: false,
+        code: 'CHECKLIST_REQUIRED',
+        message: status === 'picked_up'
+          ? 'Confirm pickup with the pickup checklist (POST /shipments/:id/confirm-pickup).'
+          : 'Confirm delivery with the delivery checklist (POST /shipments/:id/confirm-delivery).'
+      });
+    }
+
     const oldStatus = shipment.status;
     assertShipmentTransition(oldStatus, status);
     shipment.status = status;
@@ -723,3 +735,5 @@ exports.getShipmentAnalytics = async (req, res) => {
     res.status(500).json({ success: false, message: 'Failed to fetch shipment analytics', error: error.message });
   }
 };
+
+exports.canOperateShipment = canOperateShipment;

@@ -44,7 +44,8 @@ export const DeliveryCompletedScreen = ({ navigation, route, onNavigate }) => {
       .catch(() => {});
   }, [bookingId]);
 
-  const commissionDue = commission?.required && commission?.status !== 'paid';
+  // Commission is the transporter's to pay, not an assigned driver's
+  const commissionDue = user?.userType === 'transporter' && commission?.required && commission?.status !== 'paid';
 
   const handleRemitCommission = async () => {
     try {

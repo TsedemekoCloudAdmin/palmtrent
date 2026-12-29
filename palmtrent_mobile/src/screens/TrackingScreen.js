@@ -599,6 +599,11 @@ const TrackingScreen = ({ navigation, onNavigate, route }) => {
   // Transporter advances the shipment through its lifecycle (e.g. "Mark Picked Up").
   const advanceShipmentStatus = async (nextStatus, label) => {
     if (!jobDetails?.shipmentId) return;
+    // Pickup needs the safety checklist, photos and signature
+    if (nextStatus === 'picked_up') {
+      navigateTo('PickupChecklist', { shipmentId: jobDetails.shipmentId, job: jobDetails });
+      return;
+    }
     try {
       const response = await apiService.updateStatus(jobDetails.shipmentId, nextStatus, `${label} by transporter`);
       if (response.success) {

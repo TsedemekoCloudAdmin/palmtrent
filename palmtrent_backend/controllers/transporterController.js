@@ -27,6 +27,7 @@ const {
   isPaymentConfirmed
 } = require('../services/flowControlService');
 const { claimBookingForTransporter } = require('../services/jobClaimService');
+const { canOperateShipment } = require('./shipmentsController');
 const {
   isCashCollectionBooking,
   broadcastablePaymentQuery,
@@ -1122,14 +1123,11 @@ exports.confirmPickup = async (req, res) => {
   try {
     const { shipmentId } = req.params;
     const { photos, notes, signature } = req.body;
-    const transporterId = req.user.id;
 
-    const shipment = await Shipment.findOne({
-      _id: shipmentId,
-      transporter: transporterId
-    });
+    // The transporter or the driver assigned to the shipment can confirm pickup
+    const shipment = await Shipment.findById(shipmentId);
 
-    if (!shipment) {
+    if (!shipment || !(await canOperateShipment(shipment, req.user))) {
       return res.status(404).json({
         success: false,
         message: 'Shipment not found'
@@ -1378,19 +1376,18 @@ exports.confirmDelivery = async (req, res) => {
   try {
     const { shipmentId } = req.params;
     const { photos, notes, signature, receiverName, receiverPhone } = req.body;
-    const transporterId = req.user.id;
 
-    const shipment = await Shipment.findOne({
-      _id: shipmentId,
-      transporter: transporterId
-    }).populate('booking');
+    // The transporter or the driver assigned to the shipment can confirm delivery;
+    // commission and payouts always belong to the transporter
+    const shipment = await Shipment.findById(shipmentId).populate('booking');
 
-    if (!shipment) {
+    if (!shipment || !(await canOperateShipment(shipment, req.user))) {
       return res.status(404).json({
         success: false,
         message: 'Shipment not found'
       });
     }
+    const transporterId = String(shipment.transporter);
 
     const evidence = validateShipmentEvidence({
       photos,
