@@ -11,7 +11,10 @@ const notificationService = require('../services/notificationService');
 const {
   assertBookingTransition,
   assertTransporterEligible,
-  isPaymentConfirmed
+  isPaymentConfirmed,
+  assertVehicleAssignable,
+  findAssignableVehicle,
+  assertLicenceCoversVehicles
 } = require('../services/flowControlService');
 const { claimBookingForTransporter } = require('../services/jobClaimService');
 const { isCashCollectionBooking } = require('../services/cashCommissionService');
@@ -321,8 +324,14 @@ exports.acceptJob = async (req, res) => {
       });
     }
 
-    await assertTransporterEligible(transporterId);
+    const transporter = await assertTransporterEligible(transporterId);
     assertBookingTransition(booking.status, 'transporter_assigned');
+
+    // Every job needs an approved, compliant vehicle the licence covers
+    const vehicle = req.body?.vehicleId
+      ? await assertVehicleAssignable(req.body.vehicleId, transporterId)
+      : await findAssignableVehicle(transporterId);
+    await assertLicenceCoversVehicles(transporter, [vehicle]);
 
     // Assign transporter to booking (atomic, so only one transporter can win the job)
     await claimBookingForTransporter(booking, transporterId, { matchedAt: new Date() });
@@ -345,7 +354,8 @@ exports.acceptJob = async (req, res) => {
         booking: booking._id,
         shipper: booking.shipper || booking.user,
         transporter: transporterId,
-        vehicle: vehicleRow?.vehicle,
+        vehicle: vehicleRow?.vehicle || vehicle._id,
+        assignedDriver: vehicleRow?.vehicle ? undefined : vehicle.assignedDriver,
         status: 'assigned',
         cargoDetails: vehicleRow ? {
           type: booking.cargoDetails?.type || vehicleRow.vehicleType || 'cargo',

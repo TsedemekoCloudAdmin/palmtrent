@@ -14,7 +14,17 @@ const distanceService = require('../services/distanceService');
 const Shipment = require('../models/Shipment');
 const matchingService = require('../services/matchingService');
 const notificationService = require('../services/notificationService');
-const { assertTransporterEligible, isPaymentConfirmed, assertBookingTransition } = require('../services/flowControlService');
+const {
+  assertTransporterEligible,
+  isPaymentConfirmed,
+  assertBookingTransition,
+  findAssignableVehicle,
+  assertLicenceCoversVehicles
+} = require('../services/flowControlService');
+const { claimBookingForTransporter } = require('../services/jobClaimService');
+const { isCashCollectionBooking } = require('../services/cashCommissionService');
+const escrowService = require('../services/escrowService');
+const Escrow = require('../models/Escrow');
 const { recordAudit } = require('../services/auditService');
 
 // Conversation states
@@ -970,21 +980,24 @@ async function handleJobAcceptance(from, bookingId, accepted, user) {
           'You cannot accept your own booking. It remains available for other transporters.');
       }
 
-      if (!isPaymentConfirmed(booking)) {
+      // Same rules as accepting in the app: payment (or a cash job), an eligible
+      // transporter, a compliant vehicle their licence covers, and first come wins
+      if (!isCashCollectionBooking(booking) && !isPaymentConfirmed(booking)) {
         return whatsappService.sendTextMessage(from, 'This job is not ready yet because payment has not been confirmed.');
       }
-      await assertTransporterEligible(user._id);
+      const transporter = await assertTransporterEligible(user._id);
       assertBookingTransition(booking.status, 'transporter_assigned');
-      booking.transporter = user._id;
-      booking.status = 'transporter_assigned';
-      booking.matchedAt = new Date();
-      await booking.save();
+      const vehicle = await findAssignableVehicle(user._id);
+      await assertLicenceCoversVehicles(transporter, [vehicle]);
+      await claimBookingForTransporter(booking, user._id, { matchedAt: new Date() });
 
       const shipment = await Shipment.create({
         bookingReference: booking.bookingReference,
         booking: booking._id,
         shipper: booking.user,
         transporter: user._id,
+        vehicle: vehicle._id,
+        assignedDriver: vehicle.assignedDriver,
         status: 'assigned',
         cargoDetails: booking.cargoDetails,
         route: booking.route,
@@ -1007,6 +1020,15 @@ async function handleJobAcceptance(from, bookingId, accepted, user) {
 
       booking.shipments = [...(booking.shipments || []), shipment._id];
       await booking.save();
+
+      // The escrow needs its transporter for the payout (and any plan discount)
+      try {
+        const escrow = await Escrow.findOne({ booking: booking._id });
+        if (escrow) await escrowService.assignTransporter(escrow._id, user._id);
+      } catch (escrowError) {
+        console.error('Escrow transporter assignment error:', escrowError);
+      }
+
       await matchingService.recordTransporterOfferResponse(user._id, 'accepted');
       await notificationService.notifyTransporterAssigned(booking, user);
 
@@ -1038,8 +1060,9 @@ async function handleJobAcceptance(from, bookingId, accepted, user) {
     }
   } catch (error) {
     console.error('Job acceptance error:', error);
-    return whatsappService.sendTextMessage(from,
-      'Error processing your request. Please try again.');
+    // Rule failures (job taken, overdue commission, no compliant vehicle) say why
+    const reason = error.statusCode && error.statusCode < 500 ? error.message : 'Error processing your request. Please try again.';
+    return whatsappService.sendTextMessage(from, reason);
   }
 }
 

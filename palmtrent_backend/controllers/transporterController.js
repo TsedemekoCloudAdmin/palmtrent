@@ -851,7 +851,7 @@ exports.acceptCourierBatch = async (req, res) => {
       });
     }
 
-    await assertTransporterEligible(transporterId);
+    const transporter = await assertTransporterEligible(transporterId);
 
     // Weight guard: combined parcel weight must fit the carrying vehicle.
     // Vehicle capacity may be stored in tonnes or kg; normalise to kg (parcel
@@ -866,14 +866,16 @@ exports.acceptCourierBatch = async (req, res) => {
     let capacityKg = 0;
     let capacityLabel = '';
     if (vehicleId) {
-      await assertVehicleAssignable(vehicleId, transporterId);
+      const assignable = await assertVehicleAssignable(vehicleId, transporterId);
+      await assertLicenceCoversVehicles(transporter, [assignable]);
       const vehicle = await Vehicle.findOne({ _id: vehicleId, owner: transporterId }).select('capacity assignedDriver');
       assignedDriver = vehicle?.assignedDriver;
       capacityKg = toKg(vehicle?.capacity);
       capacityLabel = 'the selected vehicle';
     } else {
-      // No explicit vehicle chosen — cap against the transporter's largest vehicle,
-      // since no single vehicle could otherwise carry the run.
+      // No explicit vehicle chosen: the run still needs a compliant vehicle the
+      // licence covers; capacity is capped against the largest vehicle.
+      await assertLicenceCoversVehicles(transporter, [await findAssignableVehicle(transporterId)]);
       const myVehicles = await Vehicle.find({ owner: transporterId }).select('capacity');
       capacityKg = myVehicles.reduce((max, v) => Math.max(max, toKg(v.capacity)), 0);
       capacityLabel = 'your largest vehicle';
