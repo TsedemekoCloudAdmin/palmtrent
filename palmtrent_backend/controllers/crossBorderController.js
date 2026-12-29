@@ -693,6 +693,66 @@ exports.reviewBookingDocument = async (req, res) => {
 // @desc    Seed default SADC destinations
 // @route   POST /api/v1/cross-border/seed
 // @access  Private (Admin)
+const DESTINATION_FEE_FIELDS = [
+  'crossBorderSurcharge', 'yellowCardInsurance', 'documentationHandling', 'customsClearanceFee', 'transitPermitFee'
+];
+
+// @desc    List every destination, including inactive ones, for the admin
+// @route   GET /api/v1/cross-border/admin/destinations
+// @access  Admin
+exports.adminListDestinations = async (req, res) => {
+  try {
+    const destinations = await CrossBorderDestination.find()
+      .sort({ countryName: 1 })
+      .select('countryCode countryName flag currency pricing isActive borderPosts.name borderPosts.status updatedAt');
+    res.status(200).json({ success: true, count: destinations.length, data: destinations });
+  } catch (error) {
+    console.error('Error listing destinations:', error);
+    res.status(500).json({ success: false, message: 'Failed to load destinations', error: error.message });
+  }
+};
+
+// @desc    Update a destination's fees (USD) and availability
+// @route   PATCH /api/v1/cross-border/admin/destinations/:countryCode
+// @access  Admin
+exports.adminUpdateDestination = async (req, res) => {
+  try {
+    const destination = await CrossBorderDestination.findOne({ countryCode: String(req.params.countryCode).toUpperCase() });
+    if (!destination) {
+      return res.status(404).json({ success: false, message: 'Destination not found' });
+    }
+
+    const before = { pricing: destination.pricing?.toObject?.() || destination.pricing, isActive: destination.isActive };
+    const pricing = req.body.pricing || {};
+    for (const field of DESTINATION_FEE_FIELDS) {
+      if (pricing[field] === undefined) continue;
+      const value = Number(pricing[field]);
+      if (!Number.isFinite(value) || value < 0) {
+        return res.status(400).json({ success: false, message: `${field} must be a non-negative amount` });
+      }
+      destination.pricing[field] = value;
+    }
+    if (req.body.isActive !== undefined) destination.isActive = Boolean(req.body.isActive);
+
+    await destination.save();
+    await recordAudit({
+      actor: req.user,
+      action: 'cross_border.destination_updated',
+      entityType: 'CrossBorderDestination',
+      entityId: destination._id,
+      entityRef: destination.countryCode,
+      before,
+      after: { pricing: destination.pricing, isActive: destination.isActive },
+      req
+    });
+
+    res.status(200).json({ success: true, message: 'Destination updated', data: destination });
+  } catch (error) {
+    console.error('Error updating destination:', error);
+    res.status(500).json({ success: false, message: 'Failed to update destination', error: error.message });
+  }
+};
+
 exports.seedDestinations = async (req, res) => {
   try {
     const defaultDestinations = [
@@ -870,15 +930,23 @@ exports.seedDestinations = async (req, res) => {
       }
     ];
 
-    // Clear existing and insert new
-    await CrossBorderDestination.deleteMany({});
-    const inserted = await CrossBorderDestination.insertMany(defaultDestinations);
+    // Only add countries that are missing, so fees and border status edited by
+    // admins are never overwritten by a re-seed
+    const results = await Promise.all(defaultDestinations.map(destination =>
+      CrossBorderDestination.updateOne(
+        { countryCode: destination.countryCode },
+        { $setOnInsert: destination },
+        { upsert: true }
+      )
+    ));
+    const added = results.reduce((sum, result) => sum + (result.upsertedCount || 0), 0);
+    const destinations = await CrossBorderDestination.find().sort({ countryName: 1 });
 
     res.status(201).json({
       success: true,
-      message: 'Destinations seeded successfully',
-      count: inserted.length,
-      data: inserted
+      message: added ? `Added ${added} destination(s)` : 'All default destinations already exist',
+      count: added,
+      data: destinations
     });
   } catch (error) {
     console.error('Error seeding destinations:', error);

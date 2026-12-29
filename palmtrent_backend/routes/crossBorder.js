@@ -12,7 +12,9 @@ const {
   uploadBookingDocument,
   getBookingCompliance,
   reviewBookingDocument,
-  seedDestinations
+  seedDestinations,
+  adminListDestinations,
+  adminUpdateDestination
 } = require('../controllers/crossBorderController');
 const { protect, authorize } = require('../middleware/auth');
 
@@ -36,5 +38,7 @@ router.post('/bookings/:bookingId/documents', uploadBookingDocument);
 router.patch('/bookings/:bookingId/documents/:documentId/review', authorize('admin'), reviewBookingDocument);
 router.patch('/border-status/:countryCode/:borderPostName', authorize('admin'), updateBorderStatus);
 router.post('/seed', authorize('admin'), seedDestinations);
+router.get('/admin/destinations', authorize('admin'), adminListDestinations);
+router.patch('/admin/destinations/:countryCode', authorize('admin'), adminUpdateDestination);
 
 module.exports = router;
