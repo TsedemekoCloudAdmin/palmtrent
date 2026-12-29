@@ -6071,6 +6071,20 @@ const CrossBorderDestinationFees = () => {
 
   useEffect(() => { loadDestinations(); }, [loadDestinations]);
 
+  // Adds the default SADC destinations that are missing; never overwrites edited fees
+  const seedDefaults = async () => {
+    try {
+      setSavingCode('seed');
+      const response = await adminAPI.seedCrossBorderDestinations();
+      setMessage(response.message || 'Default destinations added');
+      await loadDestinations();
+    } catch (error) {
+      setMessage(error.message || 'Unable to add default destinations');
+    } finally {
+      setSavingCode(null);
+    }
+  };
+
   const updateDestination = (countryCode, changes) => {
     setDestinations(current => current.map(destination => (
       destination.countryCode === countryCode ? { ...destination, ...changes } : destination
@@ -6102,7 +6116,10 @@ const CrossBorderDestinationFees = () => {
       <h3>Cross-border fees by destination (USD)</h3>
       <p>Charged on cross-border bookings to each country. The border, documentation, customs and transit fees are platform revenue; the Yellow Card premium goes to the insurer.</p>
       {message && <p>{message}</p>}
-      {destinations.length === 0 && !message && <p>No destinations yet. Seed them from Production Setup.</p>}
+      {destinations.length === 0 && <p>No destinations yet.</p>}
+      <button className="btn-secondary" onClick={seedDefaults} disabled={savingCode === 'seed'}>
+        {savingCode === 'seed' ? 'Adding...' : 'Add default destinations'}
+      </button>
       {destinations.map(destination => (
         <div key={destination.countryCode} className="settings-section">
           <h4>{destination.flag} {destination.countryName} ({destination.countryCode})</h4>

@@ -814,6 +814,8 @@ export const adminAPI = {
 
   getCrossBorderDestinations: () => apiFetch('/cross-border/admin/destinations'),
 
+  seedCrossBorderDestinations: () => apiFetch('/cross-border/seed', { method: 'POST' }),
+
   updateCrossBorderDestination: (countryCode, data) => apiFetch(`/cross-border/admin/destinations/${countryCode}`, {
     method: 'PATCH',
     body: JSON.stringify(data),
