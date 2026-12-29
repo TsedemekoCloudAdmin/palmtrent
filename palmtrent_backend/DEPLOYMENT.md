@@ -44,7 +44,7 @@ Upload, routing, and geocoding code paths also fail closed at runtime in product
 2. Run `npm ci`.
 3. Run `npm test -- --runInBand`.
 4. Run `node --check server.js`.
-5. Run seeds once: `node scripts/seedAll.js`.
+5. Run seeds once: `node scripts/seedAll.js`. For bus parcels (courier), also run `node scripts/seedDepots.js` to create the depots.
 6. Configure daily `scripts/backup-mongo.ps1`.
 7. Configure maintenance jobs:
    - Run `npm run jobs:maintenance -- escrow` frequently enough to release eligible escrow payouts after their grace period.

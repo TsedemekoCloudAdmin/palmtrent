@@ -18,8 +18,13 @@ jest.mock('../models/Shipment', () => ({
   findOne: jest.fn()
 }));
 
+jest.mock('../models/CourierShipment', () => ({
+  findOne: jest.fn()
+}));
+
 const Booking = require('../models/Booking');
 const Shipment = require('../models/Shipment');
+const CourierShipment = require('../models/CourierShipment');
 
 function createApp() {
   const app = express();
@@ -102,6 +107,56 @@ describe('tracking routes', () => {
         ])
       })
     }));
+  });
+
+  test('public tracking shows only what the page needs, never prices or contact details', async () => {
+    mockPopulate(Booking, {
+      bookingReference: 'PT-2026-000009',
+      status: 'in_transit',
+      shipper: 'shipper-9',
+      totalAmount: 480,
+      pricing: { totals: { total: 480 } },
+      contact: { phone: '+263771234567' },
+      route: { pickup: { address: 'Harare', contactPhone: '+263771' }, delivery: { address: 'Bulawayo' } },
+      transporter: { _id: 't-1', fullName: 'Trans Porter', phone: '+263779999999', rating: 4.8 }
+    });
+    mockPopulate(Shipment, null);
+
+    const response = await request(createApp(), 'GET', '/tracking/public/PT-2026-000009');
+
+    expect(response.status).toBe(200);
+    expect(response.body.data).toEqual({
+      reference: 'PT-2026-000009',
+      status: 'in_transit',
+      route: { pickup: { address: 'Harare' }, delivery: { address: 'Bulawayo' } },
+      transporter: { fullName: 'Trans Porter', rating: 4.8 },
+      tracking: []
+    });
+  });
+
+  test('public tracking finds bus parcels by their CR- reference without exposing the recipient', async () => {
+    CourierShipment.findOne.mockResolvedValue({
+      reference: 'CR-ABC',
+      status: 'awaiting_collection',
+      deliveryPreference: 'collection',
+      packageCount: 2,
+      originName: 'Harare Central Depot',
+      destinationName: 'Bulawayo Depot',
+      recipient: { name: 'Rita', phone: '+263772' },
+      handover: { idNumber: '63-123456' },
+      statusHistory: [{ status: 'arrived', at: '2026-12-29T10:00:00.000Z', location: 'Bulawayo Depot', note: 'Collected by Rita (ID 63-123456)' }]
+    });
+
+    const response = await request(createApp(), 'GET', '/tracking/public/cr-abc');
+
+    expect(CourierShipment.findOne).toHaveBeenCalledWith({ reference: 'CR-ABC' });
+    expect(response.status).toBe(200);
+    expect(response.body.data).toMatchObject({
+      kind: 'courier',
+      reference: 'CR-ABC',
+      route: { pickup: { address: 'Harare Central Depot' }, delivery: { address: 'Bulawayo Depot' } }
+    });
+    expect(JSON.stringify(response.body)).not.toMatch(/Rita|63-123456|\+263772/);
   });
 
   test('public tracking accepts compact booking references pasted without the first dash', async () => {

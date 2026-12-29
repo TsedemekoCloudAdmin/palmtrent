@@ -62,7 +62,7 @@ const escrowSchema = new mongoose.Schema({
   },
   paymentMethod: {
     type: String,
-    enum: ['digital', 'ecocash', 'onemoney', 'card', 'bank_transfer', 'openapi_africa', 'clicknpay', 'cash_agent', 'cash_on_pickup', 'cash_on_delivery', 'corporate'],
+    enum: ['digital', 'ecocash', 'onemoney', 'card', 'bank_transfer', 'openapi_africa', 'clicknpay', 'cash_agent', 'cash_on_pickup', 'cash_on_delivery', 'corporate', 'courier_prepaid'],
     required: true
   },
   heldAt: {

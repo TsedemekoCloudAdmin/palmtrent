@@ -74,7 +74,10 @@ const courierShipmentSchema = new mongoose.Schema({
     amount: { type: Number, default: 0 },
     currency: { type: String, default: 'USD' },
     paymentMethod: { type: String, default: 'cash' },
-    paymentStatus: { type: String, enum: ['unpaid', 'paid'], default: 'unpaid' }
+    paymentStatus: { type: String, enum: ['unpaid', 'paid'], default: 'unpaid' },
+    paidAt: Date,
+    paymentReference: String,
+    receivedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
   },
 
   bus: {

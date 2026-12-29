@@ -29,7 +29,7 @@ const CourierDetailScreen = ({ navigation, route }) => {
   const [busy, setBusy] = useState(false);
   const [collectModal, setCollectModal] = useState(false);
   const [shareModal, setShareModal] = useState(false);
-  const [collectForm, setCollectForm] = useState({ name: '', idNumber: '', idPhotoUrl: '', facePhotoUrl: '' });
+  const [collectForm, setCollectForm] = useState({ name: '', idNumber: '', idPhotoUrl: '', facePhotoUrl: '', paymentReceived: false });
   const [shareForm, setShareForm] = useState({ phone: '' });
 
   const load = useCallback(async () => {
@@ -54,8 +54,9 @@ const CourierDetailScreen = ({ navigation, route }) => {
     ])))) return;
     setBusy(true);
     try {
-      await fn();
+      const result = await fn();
       await load();
+      if (result?.warning) Alert.alert('Courier', result.warning);
     } catch (e) {
       Alert.alert('Courier', e.message || 'Action failed.');
     } finally {
@@ -86,6 +87,9 @@ const CourierDetailScreen = ({ navigation, route }) => {
     if (!collectForm.name.trim() || (!collectForm.idNumber.trim() && !collectForm.idPhotoUrl && !collectForm.facePhotoUrl)) {
       return Alert.alert('Collection', 'Collector name and an ID number or photo are required.');
     }
+    if (shipment.pricing?.paymentStatus !== 'paid' && !collectForm.paymentReceived) {
+      return Alert.alert('Payment', `Collect $${Number(shipment.pricing?.amount || 0).toFixed(2)} and tick "Payment received" before releasing the goods.`);
+    }
     await act(async () => {
       await apiService.courierCollect(id, collectForm);
       setCollectModal(false);
@@ -112,6 +116,12 @@ const CourierDetailScreen = ({ navigation, route }) => {
     if (shipment.status === 'loaded') agentActions.push({ label: 'Mark In Transit', icon: 'directions-bus', fn: () => apiService.courierDepart(id) });
     if (['loaded', 'in_transit'].includes(shipment.status)) agentActions.push({ label: 'Scan Arrival', icon: 'qr-code-scanner', fn: () => apiService.courierArrive(id) });
     if (shipment.status === 'awaiting_collection') agentActions.push({ label: 'Record Collection', icon: 'how-to-reg', modal: 'collect' });
+    if (shipment.pricing?.paymentStatus !== 'paid' && shipment.status !== 'cancelled') {
+      agentActions.push({ label: `Record Payment ($${Number(shipment.pricing?.amount || 0).toFixed(2)})`, icon: 'payments', fn: () => apiService.courierRecordPayment(id, { paymentMethod: 'cash' }) });
+    }
+    if (shipment.status === 'awaiting_delivery' && !shipment.deliveryBooking) {
+      agentActions.push({ label: 'Arrange Delivery', icon: 'local-shipping', fn: () => apiService.courierDispatchDelivery(id) });
+    }
   }
 
   return (
@@ -176,7 +186,7 @@ const CourierDetailScreen = ({ navigation, route }) => {
         ))}
 
         {(shipment.status === 'awaiting_delivery' || shipment.status === 'out_for_delivery') && (
-          <View style={styles.infoBox}><MaterialIcons name="local-shipping" size={20} color="#0C2D48" /><Text style={styles.infoText}>Broadcast to available transporters for last-mile delivery.</Text></View>
+          <View style={styles.infoBox}><MaterialIcons name="local-shipping" size={20} color="#0C2D48" /><Text style={styles.infoText}>{shipment.deliveryBooking ? 'Sent to transporters for last-mile delivery.' : 'Delivery job not created yet. Use Arrange Delivery.'}</Text></View>
         )}
 
         {/* Sender / sharing actions */}
@@ -203,6 +213,13 @@ const CourierDetailScreen = ({ navigation, route }) => {
             <Text style={styles.muted}>Capture the collector's identity for records and disputes.</Text>
             <TextInput style={styles.input} placeholder="Collector full name *" value={collectForm.name} onChangeText={(v) => setCollectForm((p) => ({ ...p, name: v }))} />
             <TextInput style={styles.input} placeholder="ID / passport number" value={collectForm.idNumber} onChangeText={(v) => setCollectForm((p) => ({ ...p, idNumber: v }))} />
+            {shipment.pricing?.paymentStatus !== 'paid' && (
+              <TouchableOpacity style={[styles.captureBtn, collectForm.paymentReceived && styles.captureDone, { marginBottom: 10 }]}
+                onPress={() => setCollectForm((p) => ({ ...p, paymentReceived: !p.paymentReceived }))}>
+                <MaterialIcons name={collectForm.paymentReceived ? 'check-box' : 'check-box-outline-blank'} size={18} color={collectForm.paymentReceived ? '#16a34a' : '#0C2D48'} />
+                <Text style={styles.captureText}>Payment of ${Number(shipment.pricing?.amount || 0).toFixed(2)} received</Text>
+              </TouchableOpacity>
+            )}
             <View style={styles.captureRow}>
               <TouchableOpacity style={[styles.captureBtn, collectForm.idPhotoUrl && styles.captureDone]} onPress={() => capture('idPhotoUrl')}>
                 <MaterialIcons name={collectForm.idPhotoUrl ? 'check' : 'badge'} size={18} color={collectForm.idPhotoUrl ? '#16a34a' : '#0C2D48'} />

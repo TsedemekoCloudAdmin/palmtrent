@@ -27,6 +27,7 @@ const {
   isPaymentConfirmed
 } = require('../services/flowControlService');
 const { claimBookingForTransporter } = require('../services/jobClaimService');
+const { syncCourierFromBooking } = require('../services/courierService');
 const { canOperateShipment } = require('./shipmentsController');
 const {
   isCashCollectionBooking,
@@ -632,6 +633,9 @@ exports.acceptJob = async (req, res) => {
 
     // Update booking (atomic, so only one transporter can win the job)
     await claimBookingForTransporter(booking, transporterId);
+    if (booking.serviceType === 'courier_delivery') {
+      try { await syncCourierFromBooking(booking); } catch (e) { console.error('Courier sync error:', e.message); }
+    }
 
     // Create or update shipment(s). Multiple-vehicle bookings create one shipment per vehicle.
     let shipments = await Shipment.find({ booking: booking._id });
@@ -924,6 +928,15 @@ exports.acceptCourierBatch = async (req, res) => {
       try { await whatsappController.sendBookingStatusUpdate(booking, 'matched'); } catch (e) { /* non-fatal */ }
 
       jobs.push({ bookingId: booking._id, bookingReference: booking.bookingReference, shipmentId: shipment._id });
+
+      // The delivery leg's escrow pays this transporter; the parcel is now out for delivery
+      try {
+        const escrow = await Escrow.findOne({ booking: booking._id });
+        if (escrow) await escrowService.assignTransporter(escrow._id, transporterId);
+      } catch (escrowError) {
+        console.error('Courier escrow assignment error:', escrowError);
+      }
+      try { await syncCourierFromBooking(booking); } catch (e) { console.error('Courier sync error:', e.message); }
     }
 
     if (vehicleId) {
@@ -1444,6 +1457,11 @@ exports.confirmDelivery = async (req, res) => {
       } catch (escrowError) {
         console.error('Escrow delivery confirmation error:', escrowError);
       }
+    }
+
+    // Bus parcels: tell the sender and recipient it has been delivered
+    if (booking?.serviceType === 'courier_delivery') {
+      try { await syncCourierFromBooking(booking); } catch (e) { console.error('Courier sync error:', e.message); }
     }
 
     // Cash jobs: the commission falls due now that the job is delivered

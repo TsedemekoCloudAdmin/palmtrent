@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const Booking = require('../models/Booking');
 const Shipment = require('../models/Shipment');
+const CourierShipment = require('../models/CourierShipment');
 const { protect } = require('../middleware/auth');
 
 const getIdentifierCandidates = (identifier) => {
@@ -62,13 +63,56 @@ const buildTrackingPayload = async (identifier) => {
   };
 };
 
+// Anyone with a reference can open the public page, so it carries only what that
+// page shows: no prices, contact details, ids or exact live position.
+const publicEvent = (event) => ({
+  event: event.event,
+  status: event.status,
+  note: event.note || event.notes,
+  location: event.location?.address ? { address: event.location.address } : undefined,
+  timestamp: event.timestamp || event.at || event.createdAt
+});
+
+const publicPlace = (point) => (point ? { address: point.address, city: point.city } : undefined);
+
+const toPublicTracking = (data) => ({
+  reference: data.reference,
+  status: data.status,
+  route: { pickup: publicPlace(data.route?.pickup), delivery: publicPlace(data.route?.delivery) },
+  transporter: data.transporter ? { fullName: data.transporter.fullName, rating: data.transporter.rating } : null,
+  tracking: (data.tracking || []).map(publicEvent)
+});
+
+// Bus parcels: depot to depot (the recipient's address and the collector's ID stay private)
+const toPublicCourierTracking = (parcel) => ({
+  kind: 'courier',
+  reference: parcel.reference,
+  status: parcel.status,
+  deliveryPreference: parcel.deliveryPreference,
+  packageCount: parcel.packageCount,
+  route: { pickup: { address: parcel.originName }, delivery: { address: parcel.destinationName } },
+  expectedArrival: parcel.bus?.expectedArrival,
+  tracking: (parcel.statusHistory || []).map(entry => ({
+    status: entry.status,
+    location: entry.location ? { address: entry.location } : undefined,
+    timestamp: entry.at
+  }))
+});
+
 router.get('/public/:trackingId', async (req, res) => {
   try {
+    const trackingId = String(req.params.trackingId || '').trim().toUpperCase();
+    if (trackingId.startsWith('CR-')) {
+      const parcel = await CourierShipment.findOne({ reference: trackingId });
+      if (!parcel) return res.status(404).json({ success: false, message: 'Tracking not found' });
+      return res.json({ success: true, data: toPublicCourierTracking(parcel) });
+    }
+
     const data = await buildTrackingPayload(req.params.trackingId);
     if (!data) {
       return res.status(404).json({ success: false, message: 'Tracking not found' });
     }
-    res.json({ success: true, data });
+    res.json({ success: true, data: toPublicTracking(data) });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to fetch tracking', error: error.message });
   }

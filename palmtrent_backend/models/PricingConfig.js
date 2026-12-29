@@ -141,6 +141,16 @@ const pricingConfigSchema = new mongoose.Schema({
     shipperNoticeHours: { type: Number, default: 2, min: 0 }
   },
 
+  // Bus parcels (courier): what the sender pays at the depot, and the share of it
+  // paid to the transporter for last-mile delivery
+  courier: {
+    baseFee: { type: Number, default: 2, min: 0 },
+    ratePerKg: { type: Number, default: 0.5, min: 0 },
+    deliverySurcharge: { type: Number, default: 3, min: 0 },
+    lastMileShare: { type: Number, default: 0.4, min: 0 },
+    lastMileMinimum: { type: Number, default: 5, min: 0 }
+  },
+
   // Return load discount (when driver has return load guaranteed)
   returnLoadDiscount: {
     type: Number,

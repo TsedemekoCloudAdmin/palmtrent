@@ -84,6 +84,8 @@ function App() {
           <Route path="/api-docs" element={<ApiDocsPage />} />
           <Route path="/payment/return" element={<PaymentReturnPage />} />
           <Route path="/tracking/:trackingId" element={<PublicTrackingPage />} />
+          {/* Courier labels printed before the fix point here */}
+          <Route path="/track/:trackingId" element={<PublicTrackingPage />} />
           <Route path="/terms" element={<LegalPage />} />
           <Route path="/privacy" element={<LegalPage />} />
           <Route path="/admin" element={<PalmTrentAdmin />} />

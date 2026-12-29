@@ -1111,6 +1111,8 @@ export const courierAPI = {
   arrive: (id, data = {}) => apiFetch(`/courier/shipments/${id}/arrive`, { method: 'POST', body: JSON.stringify(data) }),
   collect: (id, data) => apiFetch(`/courier/shipments/${id}/collect`, { method: 'POST', body: JSON.stringify(data) }),
   cancel: (id, data = {}) => apiFetch(`/courier/shipments/${id}/cancel`, { method: 'POST', body: JSON.stringify(data) }),
+  recordPayment: (id, data = {}) => apiFetch(`/courier/shipments/${id}/payment`, { method: 'POST', body: JSON.stringify(data) }),
+  dispatchDelivery: (id) => apiFetch(`/courier/shipments/${id}/dispatch-delivery`, { method: 'POST', body: JSON.stringify({}) }),
 };
 
 // Export all APIs

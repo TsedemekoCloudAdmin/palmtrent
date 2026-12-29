@@ -6,41 +6,37 @@ const Depot = require('../models/Depot');
 const Booking = require('../models/Booking');
 const User = require('../models/User');
 const notificationService = require('../services/notificationService');
-const matchingService = require('../services/matchingService');
 const { sendSMS } = require('../utils/sendSMS');
+const {
+  quoteCourier,
+  pushHistory,
+  notifyCourierParties,
+  createLastMileJob,
+  syncCourierFromBooking
+} = require('../services/courierService');
 
 const PUBLIC_TRACKING_BASE = process.env.FRONTEND_URL || 'https://app.palmtrent.com';
 const QR_ENDPOINT = process.env.QR_IMAGE_ENDPOINT || 'https://api.qrserver.com/v1/create-qr-code/?size=320x320&data=';
 
-// Weight-based courier pricing (configurable). Charge = base handling fee +
-// per-kg rate × billable weight, plus a surcharge when last-mile delivery is
-// required. Billable weight is rounded up to the nearest kg (minimum 1kg).
-const COURIER_BASE_FEE = Number(process.env.COURIER_BASE_FEE) || 2;
-const COURIER_RATE_PER_KG = Number(process.env.COURIER_RATE_PER_KG) || 0.5;
-const COURIER_DELIVERY_SURCHARGE = Number(process.env.COURIER_DELIVERY_SURCHARGE) || 3;
-const round2 = (n) => Math.round(n * 100) / 100;
+// ---- helpers ---------------------------------------------------------------
 
 function totalWeightOf(items = []) {
   return (items || []).reduce((sum, it) => sum + (Number(it.weight) || 0) * (Number(it.quantity) || 1), 0);
 }
 
-function quoteCourier({ totalWeight = 0, deliveryPreference = 'collection' }) {
-  const billableWeight = Math.max(1, Math.ceil(Number(totalWeight) || 0));
-  const weightCharge = round2(billableWeight * COURIER_RATE_PER_KG);
-  const deliverySurcharge = deliveryPreference === 'delivery' ? COURIER_DELIVERY_SURCHARGE : 0;
-  const amount = round2(COURIER_BASE_FEE + weightCharge + deliverySurcharge);
-  return {
-    currency: 'USD',
-    baseFee: COURIER_BASE_FEE,
-    ratePerKg: COURIER_RATE_PER_KG,
-    billableWeight,
-    weightCharge,
-    deliverySurcharge,
-    amount
-  };
-}
+// The public tracking page on the web app (labels printed before this used /track/,
+// which the web app also serves)
+const trackingUrlFor = (reference) => `${PUBLIC_TRACKING_BASE}/tracking/${reference}`;
 
-// ---- helpers ---------------------------------------------------------------
+const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Agents, the sender and users the sender shared with may see a shipment
+const canViewShipment = (shipment, user) => {
+  const uid = String(user.id || user._id);
+  return canAgentManage(user)
+    || String(shipment.sender?.user || '') === uid
+    || (shipment.sharedWith || []).some(id => String(id) === uid);
+};
 
 function generateReference() {
   const stamp = Date.now().toString(36).toUpperCase();
@@ -61,7 +57,7 @@ async function generateQrDataUri(text) {
 // Ensure the shipment has a locally-generated QR; backfill older records.
 async function ensureQr(shipment) {
   if (!shipment.qrImage) {
-    shipment.qrImage = await generateQrDataUri(`${PUBLIC_TRACKING_BASE}/track/${shipment.reference}`);
+    shipment.qrImage = await generateQrDataUri(trackingUrlFor(shipment.reference));
     if (shipment.qrImage && typeof shipment.save === 'function') {
       try { await shipment.save(); } catch (e) { /* non-fatal */ }
     }
@@ -70,7 +66,7 @@ async function ensureQr(shipment) {
 }
 
 function buildLabel(shipment) {
-  const trackingUrl = `${PUBLIC_TRACKING_BASE}/track/${shipment.reference}`;
+  const trackingUrl = trackingUrlFor(shipment.reference);
   return {
     code: shipment.reference,
     trackingUrl,
@@ -101,7 +97,7 @@ const zsafe = (v, max = 40) => String(v == null ? '' : v).replace(/[\^~]/g, ' ')
 function buildZpl(shipment, copies = 1) {
   const isDelivery = shipment.deliveryPreference === 'delivery';
   const tag = isDelivery ? 'DELIVER' : 'COLLECT';
-  const trackingUrl = `${PUBLIC_TRACKING_BASE}/track/${shipment.reference}`;
+  const trackingUrl = trackingUrlFor(shipment.reference);
   const qty = Math.max(1, Math.min(50, Number(copies) || 1));
   return [
     '^XA',
@@ -140,53 +136,8 @@ function sendRawToPrinter(host, port, data) {
   });
 }
 
-function pushHistory(shipment, status, userId, note, location) {
-  shipment.statusHistory.push({ status, by: userId, note, location, at: new Date() });
-}
-
-// In-app + push to the sender and any shared users; SMS to everyone without the app.
-async function notifyCourierParties(shipment, title, body, extraData = {}) {
-  const data = { reference: shipment.reference, courierShipmentId: String(shipment._id), ...extraData };
-
-  const appUserIds = new Set();
-  if (shipment.sender?.user) appUserIds.add(String(shipment.sender.user));
-  (shipment.sharedWith || []).forEach(id => appUserIds.add(String(id)));
-
-  await Promise.allSettled([...appUserIds].map(id =>
-    notificationService.notify(id, 'courier_update', title, body, data)
-  ));
-
-  // SMS recipients: sender, recipient and any alternate contacts (deduped).
-  const phones = new Set();
-  [shipment.sender?.phone, shipment.recipient?.phone].forEach(p => p && phones.add(p));
-  (shipment.alternateContacts || []).forEach(c => c?.phone && phones.add(c.phone));
-  await Promise.allSettled([...phones].map(phone =>
-    sendSMS(phone, `PalmTrent ${shipment.reference}: ${body}`)
-  ));
-}
-
 function canAgentManage(user) {
   return ['clerk', 'admin'].includes(user.userType);
-}
-
-// Lazily reflect the last-mile booking's completion onto the courier shipment so
-// we don't have to hook the transporter delivery flow.
-async function syncFromDeliveryBooking(shipment) {
-  if (!shipment.deliveryBooking || shipment.status === 'delivered') return shipment;
-  const booking = await Booking.findById(shipment.deliveryBooking).select('status');
-  if (!booking) return shipment;
-  if (['transporter_assigned', 'matched', 'in_progress', 'picked_up', 'in_transit'].includes(booking.status) && shipment.status === 'awaiting_delivery') {
-    shipment.status = 'out_for_delivery';
-    pushHistory(shipment, 'out_for_delivery', null, 'Transporter assigned for last-mile delivery');
-    await shipment.save();
-    await notifyCourierParties(shipment, 'Out for delivery', `Your shipment ${shipment.reference} is out for delivery.`);
-  } else if (['delivered', 'completed'].includes(booking.status)) {
-    shipment.status = 'delivered';
-    pushHistory(shipment, 'delivered', null, 'Last-mile delivery completed');
-    await shipment.save();
-    await notifyCourierParties(shipment, 'Delivered', `Your shipment ${shipment.reference} has been delivered.`);
-  }
-  return shipment;
 }
 
 // ---- depots ----------------------------------------------------------------
@@ -219,7 +170,7 @@ exports.createDepot = async (req, res) => {
 exports.quote = async (req, res) => {
   try {
     const totalWeight = req.body.totalWeight != null ? Number(req.body.totalWeight) : totalWeightOf(req.body.items);
-    res.json({ success: true, data: quoteCourier({ totalWeight, deliveryPreference: req.body.deliveryPreference }) });
+    res.json({ success: true, data: await quoteCourier({ totalWeight, deliveryPreference: req.body.deliveryPreference }) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -268,7 +219,7 @@ exports.createShipment = async (req, res) => {
     const packageCount = items.reduce((sum, it) => sum + (Number(it.quantity) || 1), 0);
 
     // Charge per weight. The agent may override the computed amount if needed.
-    const quote = quoteCourier({ totalWeight, deliveryPreference });
+    const quote = await quoteCourier({ totalWeight, deliveryPreference });
     const chargeAmount = Number(pricing.amount) > 0 ? Number(pricing.amount) : quote.amount;
 
     const reference = generateReference();
@@ -295,7 +246,8 @@ exports.createShipment = async (req, res) => {
         currency: pricing.currency || 'USD',
         paymentMethod: pricing.paymentMethod || 'cash',
         // Payment is taken at the booking/loading point (the depot counter).
-        paymentStatus: pricing.paymentStatus === 'paid' ? 'paid' : 'unpaid'
+        paymentStatus: pricing.paymentStatus === 'paid' ? 'paid' : 'unpaid',
+        ...(pricing.paymentStatus === 'paid' ? { paidAt: new Date(), receivedBy: req.user.id } : {})
       },
       bus,
       status: 'created',
@@ -316,6 +268,9 @@ exports.getLabel = async (req, res) => {
   try {
     const shipment = await CourierShipment.findById(req.params.id);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (!canViewShipment(shipment, req.user)) {
+      return res.status(403).json({ success: false, message: 'Not authorized to view this shipment' });
+    }
     await ensureQr(shipment);
     res.json({ success: true, data: buildLabel(shipment) });
   } catch (error) {
@@ -385,10 +340,11 @@ exports.listShipments = async (req, res) => {
     }
     if (depot) query.$or = [{ originDepot: depot }, { destinationDepot: depot }];
     if (search) {
+      const pattern = new RegExp(escapeRegex(search), 'i');
       query.$or = [
-        { reference: new RegExp(search, 'i') },
-        { 'recipient.phone': new RegExp(search, 'i') },
-        { 'sender.phone': new RegExp(search, 'i') }
+        { reference: pattern },
+        { 'recipient.phone': pattern },
+        { 'sender.phone': pattern }
       ];
     }
     const shipments = await CourierShipment.find(query)
@@ -415,15 +371,19 @@ exports.getShipment = async (req, res) => {
       .populate('agent', 'fullName phone');
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
 
-    await ensureQr(shipment);
-    await syncFromDeliveryBooking(shipment);
-
     // Access: agents/admin, the sender, or a shared user.
-    const uid = String(req.user.id);
-    const allowed = canAgentManage(req.user)
-      || String(shipment.sender?.user || '') === uid
-      || (shipment.sharedWith || []).some(id => String(id) === uid);
-    if (!allowed) return res.status(403).json({ success: false, message: 'Not authorized to view this shipment' });
+    if (!canViewShipment(shipment, req.user)) {
+      return res.status(403).json({ success: false, message: 'Not authorized to view this shipment' });
+    }
+
+    await ensureQr(shipment);
+    if (shipment.deliveryBooking) {
+      const synced = await syncCourierFromBooking(shipment.deliveryBooking);
+      if (synced) {
+        shipment.status = synced.status;
+        shipment.statusHistory = synced.statusHistory;
+      }
+    }
 
     res.json({ success: true, data: shipment, label: buildLabel(shipment) });
   } catch (error) {
@@ -505,9 +465,16 @@ exports.markArrived = async (req, res) => {
       shipment.status = 'awaiting_delivery';
       pushHistory(shipment, 'awaiting_delivery', req.user.id, 'Queued for last-mile delivery');
       await shipment.save();
-      await broadcastLastMile(shipment, req.user.id);
+      const dispatchError = await dispatchLastMile(shipment, req.user);
       await notifyCourierParties(shipment, 'Arrived — arranging delivery',
         `Your shipment ${shipment.reference} arrived at ${shipment.destinationName || 'the depot'}. We are arranging delivery to ${shipment.deliveryAddress?.address || 'the destination'}.`);
+      if (dispatchError) {
+        return res.json({
+          success: true,
+          data: shipment,
+          warning: `Arrival recorded, but the delivery job could not be created: ${dispatchError}. Use "Arrange delivery" to retry.`
+        });
+      }
     }
 
     res.json({ success: true, data: shipment });
@@ -517,59 +484,71 @@ exports.markArrived = async (req, res) => {
   }
 };
 
-// Create the last-mile transporter booking and broadcast it to available jobs.
-async function broadcastLastMile(shipment, agentId) {
+// Create the last-mile job; on failure record it and alert admins so the parcel is
+// not left waiting unnoticed. Returns the error message, or null on success.
+async function dispatchLastMile(shipment, user) {
   try {
-    const ownerId = shipment.sender?.user || agentId;
-    const lastMileFee = Math.max(5, Math.round((shipment.pricing?.amount || 0) * 0.4 * 100) / 100);
-
-    const booking = await Booking.create({
-      bookingReference: `${shipment.reference}-D`,
-      user: ownerId,
-      shipper: ownerId,
-      serviceType: 'courier_delivery',
-      courierShipment: shipment._id,
-      route: {
-        pickup: {
-          address: shipment.destinationName || 'PalmTrent Depot',
-          coordinates: shipment.destinationDepot ? undefined : undefined
-        },
-        delivery: {
-          address: shipment.deliveryAddress?.address,
-          city: shipment.deliveryAddress?.city
-        }
-      },
-      origin: shipment.destinationName || 'PalmTrent Depot',
-      destination: shipment.deliveryAddress?.address,
-      cargoDetails: {
-        type: 'Courier parcel',
-        weight: shipment.totalWeight,
-        description: `Last-mile delivery of courier shipment ${shipment.reference}`
-      },
-      pricing: {
-        totals: { subtotal: lastMileFee, total: lastMileFee, transporterTotal: lastMileFee, platformTotal: 0 },
-        currency: shipment.pricing?.currency || 'USD'
-      },
-      totalAmount: lastMileFee,
-      paymentStatus: 'confirmed',
-      paymentConfirmedAt: new Date(),
-      payment: { status: 'confirmed', method: 'platform' },
-      status: 'finding_transporter'
-    });
-
-    shipment.deliveryBooking = booking._id;
-    await shipment.save();
-
-    // Best-effort: push to eligible transporters. The job is already visible on
-    // the available-jobs board via its finding_transporter status regardless.
-    try {
-      await matchingService.findAndNotifyTransporters(booking._id);
-    } catch (matchError) {
-      console.error('Courier last-mile broadcast notify error:', matchError.message);
-    }
+    await createLastMileJob(shipment, user.id);
+    return null;
   } catch (error) {
-    console.error('broadcastLastMile error:', error.message);
+    console.error('Courier last-mile job error:', error);
+    pushHistory(shipment, shipment.status, user.id, `Delivery job not created: ${error.message}`);
+    await shipment.save().catch(() => {});
+    await notificationService.notifyRole('admin', 'system_message', 'Courier delivery job failed',
+      `Shipment ${shipment.reference} is waiting at ${shipment.destinationName || 'the depot'} but its delivery job could not be created: ${error.message}`,
+      { reference: shipment.reference, courierShipmentId: String(shipment._id) }).catch(() => {});
+    return error.message;
   }
+}
+
+// Retry creating the delivery job for a parcel waiting at the destination depot.
+exports.dispatchDelivery = async (req, res) => {
+  try {
+    if (!canAgentManage(req.user)) return res.status(403).json({ success: false, message: 'Agents only' });
+    const shipment = await CourierShipment.findById(req.params.id);
+    if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (shipment.status !== 'awaiting_delivery') {
+      return res.status(400).json({ success: false, message: `Delivery can only be arranged for shipments awaiting delivery (this one is '${shipment.status}')` });
+    }
+    if (shipment.deliveryBooking) {
+      return res.json({ success: true, data: shipment, message: 'A delivery job already exists for this shipment' });
+    }
+    const dispatchError = await dispatchLastMile(shipment, req.user);
+    if (dispatchError) return res.status(502).json({ success: false, message: `Could not create the delivery job: ${dispatchError}` });
+    pushHistory(shipment, shipment.status, req.user.id, 'Delivery job created');
+    await shipment.save();
+    res.json({ success: true, data: shipment, message: 'Delivery job created and sent to transporters' });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Record a payment taken after the parcel was booked in (e.g. at collection).
+exports.recordPayment = async (req, res) => {
+  try {
+    if (!canAgentManage(req.user)) return res.status(403).json({ success: false, message: 'Agents only' });
+    const shipment = await CourierShipment.findById(req.params.id);
+    if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (shipment.status === 'cancelled') return res.status(400).json({ success: false, message: 'This shipment was cancelled' });
+    if (shipment.pricing?.paymentStatus === 'paid') {
+      return res.status(409).json({ success: false, message: 'This shipment is already paid' });
+    }
+    markPaid(shipment, req.user, req.body);
+    await shipment.save();
+    res.json({ success: true, data: shipment, message: 'Payment recorded' });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+function markPaid(shipment, user, { paymentMethod, paymentReference } = {}) {
+  shipment.pricing.paymentStatus = 'paid';
+  shipment.pricing.paidAt = new Date();
+  shipment.pricing.receivedBy = user.id;
+  if (paymentMethod) shipment.pricing.paymentMethod = String(paymentMethod).slice(0, 40);
+  if (paymentReference) shipment.pricing.paymentReference = String(paymentReference).slice(0, 100);
+  pushHistory(shipment, shipment.status, user.id,
+    `Payment of ${shipment.pricing.currency || 'USD'} ${Number(shipment.pricing.amount || 0).toFixed(2)} received (${shipment.pricing.paymentMethod || 'cash'})`);
 }
 
 // Capture the collector's identity when goods are handed over at the depot.
@@ -582,9 +561,20 @@ exports.markCollected = async (req, res) => {
       return res.status(400).json({ success: false, message: `Cannot collect from '${shipment.status}'` });
     }
 
-    const { name, idNumber, idPhotoUrl, facePhotoUrl } = req.body;
+    const { name, idNumber, idPhotoUrl, facePhotoUrl, paymentReceived } = req.body;
     if (!name || (!idNumber && !idPhotoUrl && !facePhotoUrl)) {
       return res.status(400).json({ success: false, message: "Collector name and at least an ID number or photo are required for records" });
+    }
+    // Goods are released only once paid; payment can be taken at the counter now
+    if (shipment.pricing?.paymentStatus !== 'paid') {
+      if (paymentReceived !== true) {
+        return res.status(402).json({
+          success: false,
+          code: 'PAYMENT_REQUIRED',
+          message: `Collect ${shipment.pricing?.currency || 'USD'} ${Number(shipment.pricing?.amount || 0).toFixed(2)} before releasing this shipment.`
+        });
+      }
+      markPaid(shipment, req.user, req.body);
     }
 
     shipment.handover = {

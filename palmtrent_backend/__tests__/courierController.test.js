@@ -26,9 +26,21 @@ jest.mock('../models/CourierShipment', () => {
 
 jest.mock('../models/Depot', () => ({ findById: jest.fn().mockResolvedValue(null), find: jest.fn() }));
 jest.mock('../models/User', () => ({ findOne: jest.fn(() => ({ select: jest.fn().mockResolvedValue(null) })) }));
-jest.mock('../models/Booking', () => ({ create: jest.fn().mockResolvedValue({ _id: 'b1' }), findById: jest.fn() }));
+jest.mock('../models/Booking', () => ({
+  create: jest.fn().mockResolvedValue({ _id: 'b1', pricing: {}, save: jest.fn().mockResolvedValue(true) }),
+  findById: jest.fn(),
+  findOne: jest.fn().mockResolvedValue(null)
+}));
+jest.mock('../models/Escrow', () => ({ create: jest.fn().mockResolvedValue({ _id: 'e1' }) }));
+jest.mock('../models/Payment', () => ({ create: jest.fn().mockResolvedValue({ _id: 'p1', currency: 'USD' }) }));
+jest.mock('../models/PricingConfig', () => ({
+  findOne: jest.fn(() => ({ select: () => ({ lean: () => Promise.resolve(null) }) }))
+}));
 
-jest.mock('../services/notificationService', () => ({ notify: jest.fn().mockResolvedValue(true) }));
+jest.mock('../services/notificationService', () => ({
+  notify: jest.fn().mockResolvedValue(true),
+  notifyRole: jest.fn().mockResolvedValue(true)
+}));
 jest.mock('../services/matchingService', () => ({ findAndNotifyTransporters: jest.fn().mockResolvedValue(true) }));
 jest.mock('../utils/sendSMS', () => ({ sendSMS: jest.fn().mockResolvedValue(true) }));
 
@@ -125,6 +137,8 @@ describe('courier markArrived branching', () => {
     expect(booking.serviceType).toBe('courier_delivery');
     expect(booking.status).toBe('finding_transporter');
     expect(booking.paymentStatus).toBe('confirmed');
+    expect(booking.payment).toEqual({ status: 'confirmed', method: 'courier_prepaid' });
+    expect(s.deliveryBooking).toBe('b1');
   });
 });
 
@@ -163,7 +177,7 @@ describe('courier markCollected', () => {
   });
 
   test('records handover and marks delivered', async () => {
-    const s = { _id: 'cs1', reference: 'CR-X', status: 'awaiting_collection', statusHistory: [], sender: {}, recipient: {}, save: jest.fn().mockResolvedValue(true) };
+    const s = { _id: 'cs1', reference: 'CR-X', status: 'awaiting_collection', statusHistory: [], sender: {}, recipient: {}, pricing: { amount: 10, paymentStatus: 'paid' }, save: jest.fn().mockResolvedValue(true) };
     CourierShipment.findById.mockResolvedValue(s);
     const r = res();
     await courier.markCollected({ user: agent, params: { id: 'cs1' }, body: { name: 'Rudo', idNumber: '63-123456X00' } }, r);

@@ -849,6 +849,14 @@ class ApiService {
     return this.request(`/courier/shipments/${id}/arrive`, { method: 'POST', body: JSON.stringify(data) });
   }
 
+  async courierRecordPayment(id, data = {}) {
+    return this.request(`/courier/shipments/${id}/payment`, { method: 'POST', body: JSON.stringify(data) });
+  }
+
+  async courierDispatchDelivery(id) {
+    return this.request(`/courier/shipments/${id}/dispatch-delivery`, { method: 'POST', body: JSON.stringify({}) });
+  }
+
   async courierCollect(id, data) {
     return this.request(`/courier/shipments/${id}/collect`, { method: 'POST', body: JSON.stringify(data) });
   }

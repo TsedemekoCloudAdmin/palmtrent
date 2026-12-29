@@ -67,10 +67,10 @@ export default function CourierConsole() {
   const runAction = async (fn, confirm) => {
     if (confirm && !window.confirm(confirm)) return;
     try {
-      await fn();
+      const result = await fn();
       await openDetail(selected._id);
       await loadList();
-      setMsg('Updated.');
+      setMsg(result?.warning || result?.message || 'Updated.');
     } catch (e) {
       setMsg(e.message || 'Action failed');
     }
@@ -142,7 +142,9 @@ export default function CourierConsole() {
 }
 
 function Detail({ shipment, label, runAction }) {
-  const [collect, setCollect] = useState({ name: '', idNumber: '' });
+  const [collect, setCollect] = useState({ name: '', idNumber: '', paymentReceived: false });
+  const unpaid = shipment.pricing?.paymentStatus !== 'paid';
+  const amountDue = `$${Number(shipment.pricing?.amount || 0).toFixed(2)}`;
   const [showCollect, setShowCollect] = useState(false);
   const [copies, setCopies] = useState(shipment.packageCount || 1);
   const st = shipment.status;
@@ -201,11 +203,23 @@ function Detail({ shipment, label, runAction }) {
             <input style={s.input} value={collect.name} onChange={(e) => setCollect({ ...collect, name: e.target.value })} />
             <span style={s.label}>ID / passport number *</span>
             <input style={s.input} value={collect.idNumber} onChange={(e) => setCollect({ ...collect, idNumber: e.target.value })} />
-            <button style={s.btn} onClick={() => runAction(() => courierAPI.collect(shipment._id, collect), 'Confirm handover?')}>Confirm Handover</button>
+            {unpaid && (
+              <label style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '4px 0 10px', fontWeight: 700, color: '#b45309' }}>
+                <input type="checkbox" checked={collect.paymentReceived} onChange={(e) => setCollect({ ...collect, paymentReceived: e.target.checked })} />
+                Payment of {amountDue} received now
+              </label>
+            )}
+            <button style={s.btn} disabled={unpaid && !collect.paymentReceived} onClick={() => runAction(() => courierAPI.collect(shipment._id, collect), 'Confirm handover?')}>Confirm Handover</button>
           </div>
         )}
-        {['awaiting_delivery', 'out_for_delivery'].includes(st) && (
-          <div style={{ background: '#eff6ff', borderRadius: 10, padding: 12, color: '#1e3a5f' }}>Broadcast to available transporters for last-mile delivery.</div>
+        {unpaid && st !== 'cancelled' && (
+          <button style={s.btn2} onClick={() => runAction(() => courierAPI.recordPayment(shipment._id, { paymentMethod: 'cash' }), `Record payment of ${amountDue}?`)}>Record Payment ({amountDue})</button>
+        )}
+        {st === 'awaiting_delivery' && !shipment.deliveryBooking && (
+          <button style={s.btn2} onClick={() => runAction(() => courierAPI.dispatchDelivery(shipment._id), 'Create the delivery job and send it to transporters?')}>Arrange Delivery</button>
+        )}
+        {['awaiting_delivery', 'out_for_delivery'].includes(st) && shipment.deliveryBooking && (
+          <div style={{ background: '#eff6ff', borderRadius: 10, padding: 12, color: '#1e3a5f' }}>Sent to transporters for last-mile delivery.</div>
         )}
         {!['delivered', 'collected', 'cancelled'].includes(st) && (
           <button style={{ ...s.btn2, background: '#fff', color: '#dc2626', border: '1px solid #fecaca' }}

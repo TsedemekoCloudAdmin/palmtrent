@@ -5905,6 +5905,17 @@ const PRICING_SECTIONS = [
     fields: [['cashCommission.graceHours', 'Commission grace period (hours)', 'number']]
   },
   {
+    title: 'Bus parcels (courier)',
+    note: 'What senders pay at the depot: base fee plus a rate per kg (rounded up, minimum 1 kg), plus the delivery charge when the parcel goes to an address. The transporter who delivers it is paid the share below, but never less than the minimum.',
+    fields: [
+      ['courier.baseFee', 'Base fee (USD)', 'usd'],
+      ['courier.ratePerKg', 'Rate per kg (USD)', 'usd'],
+      ['courier.deliverySurcharge', 'Delivery to address (USD)', 'usd'],
+      ['courier.lastMileShare', 'Transporter share of parcel fee (%)', 'percent'],
+      ['courier.lastMileMinimum', 'Minimum transporter payment (USD)', 'usd']
+    ]
+  },
+  {
     title: 'Job offers',
     note: 'Each batch of transporters has this long to respond before the next batch is alerted. The shipper is told once if no transporter accepts in time (0 hours turns the notice off).',
     fields: [
