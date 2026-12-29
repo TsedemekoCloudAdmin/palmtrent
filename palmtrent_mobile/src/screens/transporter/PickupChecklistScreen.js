@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -17,6 +17,80 @@ import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import * as ImagePicker from 'expo-image-picker';
 import apiService from '../../services/apiService';
 
+// ============ Pre-trip vehicle safety checklist (shared with AcceptJobConfirmation) ============
+// Items come from the server template; answers are { [key]: true | false | 'na' }.
+
+export const usePreTripChecklistTemplate = () => {
+  const [template, setTemplate] = useState(null);
+  const [error, setError] = useState(null);
+
+  const load = useCallback(async () => {
+    try {
+      setError(null);
+      const response = await apiService.getPreTripChecklistTemplate();
+      setTemplate(response.data || null);
+    } catch (loadError) {
+      setError(loadError.message || 'Could not load the safety checklist');
+    }
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  return { template, error, reload: load };
+};
+
+export const getChecklistSummary = (items = [], answers = {}) => {
+  const unanswered = items.filter(item => answers[item.key] === undefined);
+  const criticalFailures = items.filter(item => item.critical && answers[item.key] === false);
+  return { unanswered, criticalFailures, complete: items.length > 0 && unanswered.length === 0 };
+};
+
+export const buildChecklistPayload = (items = [], answers = {}) => items.map(item => (
+  answers[item.key] === 'na'
+    ? { key: item.key, notApplicable: true }
+    : { key: item.key, passed: answers[item.key] === true }
+));
+
+export const PreTripSafetyChecklist = ({ items = [], answers = {}, onChange }) => {
+  const sections = items.reduce((groups, item) => {
+    (groups[item.section] = groups[item.section] || []).push(item);
+    return groups;
+  }, {});
+  const setAnswer = (key, value) => onChange({ ...answers, [key]: value });
+
+  return (
+    <View>
+      {Object.entries(sections).map(([section, sectionItems]) => (
+        <View key={section} style={safetyStyles.section}>
+          <Text style={safetyStyles.sectionTitle}>{section}</Text>
+          {sectionItems.map(item => (
+            <View key={item.key} style={safetyStyles.row}>
+              <View style={safetyStyles.labelWrap}>
+                <Text style={safetyStyles.label}>{item.label}</Text>
+                {item.critical && <Text style={safetyStyles.critical}>Critical — a fail blocks the trip</Text>}
+              </View>
+              <AnswerButton label="OK" tone="pass" active={answers[item.key] === true} onPress={() => setAnswer(item.key, true)} />
+              <AnswerButton label="Fail" tone="fail" active={answers[item.key] === false} onPress={() => setAnswer(item.key, false)} />
+              {item.optional && (
+                <AnswerButton label="N/A" tone="na" active={answers[item.key] === 'na'} onPress={() => setAnswer(item.key, 'na')} />
+              )}
+            </View>
+          ))}
+        </View>
+      ))}
+    </View>
+  );
+};
+
+const AnswerButton = ({ label, tone, active, onPress }) => (
+  <TouchableOpacity
+    style={[safetyStyles.answer, active && safetyStyles[`answer_${tone}`]]}
+    onPress={onPress}
+  >
+    <Text style={[safetyStyles.answerText, active && safetyStyles.answerTextActive]}>{label}</Text>
+  </TouchableOpacity>
+);
+
 const PickupChecklistScreen = ({ navigation, route }) => {
   const { job, shipmentId } = route.params || {};
   const [checklist, setChecklist] = useState({
@@ -29,6 +103,51 @@ const PickupChecklistScreen = ({ navigation, route }) => {
   const [isUploadingEvidence, setIsUploadingEvidence] = useState(false);
 
   const jobData = job || {};
+  const pickupShipmentId = shipmentId || jobData.shipmentId || jobData._id;
+
+  // Pickup is blocked server-side until a recent pre-trip checklist with no failed
+  // critical item exists for this shipment.
+  const { template: safetyTemplate, error: safetyTemplateError, reload: reloadSafetyTemplate } = usePreTripChecklistTemplate();
+  const [safetyAnswers, setSafetyAnswers] = useState({});
+  const [safetyStatus, setSafetyStatus] = useState(null);
+  const [safetySubmitting, setSafetySubmitting] = useState(false);
+  const safetyItems = safetyTemplate?.items || [];
+  const safetySummary = getChecklistSummary(safetyItems, safetyAnswers);
+  const safetyReady = Boolean(safetyStatus?.ready);
+
+  const loadSafetyStatus = useCallback(async () => {
+    if (!pickupShipmentId) return;
+    try {
+      const response = await apiService.getPreTripChecklistStatus(pickupShipmentId);
+      setSafetyStatus(response.data || null);
+    } catch (error) {
+      setSafetyStatus({ ready: false, issues: [error.message || 'Could not check the pre-trip checklist'] });
+    }
+  }, [pickupShipmentId]);
+
+  useEffect(() => { loadSafetyStatus(); }, [loadSafetyStatus]);
+
+  const submitSafetyChecklist = async () => {
+    if (!safetySummary.complete) {
+      Alert.alert('Checklist incomplete', `Answer every item (${safetySummary.unanswered.length} left).`);
+      return;
+    }
+    setSafetySubmitting(true);
+    try {
+      const response = await apiService.submitPreTripChecklist({
+        shipmentId: pickupShipmentId,
+        checklist: buildChecklistPayload(safetyItems, safetyAnswers)
+      });
+      if (response.data?.preTrip?.passed === false) {
+        Alert.alert('Trip blocked', response.message || 'Fix the failed critical items and submit the checklist again.');
+      }
+      await loadSafetyStatus();
+    } catch (error) {
+      Alert.alert('Checklist not saved', error.message || 'Could not submit the safety checklist.');
+    } finally {
+      setSafetySubmitting(false);
+    }
+  };
   const cargoDetails = jobData.cargoDetails || {};
   const cargoLabel = cargoDetails.description ||
     `${cargoDetails.weight || jobData.weight || 0} kg ${cargoDetails.type || jobData.cargoType || 'cargo'}`;
@@ -177,17 +296,68 @@ const PickupChecklistScreen = ({ navigation, route }) => {
       </View>
 
       <ScrollView style={styles.scrollView} showsVerticalScrollIndicator={false}>
+        {/* Step 0: Pre-trip vehicle safety check */}
+        <View style={styles.section}>
+          <ChecklistCard
+            number="0"
+            title="Vehicle Safety Check"
+            completed={safetyReady}
+          >
+            {safetyReady ? (
+              <View style={styles.completedStatus}>
+                <MaterialIcons name="check-circle" size={16} color="#16a34a" />
+                <Text style={styles.completedText}>
+                  Pre-trip checklist passed
+                  {safetyStatus?.latest?.createdAt
+                    ? ` at ${new Date(safetyStatus.latest.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                    : ''}
+                </Text>
+              </View>
+            ) : (
+              <>
+                {(safetyStatus?.issues || []).map(issue => (
+                  <Text key={issue} style={safetyStyles.issue}>{issue}</Text>
+                ))}
+                {safetyTemplateError ? (
+                  <TouchableOpacity onPress={reloadSafetyTemplate}>
+                    <Text style={safetyStyles.issue}>{safetyTemplateError} — tap to retry</Text>
+                  </TouchableOpacity>
+                ) : !safetyTemplate ? (
+                  <ActivityIndicator color="#0C2D48" />
+                ) : (
+                  <PreTripSafetyChecklist items={safetyItems} answers={safetyAnswers} onChange={setSafetyAnswers} />
+                )}
+                <TouchableOpacity
+                  style={[styles.actionButton, (!safetySummary.complete || safetySubmitting) && styles.actionButtonDisabled]}
+                  onPress={submitSafetyChecklist}
+                  disabled={!safetySummary.complete || safetySubmitting}
+                >
+                  {safetySubmitting ? (
+                    <ActivityIndicator color="white" size="small" />
+                  ) : (
+                    <>
+                      <MaterialIcons name="playlist-add-check" size={20} color="white" />
+                      <Text style={styles.actionButtonText}>Submit Safety Check</Text>
+                    </>
+                  )}
+                </TouchableOpacity>
+              </>
+            )}
+          </ChecklistCard>
+        </View>
+
         {/* Step 1: Check In */}
         <View style={styles.section}>
           <ChecklistCard
             number="1"
             title="Check In"
             completed={checklist.arrived}
+            locked={!safetyReady}
           >
             <TouchableOpacity
-              style={[styles.actionButton, checklist.arrived && styles.actionButtonCompleted]}
+              style={[styles.actionButton, checklist.arrived && styles.actionButtonCompleted, !safetyReady && styles.actionButtonDisabled]}
               onPress={() => setChecklist({...checklist, arrived: true, arrivedAt: new Date().toISOString()})}
-              disabled={checklist.arrived}
+              disabled={checklist.arrived || !safetyReady}
             >
               <MaterialIcons name="location-on" size={20} color="white" />
               <Text style={styles.actionButtonText}>I've Arrived at Pickup Location</Text>
@@ -339,6 +509,22 @@ const InspectionItem = ({ label }) => (
     <Text style={styles.inspectionLabel}>{label}</Text>
   </View>
 );
+
+const safetyStyles = StyleSheet.create({
+  section: { marginBottom: 12 },
+  sectionTitle: { fontSize: 13, fontWeight: '700', color: '#0C2D48', textTransform: 'uppercase', marginBottom: 6 },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: '#f3f4f6' },
+  labelWrap: { flex: 1 },
+  label: { fontSize: 14, color: '#111827' },
+  critical: { fontSize: 11, color: '#b45309', marginTop: 2 },
+  answer: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: '#d1d5db' },
+  answer_pass: { backgroundColor: '#16a34a', borderColor: '#16a34a' },
+  answer_fail: { backgroundColor: '#dc2626', borderColor: '#dc2626' },
+  answer_na: { backgroundColor: '#6b7280', borderColor: '#6b7280' },
+  answerText: { fontSize: 12, fontWeight: '600', color: '#374151' },
+  answerTextActive: { color: 'white' },
+  issue: { fontSize: 13, color: '#b91c1c', marginBottom: 8 },
+});
 
 const styles = StyleSheet.create({
   container: {

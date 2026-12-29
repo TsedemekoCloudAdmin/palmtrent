@@ -153,18 +153,27 @@ const vehicleSchema = new mongoose.Schema({
   
   // Documents
   documents: {
+    // Registration book (Blue Book); it does not expire, so expiryDate is optional
+    registration: {
+      number: String,
+      expiryDate: Date,
+      document: String
+    },
+    // ZINARA road licence
     license: {
       number: String,
       expiryDate: Date,
       document: String
     },
+    // VID roadworthy certificate
     roadworthyCertificate: {
       number: String,
       expiryDate: Date,
       document: String
     },
+    // `type` must be wrapped, otherwise Mongoose reads the element as [String]
     permits: [{
-      type: String,
+      type: { type: String },
       number: String,
       expiryDate: Date,
       document: String
@@ -182,6 +191,8 @@ const vehicleSchema = new mongoose.Schema({
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User'
     },
+    rejectedAt: Date,
+    rejectionReason: String,
     authorityChecks: [{
       documentType: String,
       authority: String,
@@ -289,8 +300,9 @@ const vehicleSchema = new mongoose.Schema({
     isPrimary: { type: Boolean, default: false }
   }],
 
+  // Verification photos keyed by side (front, back, leftSide, rightSide, cargoArea, …)
   photos: [{
-    type: String,
+    type: { type: String },
     url: String,
     storageKey: String,
     storageProvider: String,

@@ -40,9 +40,19 @@ const safetyReportSchema = new mongoose.Schema({
   checklist: [{
     key: String,
     label: String,
+    section: String,
+    critical: Boolean,
     passed: Boolean,
+    notApplicable: Boolean,
     notes: String
   }],
+  // Outcome of a pre-trip checklist, evaluated server-side against the template
+  preTrip: {
+    passed: Boolean,
+    criticalFailures: [String],
+    advisoryFailures: [String],
+    templateVersion: String
+  },
   description: String,
   location: {
     type: { type: String, enum: ['Point'], default: 'Point' },

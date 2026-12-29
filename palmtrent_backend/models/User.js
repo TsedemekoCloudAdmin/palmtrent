@@ -115,6 +115,7 @@ const userSchema = new mongoose.Schema({
           'vid_certificate',
           'zinara_license',
           'insurance_certificate',
+          'police_clearance',
           'reference',
           'other'
         ]
@@ -153,6 +154,14 @@ const userSchema = new mongoose.Schema({
       expiryDate: Date,
       classes: [String]
     },
+    // Contactable references (optional but recommended); Palmtrent calls them to verify
+    references: [{
+      name: String,
+      phone: String,
+      relationship: String,
+      company: String,
+      verified: { type: Boolean, default: false }
+    }],
     authorityChecks: [{
       documentType: String,
       authority: String,

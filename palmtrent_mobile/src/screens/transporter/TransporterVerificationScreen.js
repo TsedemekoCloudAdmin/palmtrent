@@ -23,8 +23,26 @@ const STEPS = [
   { id: 2, title: 'ID Document', icon: 'badge' },
   { id: 3, title: 'Driver License', icon: 'drive-eta' },
   { id: 4, title: 'Selfie', icon: 'camera-alt' },
-  { id: 5, title: 'Review', icon: 'check-circle' }
+  { id: 5, title: 'Background', icon: 'home' },
+  { id: 6, title: 'Review', icon: 'check-circle' }
 ];
+
+// Zimbabwe licence classes; trucks need Class 2 or higher (Class 1 or 2)
+const LICENSE_CLASSES = [
+  { id: '1', label: 'Class 1', hint: 'Buses' },
+  { id: '2', label: 'Class 2', hint: 'Heavy goods' },
+  { id: '3', label: 'Class 3', hint: 'Motorcycles' },
+  { id: '4', label: 'Class 4', hint: 'Light vehicles' },
+  { id: '5', label: 'Class 5', hint: 'Tractors / plant' }
+];
+
+// DD/MM/YYYY -> Date (or null when the text is not a real date)
+const parseDayMonthYear = (value) => {
+  const match = String(value || '').trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (!match) return null;
+  const date = new Date(Number(match[3]), Number(match[2]) - 1, Number(match[1]));
+  return date.getMonth() === Number(match[2]) - 1 ? date : null;
+};
 
 const TransporterVerificationScreen = ({ navigation }) => {
   const { user, token } = useAuth();
@@ -57,6 +75,14 @@ const TransporterVerificationScreen = ({ navigation }) => {
 
     // Selfie
     selfiePhoto: null,
+
+    // Background: proof of address and police clearance are mandatory, references recommended
+    proofOfAddress: null,
+    policeClearance: null,
+    references: [
+      { name: '', phone: '', relationship: '' },
+      { name: '', phone: '', relationship: '' }
+    ],
 
     // Consent
     consentGiven: false
@@ -142,16 +168,40 @@ const TransporterVerificationScreen = ({ navigation }) => {
           Alert.alert('Missing Document', 'Please upload the front of your ID document');
           return false;
         }
+        if (formData.idDocument.type === 'national_id' && !formData.idDocument.back) {
+          Alert.alert('Missing Document', 'Please upload the back of your national ID');
+          return false;
+        }
         return true;
-      case 3:
+      case 3: {
         if (!formData.driverLicense.front || !formData.driverLicense.licenseNumber) {
           Alert.alert('Missing Information', 'Please upload your driver license and enter the license number');
           return false;
         }
+        const expiry = parseDayMonthYear(formData.driverLicense.expiryDate);
+        if (!expiry) {
+          Alert.alert('Licence expiry', 'Enter the licence expiry date as DD/MM/YYYY');
+          return false;
+        }
+        if (expiry < new Date()) {
+          Alert.alert('Licence expired', 'Your driver licence has expired. Renew it before applying.');
+          return false;
+        }
+        if (!formData.driverLicense.classes.length) {
+          Alert.alert('Licence class', 'Select the class(es) on your licence. Trucks need Class 2 or higher.');
+          return false;
+        }
         return true;
+      }
       case 4:
         if (!formData.selfiePhoto) {
           Alert.alert('Missing Photo', 'Please take a selfie for verification');
+          return false;
+        }
+        return true;
+      case 5:
+        if (!formData.proofOfAddress || !formData.policeClearance) {
+          Alert.alert('Missing Document', 'Please upload your proof of address and police clearance certificate');
           return false;
         }
         return true;
@@ -193,6 +243,22 @@ const TransporterVerificationScreen = ({ navigation }) => {
     updateFormData('driverLicense.classes', newClasses);
   };
 
+  const updateReference = (index, field, value) => {
+    setFormData(prev => ({
+      ...prev,
+      references: prev.references.map((reference, i) => (i === index ? { ...reference, [field]: value } : reference))
+    }));
+  };
+
+  const appendPhoto = (formDataToSend, fieldName, photo, fileName) => {
+    if (!photo) return;
+    formDataToSend.append(fieldName, {
+      uri: Platform.OS === 'android' ? photo.uri : photo.uri.replace('file://', ''),
+      type: photo.type || 'image/jpeg',
+      name: fileName
+    });
+  };
+
   const handleSubmit = async () => {
     if (!formData.consentGiven) {
       Alert.alert('Consent Required', 'Please agree to the terms and conditions');
@@ -213,8 +279,13 @@ const TransporterVerificationScreen = ({ navigation }) => {
 
       // Driver license info
       uploadFormData.append('licenseNumber', formData.driverLicense.licenseNumber);
-      uploadFormData.append('licenseExpiry', formData.driverLicense.expiryDate);
+      const licenseExpiry = parseDayMonthYear(formData.driverLicense.expiryDate);
+      uploadFormData.append('licenseExpiry', licenseExpiry ? licenseExpiry.toISOString() : '');
       uploadFormData.append('licenseClasses', JSON.stringify(formData.driverLicense.classes));
+      uploadFormData.append('idDocumentType', formData.idDocument.type);
+      uploadFormData.append('references', JSON.stringify(
+        formData.references.filter(reference => reference.name.trim() && reference.phone.trim())
+      ));
 
       // ID Document front
       if (formData.idDocument.front) {
@@ -261,6 +332,10 @@ const TransporterVerificationScreen = ({ navigation }) => {
         });
       }
 
+      // Background documents
+      appendPhoto(uploadFormData, 'proofOfAddress', formData.proofOfAddress, 'proof_of_address.jpg');
+      appendPhoto(uploadFormData, 'policeClearance', formData.policeClearance, 'police_clearance.jpg');
+
       const response = await apiService.uploadRequest('/transporter/verify', uploadFormData);
 
       if (response.success) {
@@ -276,7 +351,7 @@ const TransporterVerificationScreen = ({ navigation }) => {
       }
     } catch (error) {
       console.error('Verification submit error:', error);
-      Alert.alert('Error', 'Failed to submit verification. Please try again.');
+      Alert.alert('Error', error.message || 'Failed to submit verification. Please try again.');
     } finally {
       setSubmitting(false);
     }
@@ -442,7 +517,7 @@ const TransporterVerificationScreen = ({ navigation }) => {
 
       <View style={styles.photoRow}>
         {renderPhotoUpload('idDocument.front', 'Front of ID *', formData.idDocument.front)}
-        {renderPhotoUpload('idDocument.back', 'Back of ID', formData.idDocument.back)}
+        {renderPhotoUpload('idDocument.back', formData.idDocument.type === 'passport' ? 'Back (optional)' : 'Back of ID *', formData.idDocument.back)}
       </View>
 
       <View style={styles.tipBox}>
@@ -475,7 +550,7 @@ const TransporterVerificationScreen = ({ navigation }) => {
       </View>
 
       <View style={styles.inputGroup}>
-        <Text style={styles.inputLabel}>Expiry Date</Text>
+        <Text style={styles.inputLabel}>Expiry Date *</Text>
         <TextInput
           style={styles.input}
           value={formData.driverLicense.expiryDate}
@@ -485,26 +560,27 @@ const TransporterVerificationScreen = ({ navigation }) => {
       </View>
 
       <View style={styles.inputGroup}>
-        <Text style={styles.inputLabel}>License Classes</Text>
+        <Text style={styles.inputLabel}>License Classes *</Text>
         <View style={styles.licenseClasses}>
-          {['A', 'B', 'C', 'D', 'E', 'EC'].map((cls) => (
+          {LICENSE_CLASSES.map((cls) => (
             <TouchableOpacity
-              key={cls}
+              key={cls.id}
               style={[
                 styles.licenseClassButton,
-                formData.driverLicense.classes.includes(cls) && styles.licenseClassButtonActive
+                formData.driverLicense.classes.includes(cls.id) && styles.licenseClassButtonActive
               ]}
-              onPress={() => toggleLicenseClass(cls)}
+              onPress={() => toggleLicenseClass(cls.id)}
             >
               <Text style={[
                 styles.licenseClassText,
-                formData.driverLicense.classes.includes(cls) && styles.licenseClassTextActive
+                formData.driverLicense.classes.includes(cls.id) && styles.licenseClassTextActive
               ]}>
-                {cls}
+                {cls.label}
               </Text>
             </TouchableOpacity>
           ))}
         </View>
+        <Text style={styles.photoHint}>Trucks and truck tractors need Class 2 or higher.</Text>
       </View>
     </View>
   );
@@ -564,6 +640,51 @@ const TransporterVerificationScreen = ({ navigation }) => {
 
   const renderStep5 = () => (
     <View style={styles.stepContent}>
+      <Text style={styles.stepTitle}>Address & Background</Text>
+      <Text style={styles.stepSubtitle}>Proof of residence and a police clearance certificate are required</Text>
+
+      <View style={styles.photoRow}>
+        {renderPhotoUpload('proofOfAddress', 'Proof of Address *', formData.proofOfAddress)}
+        {renderPhotoUpload('policeClearance', 'Police Clearance *', formData.policeClearance)}
+      </View>
+
+      <View style={styles.tipBox}>
+        <MaterialIcons name="lightbulb" size={20} color="#d97706" />
+        <Text style={styles.tipText}>
+          Proof of address: a utility bill or bank statement from the last 3 months, or a rental agreement.
+        </Text>
+      </View>
+
+      <Text style={[styles.inputLabel, { marginTop: 16 }]}>References (recommended)</Text>
+      <Text style={styles.photoHint}>Two contactable references, e.g. a previous employer or long-term client. Palmtrent will call them.</Text>
+      {formData.references.map((reference, index) => (
+        <View key={index} style={styles.inputGroup}>
+          <TextInput
+            style={styles.input}
+            value={reference.name}
+            onChangeText={(value) => updateReference(index, 'name', value)}
+            placeholder={`Reference ${index + 1} name`}
+          />
+          <TextInput
+            style={[styles.input, { marginTop: 8 }]}
+            value={reference.phone}
+            onChangeText={(value) => updateReference(index, 'phone', value)}
+            placeholder="Phone number"
+            keyboardType="phone-pad"
+          />
+          <TextInput
+            style={[styles.input, { marginTop: 8 }]}
+            value={reference.relationship}
+            onChangeText={(value) => updateReference(index, 'relationship', value)}
+            placeholder="Relationship (e.g. previous employer)"
+          />
+        </View>
+      ))}
+    </View>
+  );
+
+  const renderStep6 = () => (
+    <View style={styles.stepContent}>
       <Text style={styles.stepTitle}>Review & Submit</Text>
       <Text style={styles.stepSubtitle}>Please review your information before submitting</Text>
 
@@ -618,6 +739,22 @@ const TransporterVerificationScreen = ({ navigation }) => {
             />
             <Text style={styles.checklistText}>Selfie Photo</Text>
           </View>
+          <View style={styles.checklistItem}>
+            <MaterialIcons
+              name={formData.proofOfAddress ? 'check-circle' : 'radio-button-unchecked'}
+              size={20}
+              color={formData.proofOfAddress ? '#10b981' : '#9ca3af'}
+            />
+            <Text style={styles.checklistText}>Proof of Address</Text>
+          </View>
+          <View style={styles.checklistItem}>
+            <MaterialIcons
+              name={formData.policeClearance ? 'check-circle' : 'radio-button-unchecked'}
+              size={20}
+              color={formData.policeClearance ? '#10b981' : '#9ca3af'}
+            />
+            <Text style={styles.checklistText}>Police Clearance</Text>
+          </View>
         </View>
       </View>
 
@@ -670,6 +807,7 @@ const TransporterVerificationScreen = ({ navigation }) => {
         {currentStep === 3 && renderStep3()}
         {currentStep === 4 && renderStep4()}
         {currentStep === 5 && renderStep5()}
+        {currentStep === 6 && renderStep6()}
       </ScrollView>
 
       {/* Bottom Buttons */}

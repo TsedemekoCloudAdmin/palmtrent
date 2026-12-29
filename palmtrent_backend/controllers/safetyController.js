@@ -2,6 +2,16 @@ const SafetyReport = require('../models/SafetyReport');
 const Shipment = require('../models/Shipment');
 const { recordAudit } = require('../services/auditService');
 const notificationService = require('../services/notificationService');
+const {
+  PRE_TRIP_CHECKLIST_ITEMS,
+  PRE_TRIP_CHECKLIST_VERSION,
+  PRE_TRIP_CHECKLIST_MAX_AGE_HOURS,
+  evaluatePreTripChecklist,
+  getPreTripChecklistIssues
+} = require('../services/flowControlService');
+
+// The checklist can be (re)submitted any time before the cargo is picked up
+const PRE_TRIP_STATUSES = ['assigned', 'en_route_pickup'];
 
 function ownsShipment(shipment, userId, userType) {
   return userType === 'admin' ||
@@ -9,32 +19,92 @@ function ownsShipment(shipment, userId, userType) {
     shipment?.shipper?.toString() === userId;
 }
 
-exports.submitPreTripChecklist = async (req, res) => {
+exports.getPreTripChecklistTemplate = (req, res) => {
+  res.json({
+    success: true,
+    data: {
+      version: PRE_TRIP_CHECKLIST_VERSION,
+      maxAgeHours: PRE_TRIP_CHECKLIST_MAX_AGE_HOURS,
+      items: PRE_TRIP_CHECKLIST_ITEMS
+    }
+  });
+};
+
+// Whether the shipment's pre-trip checklist currently allows pickup, plus the latest submission
+exports.getPreTripChecklistStatus = async (req, res) => {
   try {
-    const { shipmentId, vehicleId, driverId, checklist = [], notes, location } = req.body;
-    const shipment = shipmentId ? await Shipment.findById(shipmentId) : null;
-    if (shipmentId && !ownsShipment(shipment, req.user.id, req.user.userType)) {
+    const shipment = await Shipment.findById(req.params.shipmentId);
+    if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (!ownsShipment(shipment, req.user.id, req.user.userType)) {
       return res.status(403).json({ success: false, message: 'Not authorized for this shipment' });
     }
 
-    const failedItems = checklist.filter(item => item.passed === false);
+    const latest = await SafetyReport.findOne({ shipment: shipment._id, type: 'pre_trip_checklist' }).sort({ createdAt: -1 });
+    const issues = await getPreTripChecklistIssues(shipment);
+    res.json({ success: true, data: { ready: issues.length === 0, issues, latest } });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Failed to load checklist status', error: error.message });
+  }
+};
+
+exports.submitPreTripChecklist = async (req, res) => {
+  try {
+    const { shipmentId, vehicleId, driverId, checklist = [], notes, location } = req.body;
+    if (!shipmentId) {
+      return res.status(400).json({ success: false, message: 'shipmentId is required for a pre-trip checklist' });
+    }
+    const shipment = await Shipment.findById(shipmentId);
+    if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    // Only the assigned transporter signs the vehicle off for the trip
+    if (req.user.userType !== 'admin' && shipment.transporter?.toString() !== req.user.id) {
+      return res.status(403).json({ success: false, message: 'Not authorized for this shipment' });
+    }
+    if (!PRE_TRIP_STATUSES.includes(shipment.status)) {
+      return res.status(400).json({ success: false, message: 'The pre-trip checklist can only be submitted before pickup' });
+    }
+
+    const result = evaluatePreTripChecklist(checklist);
+    if (result.missing.length) {
+      return res.status(400).json({
+        success: false,
+        message: `Answer every checklist item: ${result.missing.join(', ')}`,
+        missing: result.missing
+      });
+    }
+
+    const blocked = result.criticalFailures.length > 0;
     const report = await SafetyReport.create({
       reporter: req.user.id,
-      shipment: shipmentId,
-      booking: shipment?.booking,
-      vehicle: vehicleId || shipment?.vehicle,
-      driver: driverId,
+      shipment: shipment._id,
+      booking: shipment.booking,
+      vehicle: shipment.vehicle || vehicleId,
+      driver: driverId || shipment.assignedDriver,
       type: 'pre_trip_checklist',
-      severity: failedItems.length ? 'high' : 'low',
-      status: failedItems.length ? 'open' : 'resolved',
-      checklist,
+      severity: blocked ? 'high' : (result.advisoryFailures.length ? 'medium' : 'low'),
+      status: blocked ? 'open' : (result.advisoryFailures.length ? 'acknowledged' : 'resolved'),
+      checklist: result.items,
+      preTrip: {
+        passed: result.passed,
+        criticalFailures: result.criticalFailures,
+        advisoryFailures: result.advisoryFailures,
+        templateVersion: PRE_TRIP_CHECKLIST_VERSION
+      },
       description: notes,
       location
     });
 
-    if (failedItems.length && shipment) {
-      shipment.status = 'incident';
-      await shipment.save();
+    // A failed critical item blocks pickup (see assertPreTripChecklistPassed); ops is told so
+    // they can help the driver or reassign the job.
+    if (blocked) {
+      try {
+        await notificationService.notifyRole('admin', 'system_message', 'Pre-trip check failed',
+          `${shipment.bookingReference || 'A shipment'} is blocked: ${result.criticalFailures.join(', ')}`, {
+            reportId: report._id.toString(),
+            shipmentId: shipment._id.toString()
+          });
+      } catch (notifyError) {
+        console.error('Pre-trip checklist notification error:', notifyError);
+      }
     }
 
     await recordAudit({
@@ -42,11 +112,23 @@ exports.submitPreTripChecklist = async (req, res) => {
       action: 'safety.pre_trip_submitted',
       entityType: 'SafetyReport',
       entityId: report._id,
-      after: { status: report.status, severity: report.severity, failedItems: failedItems.length },
+      after: {
+        status: report.status,
+        severity: report.severity,
+        passed: result.passed,
+        criticalFailures: result.criticalFailures.length,
+        advisoryFailures: result.advisoryFailures.length
+      },
       req
     });
 
-    res.status(201).json({ success: true, message: 'Pre-trip checklist submitted', data: report });
+    res.status(201).json({
+      success: true,
+      message: blocked
+        ? 'Checklist recorded. The trip is blocked until the failed critical items are fixed and the checklist is resubmitted.'
+        : 'Pre-trip checklist passed',
+      data: report
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to submit checklist', error: error.message });
   }

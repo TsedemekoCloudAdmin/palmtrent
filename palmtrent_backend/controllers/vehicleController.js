@@ -427,21 +427,31 @@ exports.createVehicle = async (req, res) => {
   }
 };
 
-// Attach a verification document (license, roadworthy certificate, or permit) to a
-// vehicle. The file itself is uploaded separately via /uploads/documents; this
-// stores the resulting URL and metadata on the vehicle so admins can verify it.
+// Attach a verification document to a vehicle: registration book (Blue Book), ZINARA
+// licence, VID roadworthy certificate, insurance certificate or a permit. The file is
+// uploaded separately via /uploads/documents; this stores the resulting URL and
+// metadata on the vehicle so admins can verify it.
+const VEHICLE_DOCUMENT_TYPES = ['registration', 'license', 'roadworthy', 'insurance', 'permit'];
+
 exports.addVehicleDocument = async (req, res) => {
   try {
-    const { docType, url, number, expiryDate, permitType } = req.body;
+    const { docType, url, number, expiryDate, permitType, provider } = req.body;
     if (!docType || !url) {
       return res.status(400).json({ success: false, message: 'Document type and file URL are required.' });
     }
-    // Without an expiry date the compliance checks and expiry alerts never fire
+    if (!VEHICLE_DOCUMENT_TYPES.includes(docType)) {
+      return res.status(400).json({ success: false, message: 'Unsupported document type.' });
+    }
+    // Without an expiry date the compliance checks and expiry alerts never fire. The
+    // registration book is the exception: it does not expire.
     const expiry = expiryDate ? new Date(expiryDate) : null;
-    if (!expiry || Number.isNaN(expiry.getTime())) {
+    if (expiry && Number.isNaN(expiry.getTime())) {
       return res.status(400).json({ success: false, message: 'A valid document expiry date is required.' });
     }
-    if (expiry <= new Date()) {
+    if (!expiry && docType !== 'registration') {
+      return res.status(400).json({ success: false, message: 'A valid document expiry date is required.' });
+    }
+    if (expiry && expiry <= new Date()) {
       return res.status(400).json({ success: false, message: 'This document has already expired. Upload a current one.' });
     }
 
@@ -455,15 +465,22 @@ exports.addVehicleDocument = async (req, res) => {
 
     vehicle.documents = vehicle.documents || {};
 
-    if (docType === 'license') {
+    if (docType === 'registration') {
+      vehicle.documents.registration = { number, expiryDate: expiry || undefined, document: url };
+    } else if (docType === 'license') {
       vehicle.documents.license = { number, expiryDate: expiry, document: url };
     } else if (docType === 'roadworthy') {
       vehicle.documents.roadworthyCertificate = { number, expiryDate: expiry, document: url };
-    } else if (docType === 'permit') {
+    } else if (docType === 'insurance') {
+      // Kept on vehicle.insurance because matching and expiry alerts read it from there
+      vehicle.insurance = vehicle.insurance || {};
+      vehicle.insurance.document = url;
+      vehicle.insurance.expiryDate = expiry;
+      if (number) vehicle.insurance.policyNumber = number;
+      if (provider) vehicle.insurance.provider = provider;
+    } else {
       vehicle.documents.permits = vehicle.documents.permits || [];
       vehicle.documents.permits.push({ type: permitType || 'permit', number, expiryDate: expiry, document: url });
-    } else {
-      return res.status(400).json({ success: false, message: 'Unsupported document type.' });
     }
 
     // A new/updated document means the vehicle should be re-reviewed.
@@ -967,6 +984,12 @@ exports.uploadVehiclePhoto = async (req, res) => {
         message: 'No photo uploaded'
       });
     }
+    if (!photoType) {
+      return res.status(400).json({
+        success: false,
+        message: 'Photo type (e.g. front, back, leftSide, rightSide, cargoArea) is required'
+      });
+    }
 
     const finalized = await finalizeUploadedFile(req.file, 'vehicles');
     const photoUrl = finalized.url;
@@ -997,6 +1020,11 @@ exports.uploadVehiclePhoto = async (req, res) => {
         storageKey: finalized.key,
         storageProvider: finalized.provider
       });
+    }
+
+    // New photos on a rejected vehicle put it back in the review queue
+    if (vehicle.verification?.status === 'rejected' || vehicle.verification?.status === 'not_started') {
+      vehicle.verification.status = 'pending';
     }
 
     await vehicle.save();

@@ -20,6 +20,10 @@ const {
   assertShipmentTransition,
   assertTransporterEligible,
   assertVehicleAssignable,
+  findAssignableVehicle,
+  assertLicenceCoversVehicles,
+  assertPreTripChecklistPassed,
+  getMissingVerificationDocuments,
   isPaymentConfirmed
 } = require('../services/flowControlService');
 const { claimBookingForTransporter } = require('../services/jobClaimService');
@@ -62,6 +66,27 @@ function applyStatusFilter(query, status) {
   return query;
 }
 
+// Accepts ISO dates and the DD/MM/YYYY format typed in the mobile app
+function parseDateInput(value) {
+  if (!value) return null;
+  const match = String(value).trim().match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/);
+  const date = match
+    ? new Date(Date.UTC(Number(match[3]), Number(match[2]) - 1, Number(match[1])))
+    : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function parseJsonList(value) {
+  if (!value) return [];
+  if (Array.isArray(value)) return value;
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 exports.submitVerification = async (req, res) => {
   try {
     if (req.user.userType !== 'transporter') {
@@ -80,16 +105,63 @@ exports.submitVerification = async (req, res) => {
       province,
       licenseNumber,
       licenseExpiry,
-      licenseClasses
+      licenseClasses,
+      idDocumentType,
+      references
     } = req.body;
 
     const documentTypeByField = {
-      idFront: 'national_id_front',
+      // A passport photo page replaces both sides of the national ID
+      idFront: idDocumentType === 'passport' ? 'passport' : 'national_id_front',
       idBack: 'national_id_back',
       licenseFront: 'driver_license_front',
       licenseBack: 'driver_license_back',
-      selfie: 'selfie'
+      selfie: 'selfie',
+      proofOfAddress: 'proof_of_address',
+      policeClearance: 'police_clearance'
     };
+
+    const parsedLicenseClasses = (() => {
+      if (!licenseClasses) return [];
+      try {
+        return Array.isArray(licenseClasses) ? licenseClasses : JSON.parse(licenseClasses);
+      } catch {
+        return String(licenseClasses).split(',').map(item => item.trim()).filter(Boolean);
+      }
+    })();
+    const licenseExpiryDate = parseDateInput(licenseExpiry);
+
+    const user = await User.findById(req.user.id);
+    const existingVerification = user.verification?.toObject?.() || user.verification || {};
+
+    // Refuse incomplete submissions up front: the licence details and every mandatory
+    // document (already on file or uploaded now) must be present before review.
+    if (!licenseNumber || !licenseExpiryDate || !parsedLicenseClasses.length) {
+      return res.status(400).json({
+        success: false,
+        message: 'Licence number, licence expiry date and licence class are required'
+      });
+    }
+    if (licenseExpiryDate < new Date()) {
+      return res.status(400).json({ success: false, message: 'Your driver licence has expired. Renew it before applying.' });
+    }
+    const incomingDocuments = Object.entries(req.files || {})
+      .filter(([, files]) => files?.length)
+      .map(([fieldName]) => ({ type: documentTypeByField[fieldName] || 'other', url: 'pending-upload' }));
+    const missingDocuments = getMissingVerificationDocuments({
+      userType: 'transporter',
+      verification: {
+        driverLicense: { number: licenseNumber, expiryDate: licenseExpiryDate, classes: parsedLicenseClasses },
+        documents: [...(existingVerification.documents || []), ...incomingDocuments]
+      }
+    });
+    if (missingDocuments.length) {
+      return res.status(400).json({
+        success: false,
+        message: `Missing required documents: ${missingDocuments.join(', ')}`,
+        missingDocuments
+      });
+    }
 
     const uploadedDocuments = [];
     for (const [fieldName, files] of Object.entries(req.files || {})) {
@@ -107,18 +179,18 @@ exports.submitVerification = async (req, res) => {
       }
     }
 
-    const parsedLicenseClasses = (() => {
-      if (!licenseClasses) return [];
-      try {
-        return Array.isArray(licenseClasses) ? licenseClasses : JSON.parse(licenseClasses);
-      } catch {
-        return String(licenseClasses).split(',').map(item => item.trim()).filter(Boolean);
-      }
-    })();
+    // Up to two contactable references (optional but recommended)
+    const parsedReferences = parseJsonList(references)
+      .map(reference => ({
+        name: String(reference?.name || '').trim(),
+        phone: String(reference?.phone || '').trim(),
+        relationship: String(reference?.relationship || '').trim(),
+        company: String(reference?.company || '').trim()
+      }))
+      .filter(reference => reference.name && reference.phone)
+      .slice(0, 2);
 
-    const user = await User.findById(req.user.id);
     user.fullName = fullName || user.fullName;
-    const existingVerification = user.verification?.toObject?.() || user.verification || {};
 
     user.verification = {
       ...existingVerification,
@@ -127,16 +199,17 @@ exports.submitVerification = async (req, res) => {
       submittedAt: new Date(),
       personalInfo: {
         idNumber,
-        dateOfBirth: dateOfBirth ? new Date(dateOfBirth) : undefined,
+        dateOfBirth: parseDateInput(dateOfBirth) || undefined,
         address,
         city,
         province
       },
       driverLicense: {
         number: licenseNumber,
-        expiryDate: licenseExpiry ? new Date(licenseExpiry) : undefined,
+        expiryDate: licenseExpiryDate,
         classes: parsedLicenseClasses
       },
+      references: parsedReferences.length ? parsedReferences : (existingVerification.references || []),
       documents: [
         ...(user.verification?.documents || []),
         ...uploadedDocuments
@@ -526,16 +599,25 @@ exports.acceptJob = async (req, res) => {
       });
     }
 
-    await assertTransporterEligible(transporterId);
+    const transporter = await assertTransporterEligible(transporterId);
     assertBookingTransition(booking.status, 'transporter_assigned');
 
     const requestedVehicleIds = vehicleAssignments
       .map(item => item.vehicle || item.vehicleId || item)
       .filter(Boolean);
 
+    const assignedVehicles = [];
     for (const vehicleId of requestedVehicleIds) {
-      await assertVehicleAssignable(vehicleId, transporterId);
+      assignedVehicles.push(await assertVehicleAssignable(vehicleId, transporterId));
     }
+    // Every job needs an approved, compliant vehicle. When the app did not choose one,
+    // take the transporter's first vehicle that qualifies (or explain why none does).
+    if (!assignedVehicles.length) {
+      const vehicle = await findAssignableVehicle(transporterId);
+      assignedVehicles.push(vehicle);
+      requestedVehicleIds.push(vehicle._id);
+    }
+    await assertLicenceCoversVehicles(transporter, assignedVehicles);
 
     const linkedRentals = await Rental.find({
       _id: { $in: linkedRentalIds },
@@ -1054,6 +1136,12 @@ exports.confirmPickup = async (req, res) => {
       });
     }
 
+    // Pickup is where the loaded trip begins, so the vehicle must have passed today's
+    // pre-trip safety checklist (no failed critical item) for this shipment.
+    if (shipment.status === 'en_route_pickup' || shipment.status === 'assigned') {
+      await assertPreTripChecklistPassed(shipment);
+    }
+
     const evidence = validateShipmentEvidence({
       photos,
       signature,
@@ -1117,9 +1205,10 @@ exports.confirmPickup = async (req, res) => {
     });
   } catch (error) {
     console.error('Confirm pickup error:', error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
-      message: 'Failed to confirm pickup'
+      message: error.statusCode ? error.message : 'Failed to confirm pickup',
+      code: error.code
     });
   }
 };

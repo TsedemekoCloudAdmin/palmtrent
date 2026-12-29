@@ -19,10 +19,24 @@ import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import * as ImagePicker from 'expo-image-picker';
 import apiService from '../../services/apiService';
 
+// Mandatory documents first; an admin cannot approve the vehicle until each is uploaded.
+// The registration book does not expire, so its expiry date is optional.
 const DOC_TYPES = [
-  { id: 'license', label: 'Vehicle License', icon: 'badge', hint: 'Current vehicle license disc' },
-  { id: 'roadworthy', label: 'Roadworthy Certificate', icon: 'verified-user', hint: 'Valid roadworthiness certificate' },
+  { id: 'registration', label: 'Registration Book (Blue Book)', icon: 'menu-book', hint: 'Owner name and vehicle details must match', required: true, expiryOptional: true },
+  { id: 'license', label: 'ZINARA License', icon: 'badge', hint: 'Current annual road service license', required: true },
+  { id: 'roadworthy', label: 'VID Certificate', icon: 'verified-user', hint: 'Current VID roadworthiness certificate', required: true },
+  { id: 'insurance', label: 'Insurance Certificate', icon: 'security', hint: 'At least third-party liability, covering commercial use', required: true, askProvider: true },
   { id: 'permit', label: 'Operating Permit', icon: 'article', hint: 'Route or operating permit (optional)' }
+];
+
+// Front, back, both sides and the cargo area are required; photos are refreshed every 6 months
+const PHOTO_TYPES = [
+  { key: 'front', label: 'Front', aliases: ['front'] },
+  { key: 'back', label: 'Back', aliases: ['back', 'rear'] },
+  { key: 'leftSide', label: 'Left side', aliases: ['leftSide', 'left'] },
+  { key: 'rightSide', label: 'Right side', aliases: ['rightSide', 'right'] },
+  { key: 'cargoArea', label: 'Cargo area', aliases: ['cargoArea', 'cargo'] },
+  { key: 'interior', label: 'Interior (optional)', aliases: ['interior'], optional: true }
 ];
 
 const VehicleDocumentsScreen = ({ navigation, route }) => {
@@ -33,8 +47,10 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
   // Number and expiry are captured before the photo so expired documents block the vehicle
   const [pendingDoc, setPendingDoc] = useState(null);
   const [docNumber, setDocNumber] = useState('');
+  const [docProvider, setDocProvider] = useState('');
   const [expiryDate, setExpiryDate] = useState(null);
   const [showDatePicker, setShowDatePicker] = useState(false);
+  const [uploadingPhoto, setUploadingPhoto] = useState(null);
 
   const loadVehicle = useCallback(async () => {
     if (!vehicleId) { setLoading(false); return; }
@@ -53,6 +69,11 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
 
   const existingDoc = (docType) => {
     const docs = vehicle?.documents || {};
+    if (docType === 'registration') return docs.registration?.document ? docs.registration : null;
+    if (docType === 'insurance') {
+      const insurance = vehicle?.insurance || {};
+      return insurance.document ? { document: insurance.document, number: insurance.policyNumber, expiryDate: insurance.expiryDate } : null;
+    }
     if (docType === 'license') return docs.license?.document ? docs.license : null;
     if (docType === 'roadworthy') return docs.roadworthyCertificate?.document ? docs.roadworthyCertificate : null;
     if (docType === 'permit') return (docs.permits || []).filter(p => p.document);
@@ -84,7 +105,8 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
         docType: docType.id,
         url,
         number: details.number || undefined,
-        expiryDate: details.expiryDate.toISOString()
+        provider: details.provider || undefined,
+        expiryDate: details.expiryDate ? details.expiryDate.toISOString() : undefined
       });
       await loadVehicle();
       Alert.alert('Uploaded', `${docType.label} attached. Your vehicle will be reviewed for verification.`);
@@ -97,6 +119,7 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
 
   const chooseSource = (docType) => {
     setDocNumber('');
+    setDocProvider('');
     setExpiryDate(null);
     setShowDatePicker(false);
     setPendingDoc(docType);
@@ -104,10 +127,37 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
 
   const uploadPending = (fromCamera) => {
     const docType = pendingDoc;
-    const details = { number: docNumber.trim(), expiryDate };
+    const details = { number: docNumber.trim(), provider: docProvider.trim(), expiryDate };
     setPendingDoc(null);
     pickAndUpload(docType, fromCamera, details);
   };
+
+  const existingPhoto = (photoType) => (vehicle?.photos || [])
+    .find(photo => photo?.url && photoType.aliases.includes(photo.type));
+
+  const takeVehiclePhoto = async (photoType) => {
+    try {
+      const perm = await ImagePicker.requestCameraPermissionsAsync();
+      if (perm.status !== 'granted') {
+        Alert.alert('Permission required', 'Please allow camera access to photograph the vehicle.');
+        return;
+      }
+      const result = await ImagePicker.launchCameraAsync({ quality: 0.7 });
+      if (result.canceled || !result.assets?.length) return;
+
+      setUploadingPhoto(photoType.key);
+      const response = await apiService.uploadVehiclePhoto(vehicleId, result.assets[0].uri, photoType.key);
+      if (!response.success) throw new Error(response.message || 'Could not upload the photo.');
+      await loadVehicle();
+    } catch (error) {
+      Alert.alert('Upload failed', error.message || 'Unable to upload the photo.');
+    } finally {
+      setUploadingPhoto(null);
+    }
+  };
+
+  // Expiry is mandatory except for documents that never expire (registration book)
+  const canUploadPending = Boolean(pendingDoc && (expiryDate || pendingDoc.expiryOptional));
 
   const onExpiryChange = (event, date) => {
     if (Platform.OS === 'android') setShowDatePicker(false);
@@ -144,9 +194,49 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
 
       <ScrollView contentContainerStyle={styles.content}>
         <Text style={styles.intro}>
-          Upload your vehicle's verification documents. An admin reviews them before the
-          vehicle can be assigned to jobs.
+          Upload your vehicle's verification documents and photos. Items marked * are
+          required: an admin reviews them before the vehicle can be assigned to jobs.
         </Text>
+
+        {vehicle?.verification?.status === 'rejected' && vehicle.verification.rejectionReason ? (
+          <View style={styles.rejectedBanner}>
+            <MaterialIcons name="error-outline" size={18} color="#b91c1c" />
+            <Text style={styles.rejectedText}>Not approved: {vehicle.verification.rejectionReason}</Text>
+          </View>
+        ) : null}
+
+        <View style={styles.card}>
+          <View style={styles.cardHeader}>
+            <MaterialIcons name="photo-camera" size={22} color="#0C2D48" />
+            <View style={styles.cardHeaderText}>
+              <Text style={styles.cardTitle}>Vehicle Photos *</Text>
+              <Text style={styles.cardHint}>Licence plate visible; note any existing damage. Update every 6 months.</Text>
+            </View>
+          </View>
+          <View style={styles.photoGrid}>
+            {PHOTO_TYPES.map((photoType) => {
+              const photo = existingPhoto(photoType);
+              const isUploading = uploadingPhoto === photoType.key;
+              return (
+                <TouchableOpacity
+                  key={photoType.key}
+                  style={[styles.photoTile, photo && styles.photoTileDone]}
+                  onPress={() => takeVehiclePhoto(photoType)}
+                  disabled={Boolean(uploadingPhoto) || !vehicleId}
+                >
+                  {isUploading ? (
+                    <ActivityIndicator size="small" color="#0C2D48" />
+                  ) : photo ? (
+                    <MaterialIcons name="check-circle" size={24} color="#16a34a" />
+                  ) : (
+                    <MaterialIcons name="add-a-photo" size={24} color="#6b7280" />
+                  )}
+                  <Text style={styles.photoLabel}>{photoType.label}</Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        </View>
 
         {DOC_TYPES.map((docType) => {
           const isUploading = uploadingType === docType.id;
@@ -157,7 +247,7 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
               <View style={styles.cardHeader}>
                 <MaterialIcons name={docType.icon} size={22} color="#0C2D48" />
                 <View style={styles.cardHeaderText}>
-                  <Text style={styles.cardTitle}>{docType.label}</Text>
+                  <Text style={styles.cardTitle}>{docType.label}{docType.required ? ' *' : ''}</Text>
                   <Text style={styles.cardHint}>{docType.hint}</Text>
                 </View>
               </View>
@@ -198,7 +288,7 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
             <Text style={styles.cardTitle}>{pendingDoc?.label}</Text>
             <Text style={styles.cardHint}>Enter the details printed on the document.</Text>
 
-            <Text style={styles.fieldLabel}>Document number</Text>
+            <Text style={styles.fieldLabel}>{pendingDoc?.askProvider ? 'Policy number' : 'Document number'}</Text>
             <TextInput
               style={styles.input}
               value={docNumber}
@@ -207,7 +297,19 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
               autoCapitalize="characters"
             />
 
-            <Text style={styles.fieldLabel}>Expiry date *</Text>
+            {pendingDoc?.askProvider && (
+              <>
+                <Text style={styles.fieldLabel}>Insurer</Text>
+                <TextInput
+                  style={styles.input}
+                  value={docProvider}
+                  onChangeText={setDocProvider}
+                  placeholder="e.g. Old Mutual"
+                />
+              </>
+            )}
+
+            <Text style={styles.fieldLabel}>{pendingDoc?.expiryOptional ? 'Expiry date (if any)' : 'Expiry date *'}</Text>
             <TouchableOpacity style={styles.input} onPress={() => setShowDatePicker(true)}>
               <Text style={expiryDate ? styles.inputText : styles.placeholderText}>
                 {expiryDate ? expiryDate.toLocaleDateString() : 'Select expiry date'}
@@ -224,11 +326,11 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
             )}
 
             <View style={styles.modalActions}>
-              <TouchableOpacity style={[styles.uploadButton, styles.modalAction, !expiryDate && styles.disabled]} disabled={!expiryDate} onPress={() => uploadPending(true)}>
+              <TouchableOpacity style={[styles.uploadButton, styles.modalAction, !canUploadPending && styles.disabled]} disabled={!canUploadPending} onPress={() => uploadPending(true)}>
                 <MaterialIcons name="photo-camera" size={18} color="#0C2D48" />
                 <Text style={styles.uploadButtonText}>Take Photo</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={[styles.uploadButton, styles.modalAction, !expiryDate && styles.disabled]} disabled={!expiryDate} onPress={() => uploadPending(false)}>
+              <TouchableOpacity style={[styles.uploadButton, styles.modalAction, !canUploadPending && styles.disabled]} disabled={!canUploadPending} onPress={() => uploadPending(false)}>
                 <MaterialIcons name="photo-library" size={18} color="#0C2D48" />
                 <Text style={styles.uploadButtonText}>Gallery</Text>
               </TouchableOpacity>
@@ -302,6 +404,22 @@ const styles = StyleSheet.create({
   modalAction: { flex: 1 },
   disabled: { opacity: 0.4 },
   cancelText: { textAlign: 'center', color: '#6b7280', paddingVertical: 8, fontSize: 14 },
+  rejectedBanner: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: '#fef2f2', borderRadius: 8, padding: 12 },
+  rejectedText: { flex: 1, color: '#b91c1c', fontSize: 13 },
+  photoGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  photoTile: {
+    width: '31%',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 12,
+    borderWidth: 1,
+    borderColor: '#d1d5db',
+    borderStyle: 'dashed',
+    borderRadius: 8,
+  },
+  photoTileDone: { borderStyle: 'solid', borderColor: '#16a34a', backgroundColor: '#f0fdf4' },
+  photoLabel: { fontSize: 12, color: '#374151', textAlign: 'center' },
 });
 
 export default VehicleDocumentsScreen;

@@ -13,15 +13,22 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import apiService from '../../services/apiService';
 import { cleanLabel } from '../../utils/labels';
+import {
+  PreTripSafetyChecklist,
+  usePreTripChecklistTemplate,
+  getChecklistSummary,
+  buildChecklistPayload
+} from './PickupChecklistScreen';
 
 const AcceptJobConfirmationScreen = ({ navigation, route }) => {
   const { job, jobId } = route.params || {};
+  // Commitments stay on the phone; the vehicle safety check is graded and stored by the server
   const [checklist, setChecklist] = useState({
-    documents: false,
-    vehicle: false,
     availability: false,
     route: false
   });
+  const { template: safetyTemplate, error: safetyTemplateError, reload: reloadSafetyTemplate } = usePreTripChecklistTemplate();
+  const [safetyAnswers, setSafetyAnswers] = useState({});
   const [loading, setLoading] = useState(!job && jobId);
   const [accepting, setAccepting] = useState(false);
   const [jobData, setJobData] = useState(job || null);
@@ -77,7 +84,11 @@ const AcceptJobConfirmationScreen = ({ navigation, route }) => {
     }
   };
 
-  const allChecked = Object.values(checklist).every(v => v);
+  const safetyItems = safetyTemplate?.items || [];
+  const safetySummary = getChecklistSummary(safetyItems, safetyAnswers);
+  // Spec: the vehicle safety check must be complete (no failed critical item) before accepting
+  const safetyCleared = safetySummary.complete && safetySummary.criticalFailures.length === 0;
+  const allChecked = Object.values(checklist).every(v => v) && safetyCleared;
   const currentJobId = jobData?._id || jobData?.id || jobId;
   const getItemId = (item) => item?._id || item?.id;
   const rentalBlocksAcceptance = linkedRental && !['confirmed', 'active'].includes(linkedRental.status);
@@ -176,6 +187,13 @@ const AcceptJobConfirmationScreen = ({ navigation, route }) => {
   };
 
   const handleAcceptJob = async () => {
+    if (safetySummary.criticalFailures.length) {
+      Alert.alert(
+        'Vehicle not ready',
+        `Fix these before accepting: ${safetySummary.criticalFailures.map(item => item.label).join(', ')}`
+      );
+      return;
+    }
     if (!allChecked) {
       Alert.alert('Complete Checklist', 'Please confirm all checklist items before accepting the job.');
       return;
@@ -193,6 +211,19 @@ const AcceptJobConfirmationScreen = ({ navigation, route }) => {
       });
 
       if (response.success) {
+        // Record the safety check against the new shipment; pickup is blocked server-side
+        // until a passing checklist exists, so a failure here is redone at pickup.
+        if (response.data?.shipmentId) {
+          try {
+            await apiService.submitPreTripChecklist({
+              shipmentId: response.data.shipmentId,
+              vehicleId: selectedVehicleId || undefined,
+              checklist: buildChecklistPayload(safetyItems, safetyAnswers)
+            });
+          } catch (checklistError) {
+            Alert.alert('Safety check not saved', `${checklistError.message || 'Could not save the safety check.'} You will be asked to complete it again at pickup.`);
+          }
+        }
         navigation.navigate('JobAccepted', {
           job: jobData,
           shipmentId: response.data?.shipmentId,
@@ -427,23 +458,29 @@ const AcceptJobConfirmationScreen = ({ navigation, route }) => {
 
         <View style={styles.section}>
           <View style={styles.card}>
+            <Text style={styles.cardTitle}>Vehicle Safety Check</Text>
+            <Text style={styles.cardSubtitle}>
+              Check every item on the vehicle you will use. A failed critical item must be fixed before you can accept or start the trip.
+            </Text>
+            {safetyTemplateError ? (
+              <TouchableOpacity onPress={reloadSafetyTemplate}>
+                <Text style={styles.checklistHint}>{safetyTemplateError} — tap to retry</Text>
+              </TouchableOpacity>
+            ) : !safetyTemplate ? (
+              <ActivityIndicator color="#0C2D48" />
+            ) : (
+              <PreTripSafetyChecklist items={safetyItems} answers={safetyAnswers} onChange={setSafetyAnswers} />
+            )}
+          </View>
+        </View>
+
+        <View style={styles.section}>
+          <View style={styles.card}>
             <Text style={styles.cardTitle}>Pre-Acceptance Checklist</Text>
             <Text style={styles.cardSubtitle}>
               Confirm each item before accepting
             </Text>
             <View style={styles.checklist}>
-              <ChecklistItem
-                checked={checklist.documents}
-                onChange={(val) => setChecklist({ ...checklist, documents: val })}
-                label="All documents are valid and current"
-                sublabel="License, VID, ZINARA, Insurance"
-              />
-              <ChecklistItem
-                checked={checklist.vehicle}
-                onChange={(val) => setChecklist({ ...checklist, vehicle: val })}
-                label="Vehicle is roadworthy and fueled"
-                sublabel={`Sufficient fuel for ${displayData.distance || 'the'} km journey`}
-              />
               <ChecklistItem
                 checked={checklist.availability}
                 onChange={(val) => setChecklist({ ...checklist, availability: val })}
@@ -512,7 +549,9 @@ const AcceptJobConfirmationScreen = ({ navigation, route }) => {
 
           {!allChecked && (
             <Text style={styles.checklistHint}>
-              Complete all checklist items to accept
+              {safetySummary.criticalFailures.length
+                ? 'A critical safety item failed. Fix it before accepting'
+                : 'Complete all checklist items to accept'}
             </Text>
           )}
           {rentalBlocksAcceptance && (

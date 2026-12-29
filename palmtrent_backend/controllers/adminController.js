@@ -14,6 +14,8 @@ const paymentService = require('../services/paymentService');
 const rentalPaymentService = require('../services/rentalPaymentService');
 const rentalOperationsService = require('../services/rentalOperationsService');
 const { applyClaimStatusUpdate } = require('./claimsController');
+const notificationService = require('../services/notificationService');
+const { getMissingVerificationDocuments, getVehicleDocumentGaps } = require('../services/flowControlService');
 const {
   listIntegrationSettings,
   updateIntegrationSetting,
@@ -501,7 +503,7 @@ exports.updateUser = async (req, res) => {
 // @access  Private/Admin
 exports.verifyUser = async (req, res) => {
   try {
-    const { status, notes, authorityChecks = [], documentChecks = [] } = req.body;
+    const { status, notes, rejectionReason, authorityChecks = [], documentChecks = [] } = req.body;
 
     const user = await User.findById(req.params.id);
 
@@ -510,6 +512,12 @@ exports.verifyUser = async (req, res) => {
     }
 
     const approved = ['verified', 'approved'].includes(status);
+    const rejected = status === 'rejected';
+    const reason = String(rejectionReason || notes || '').trim();
+    if (rejected && !reason) {
+      return res.status(400).json({ success: false, message: 'A reason is required to reject a verification' });
+    }
+
     const existingVerification = user.verification?.toObject?.() || user.verification || {};
     const normalizedAuthorityChecks = normalizeAuthorityChecks(authorityChecks, req.user._id);
     const documentAuthorityChecks = normalizeAuthorityChecks(documentChecks, req.user._id);
@@ -518,12 +526,31 @@ exports.verifyUser = async (req, res) => {
       documentChecks,
       req.user._id
     );
+
+    // Approval is refused while any mandatory document or licence detail is missing
+    if (approved) {
+      const missingDocuments = getMissingVerificationDocuments({
+        userType: user.userType,
+        roles: user.roles,
+        verification: { ...existingVerification, documents: updatedDocuments }
+      });
+      if (missingDocuments.length) {
+        return res.status(400).json({
+          success: false,
+          message: `Cannot approve: missing ${missingDocuments.join(', ')}`,
+          missingDocuments
+        });
+      }
+    }
+
     user.verification = {
       ...existingVerification,
       status: approved ? 'approved' : status,
       isVerified: approved,
       verifiedAt: approved ? new Date() : null,
       verifiedBy: req.user._id,
+      rejectedAt: rejected ? new Date() : existingVerification.rejectedAt,
+      rejectionReason: rejected ? reason : (approved ? undefined : existingVerification.rejectionReason),
       notes,
       documents: updatedDocuments,
       authorityChecks: [
@@ -545,6 +572,22 @@ exports.verifyUser = async (req, res) => {
           'verification.verifiedBy': req.user._id
         }
       );
+    }
+
+    if (approved || rejected) {
+      try {
+        await notificationService.notify(
+          user._id,
+          'system_message',
+          approved ? 'Verification approved' : 'Verification not approved',
+          approved
+            ? 'Your documents have been verified. You can now accept jobs on Palmtrent.'
+            : `Your verification was not approved: ${reason}. Update your documents and resubmit.`,
+          { category: 'verification', status: approved ? 'approved' : 'rejected' }
+        );
+      } catch (notifyError) {
+        console.error('Verification decision notification error:', notifyError);
+      }
     }
 
     await recordAudit({
@@ -664,7 +707,11 @@ exports.getVehicles = async (req, res) => {
 
     res.status(200).json({
       success: true,
-      data: vehicles,
+      // Mandatory documents/photos still missing, so reviewers see gaps before deciding
+      data: vehicles.map(vehicle => ({
+        ...(vehicle.toObject ? vehicle.toObject() : vehicle),
+        missingDocuments: getVehicleDocumentGaps(vehicle)
+      })),
       pagination: {
         page: parseInt(page),
         limit: parseInt(limit),
@@ -680,11 +727,28 @@ exports.getVehicles = async (req, res) => {
 
 exports.verifyVehicle = async (req, res) => {
   try {
-    const { status = 'approved', notes, authorityChecks = [] } = req.body;
+    const { status = 'approved', notes, rejectionReason, authorityChecks = [] } = req.body;
     const vehicle = await Vehicle.findById(req.params.id);
 
     if (!vehicle) {
       return res.status(404).json({ success: false, message: 'Vehicle not found' });
+    }
+
+    const rejected = status === 'rejected';
+    const reason = String(rejectionReason || notes || '').trim();
+    if (rejected && !reason) {
+      return res.status(400).json({ success: false, message: 'A reason is required to reject a vehicle' });
+    }
+    // Approval is refused while a mandatory document or photo is missing or expired
+    if (status === 'approved') {
+      const missingDocuments = getVehicleDocumentGaps(vehicle);
+      if (missingDocuments.length) {
+        return res.status(400).json({
+          success: false,
+          message: `Cannot approve: missing ${missingDocuments.join(', ')}`,
+          missingDocuments
+        });
+      }
     }
 
     const normalizedAuthorityChecks = normalizeAuthorityChecks(authorityChecks, req.user._id);
@@ -696,12 +760,30 @@ exports.verifyVehicle = async (req, res) => {
       notes,
       verifiedAt: status === 'approved' ? new Date() : existingVerification.verifiedAt,
       verifiedBy: status === 'approved' ? req.user._id : existingVerification.verifiedBy,
+      rejectedAt: rejected ? new Date() : existingVerification.rejectedAt,
+      rejectionReason: rejected ? reason : (status === 'approved' ? undefined : existingVerification.rejectionReason),
       authorityChecks: [
         ...(existingVerification.authorityChecks || []),
         ...normalizedAuthorityChecks
       ]
     };
     await vehicle.save();
+
+    if (status === 'approved' || rejected) {
+      try {
+        await notificationService.notify(
+          vehicle.owner,
+          'system_message',
+          status === 'approved' ? 'Vehicle approved' : 'Vehicle not approved',
+          status === 'approved'
+            ? `${vehicle.registrationNumber} is verified and can now be assigned to jobs.`
+            : `${vehicle.registrationNumber} was not approved: ${reason}. Update its documents or photos and it will be reviewed again.`,
+          { category: 'vehicle_verification', status, vehicleId: vehicle._id.toString() }
+        );
+      } catch (notifyError) {
+        console.error('Vehicle decision notification error:', notifyError);
+      }
+    }
 
     await recordAudit({
       actor: req.user,
@@ -1539,7 +1621,10 @@ exports.getPendingVerifications = async (req, res) => {
 
     res.status(200).json({
       success: true,
-      data: users,
+      data: users.map(user => ({
+        ...(user.toObject ? user.toObject() : user),
+        missingDocuments: getMissingVerificationDocuments(user)
+      })),
       pagination: {
         page: parseInt(page),
         limit: parseInt(limit),

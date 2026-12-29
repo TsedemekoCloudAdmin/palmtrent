@@ -71,7 +71,9 @@ router.post('/verify', verificationUpload.fields([
   { name: 'idBack', maxCount: 1 },
   { name: 'licenseFront', maxCount: 1 },
   { name: 'licenseBack', maxCount: 1 },
-  { name: 'selfie', maxCount: 1 }
+  { name: 'selfie', maxCount: 1 },
+  { name: 'proofOfAddress', maxCount: 1 },
+  { name: 'policeClearance', maxCount: 1 }
 ]), submitVerification);
 
 // Jobs

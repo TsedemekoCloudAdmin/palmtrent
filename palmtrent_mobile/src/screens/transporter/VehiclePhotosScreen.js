@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -39,7 +39,24 @@ const VehiclePhotosScreen = ({ navigation, onNavigate, route }) => {
     { key: 'cargoArea', label: 'Cargo Area', required: true }
   ];
 
-  const completedCount = Object.values(photos).filter(p => p !== null).length;
+  // Older AddVehicle uploads used short keys; count them toward the same sides
+  const PHOTO_ALIASES = { left: 'leftSide', right: 'rightSide', cargo: 'cargoArea', rear: 'back' };
+
+  useEffect(() => {
+    if (!vehicleId) return;
+    apiService.getVehiclePhotos(vehicleId)
+      .then((response) => {
+        const uploaded = {};
+        (response.data || []).forEach((photo) => {
+          const key = PHOTO_ALIASES[photo?.type] || photo?.type;
+          if (photo?.url && key) uploaded[key] = { url: photo.url };
+        });
+        setPhotos(prev => ({ ...prev, ...uploaded }));
+      })
+      .catch(error => console.error('Load vehicle photos error:', error));
+  }, [vehicleId]);
+
+  const completedCount = requiredPhotos.filter(p => p.required && photos[p.key]).length;
   const requiredCount = requiredPhotos.filter(p => p.required).length;
 
   const navigateTo = (screen, params = {}) => {
