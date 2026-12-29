@@ -24,6 +24,15 @@ import SOSButton from '../components/SOSButton';
 
 const MAX_PHOTOS = 6;
 
+// The police case number from the guided police question, for the claim form.
+// Answers like "No" carry no number and are ignored.
+const policeCaseNumberFrom = (questions = [], answers = {}) => {
+  const index = questions.findIndex(question => /police/i.test(question));
+  const answer = index >= 0 ? String(answers[index] || '').trim() : '';
+  if (!/\d/.test(answer)) return '';
+  return answer.replace(/^(yes|yeah|reported)[\s,.:;-]*/i, '').slice(0, 100);
+};
+
 // Used until /safety/incidents/types answers (same keys as the backend list)
 const FALLBACK_TYPES = [
   { key: 'accident', label: 'Accident (minor or major)', defaultSeverity: 'high', emergency: true, questions: [] },
@@ -213,6 +222,8 @@ const ReportIncidentScreen = ({ navigation, route }) => {
         description: description.trim(),
         occurredAt: occurredAt.toISOString(),
         location: location?.address || '',
+        coordinates: location ? { latitude: location.latitude, longitude: location.longitude } : undefined,
+        policeReportNumber: policeCaseNumberFrom(typeInfo?.questions, answers),
         photos: photos.map(photo => ({ uri: photo.uri })),
         safetyReportId: result?.data?._id
       }

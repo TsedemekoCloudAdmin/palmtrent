@@ -16,6 +16,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import * as ImagePicker from 'expo-image-picker';
 import apiService from '../services/apiService';
+import { pickDocument, isPdfFile, withCancelOption } from '../utils/documentPicker';
 
 // Same key the backend derives (crossBorderController.documentKey): the
 // document's `key`, else its camel-cased name. Uploads use it as their type.
@@ -186,12 +187,22 @@ const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, 
     }
   };
 
+  const attachDocumentFile = async (doc) => {
+    try {
+      const file = await pickDocument();
+      if (!file) return;
+      setDocuments(prev => ({ ...prev, [documentKey(doc)]: { confirmed: true, file } }));
+    } catch (err) {
+      Alert.alert('Attach failed', err.message || 'Unable to attach the document.');
+    }
+  };
+
   const chooseDocumentSource = (doc) => {
-    Alert.alert(doc.name, 'Attach this document', [
+    Alert.alert(doc.name, 'Attach this document', withCancelOption([
       { text: 'Take Photo', onPress: () => attachDocument(doc, true) },
-      { text: 'Choose from Gallery', onPress: () => attachDocument(doc, false) },
-      { text: 'Cancel', style: 'cancel' }
-    ]);
+      { text: 'Gallery', onPress: () => attachDocument(doc, false) },
+      { text: 'PDF file', onPress: () => attachDocumentFile(doc) }
+    ]), { cancelable: true });
   };
 
   const handleContinue = () => {
@@ -383,13 +394,14 @@ const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, 
                           required={doc.required}
                           checked={documents[docKey]?.confirmed || false}
                           attached={Boolean(documents[docKey]?.file)}
+                          attachedLabel={isPdfFile(documents[docKey]?.file) ? 'PDF attached' : 'Photo attached'}
                           onToggle={() => toggleDocument(docKey)}
                           onAttach={() => chooseDocumentSource(doc)}
                         />
                       );
                     })}
                     <Text style={styles.hintText}>
-                      Tick documents you will hand to the driver, or attach a photo to upload it with the booking.
+                      Tick documents you will hand to the driver, or attach a photo or PDF to upload it with the booking.
                     </Text>
                   </View>
                 </View>
@@ -626,7 +638,7 @@ const RequirementItem = ({ text, checked }) => (
   </View>
 );
 
-const DocumentCheckItem = ({ label, description, required, checked, attached, onToggle, onAttach }) => (
+const DocumentCheckItem = ({ label, description, required, checked, attached, attachedLabel, onToggle, onAttach }) => (
   <View style={styles.documentItem}>
     <TouchableOpacity
       style={styles.documentContent}
@@ -644,7 +656,7 @@ const DocumentCheckItem = ({ label, description, required, checked, attached, on
       <View style={styles.documentInfo}>
         <Text style={styles.documentLabel}>{label}</Text>
         {required && <Text style={styles.requiredText}>* Required</Text>}
-        {attached && <Text style={styles.attachedText}>Photo attached</Text>}
+        {attached && <Text style={styles.attachedText}>{attachedLabel || 'Photo attached'}</Text>}
       </View>
     </TouchableOpacity>
     <TouchableOpacity onPress={onAttach} style={styles.attachButton}>

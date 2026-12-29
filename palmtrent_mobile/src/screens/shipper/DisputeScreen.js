@@ -17,6 +17,7 @@ import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import apiService from '../../services/apiService';
+import { pickDocument, isPdfFile, withCancelOption } from '../../utils/documentPicker';
 
 export const DisputeScreen = () => {
   const navigation = useNavigation();
@@ -77,20 +78,21 @@ export const DisputeScreen = () => {
     Alert.alert(
       'Add Evidence',
       'Choose how to add evidence',
-      [
+      withCancelOption([
         {
           text: 'Take Photo',
           onPress: handleTakePhoto
         },
         {
-          text: 'Choose from Gallery',
+          text: 'Gallery',
           onPress: handleChooseFromGallery
         },
         {
-          text: 'Cancel',
-          style: 'cancel'
+          text: 'PDF / document',
+          onPress: handleChooseDocument
         }
-      ]
+      ]),
+      { cancelable: true }
     );
   };
 
@@ -130,6 +132,17 @@ export const DisputeScreen = () => {
     } catch (error) {
       console.error('Gallery error:', error);
       Alert.alert('Error', 'Failed to open gallery');
+    }
+  };
+
+  const handleChooseDocument = async () => {
+    try {
+      const file = await pickDocument();
+      if (file) {
+        setEvidence(prev => [...prev, { uri: file.uri, fileName: file.fileName, type: file.mimeType }].slice(0, 3));
+      }
+    } catch (error) {
+      Alert.alert('Document', error.message || 'Could not attach that file.');
     }
   };
 
@@ -286,7 +299,14 @@ export const DisputeScreen = () => {
             <View style={styles.evidenceGrid}>
               {evidence.map((file, index) => (
                 <View key={index} style={styles.evidenceItem}>
-                  <Image source={{ uri: file.uri }} style={styles.evidenceImage} />
+                  {isPdfFile(file) ? (
+                    <View style={[styles.evidenceImage, styles.evidenceDoc]}>
+                      <MaterialIcons name="picture-as-pdf" size={32} color="#b91c1c" />
+                      <Text style={styles.evidenceDocText} numberOfLines={2}>{file.fileName}</Text>
+                    </View>
+                  ) : (
+                    <Image source={{ uri: file.uri }} style={styles.evidenceImage} />
+                  )}
                   <TouchableOpacity
                     style={styles.removeEvidenceBtn}
                     onPress={() => removeEvidence(index)}
@@ -302,12 +322,12 @@ export const DisputeScreen = () => {
                   activeOpacity={0.7}
                 >
                   <MaterialIcons name="add-a-photo" size={32} color="#9ca3af" />
-                  <Text style={styles.evidenceButtonText}>Add Photo</Text>
+                  <Text style={styles.evidenceButtonText}>Add Evidence</Text>
                 </TouchableOpacity>
               )}
             </View>
             <Text style={styles.helperText}>
-              Upload photos, screenshots, or documents as evidence (max 3)
+              Add photos, screenshots or PDF documents as evidence (max 3)
             </Text>
           </View>
 
@@ -518,6 +538,18 @@ const styles = StyleSheet.create({
   evidenceImage: {
     width: '100%',
     height: '100%',
+  },
+  evidenceDoc: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#f8fafc',
+    padding: 6,
+  },
+  evidenceDocText: {
+    fontSize: 10,
+    color: '#334155',
+    textAlign: 'center',
+    marginTop: 4,
   },
   removeEvidenceBtn: {
     position: 'absolute',

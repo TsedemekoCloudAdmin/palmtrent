@@ -11,10 +11,28 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import * as ImagePicker from 'expo-image-picker';
+import * as Location from 'expo-location';
 import apiService from '../../services/apiService';
+import { pickDocument, withCancelOption } from '../../utils/documentPicker';
 import { formatMoney, formatDate } from './claimStatus';
 
 const MAX_PHOTOS = 10;
+const MAX_DOCUMENTS = 5;
+// What each attached document is, as the insurer package labels it
+const DOCUMENT_KINDS = [
+  { key: 'invoice', label: 'Invoice' },
+  { key: 'police_report', label: 'Police report' },
+  { key: 'other', label: 'Other document' }
+];
+const documentKindLabel = (key) => DOCUMENT_KINDS.find((kind) => kind.key === key)?.label || 'Document';
+
+const validCoordinates = (value) => {
+  const latitude = Number(value?.latitude);
+  const longitude = Number(value?.longitude);
+  return Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180 && !(latitude === 0 && longitude === 0)
+    ? { latitude, longitude }
+    : null;
+};
 const MIN_DESCRIPTION = 10;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -83,6 +101,8 @@ const FileInsuranceClaimScreen = ({ navigation, route }) => {
   });
   const [pickerMode, setPickerMode] = useState(null);
   const [location, setLocation] = useState(prefill.location || '');
+  const [coordinates, setCoordinates] = useState(() => validCoordinates(prefill.coordinates));
+  const [locating, setLocating] = useState(false);
   const [description, setDescription] = useState(prefill.description || '');
   const [items, setItems] = useState([emptyItem()]);
   const [claimedAmount, setClaimedAmount] = useState('');
@@ -95,7 +115,8 @@ const FileInsuranceClaimScreen = ({ navigation, route }) => {
       fileName: photo.fileName || `incident-${index + 1}.jpg`,
       mimeType: photo.mimeType || 'image/jpeg'
     })));
-  const [policeReportNumber, setPoliceReportNumber] = useState('');
+  const [documents, setDocuments] = useState([]);
+  const [policeReportNumber, setPoliceReportNumber] = useState(prefill.policeReportNumber || '');
   const [declared, setDeclared] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [progress, setProgress] = useState('');
@@ -183,6 +204,59 @@ const FileInsuranceClaimScreen = ({ navigation, route }) => {
 
   const removePhoto = (uri) => setPhotos((current) => current.filter((photo) => photo.uri !== uri));
 
+  const attachDocument = async (kind) => {
+    try {
+      const file = await pickDocument();
+      if (!file) return;
+      setDocuments((current) => [...current, { ...file, kind }].slice(0, MAX_DOCUMENTS));
+    } catch (e) {
+      Alert.alert('Document', e.message || 'Could not attach that file.');
+    }
+  };
+
+  const chooseDocumentKind = () => {
+    if (documents.length >= MAX_DOCUMENTS) {
+      Alert.alert('Documents', `You can attach up to ${MAX_DOCUMENTS} documents.`);
+      return;
+    }
+    Alert.alert('Attach a document', 'What is this document?', withCancelOption(
+      DOCUMENT_KINDS.map((kind) => ({ text: kind.label, onPress: () => attachDocument(kind.key) }))
+    ), { cancelable: true });
+  };
+
+  const removeDocument = (uri) => setDocuments((current) => current.filter((file) => file.uri !== uri));
+
+  // Fill the location from the phone's GPS and keep the coordinates for the insurer
+  const useCurrentLocation = async () => {
+    try {
+      setLocating(true);
+      const permission = await Location.requestForegroundPermissionsAsync();
+      if (permission.status !== 'granted') {
+        Alert.alert('Location', 'Allow location access to add where the incident happened, or type it in.');
+        return;
+      }
+      const position = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+      const point = validCoordinates(position?.coords);
+      if (!point) throw new Error('No GPS position');
+      setCoordinates(point);
+      let address = '';
+      try {
+        const [place] = await Location.reverseGeocodeAsync(point);
+        address = [place?.name, place?.street, place?.city || place?.subregion, place?.region]
+          .filter(Boolean)
+          .filter((part, index, parts) => parts.indexOf(part) === index)
+          .join(', ');
+      } catch (geocodeError) {
+        // The coordinates are enough; the address is a convenience
+      }
+      setLocation(address || `${point.latitude.toFixed(5)}, ${point.longitude.toFixed(5)}`);
+    } catch (e) {
+      Alert.alert('Location', 'Could not get your position. Check that location is on, or type the place in.');
+    } finally {
+      setLocating(false);
+    }
+  };
+
   const validate = () => {
     const next = {};
     if (!claimType) next.claimType = 'Choose what happened.';
@@ -228,12 +302,24 @@ const FileInsuranceClaimScreen = ({ navigation, route }) => {
         uploaded.push(stored);
       }
 
+      const uploadedDocuments = [];
+      for (let index = 0; index < documents.length; index += 1) {
+        const file = documents[index];
+        setProgress(`Uploading document ${index + 1} of ${documents.length}…`);
+        const stored = file.stored || await apiService.uploadClaimFile(file);
+        if (!file.stored) {
+          setDocuments((current) => current.map((d) => (d.uri === file.uri ? { ...d, stored } : d)));
+        }
+        uploadedDocuments.push({ type: file.kind, name: stored.name, url: stored.url });
+      }
+
       setProgress('Sending your claim…');
       const response = await apiService.createClaim(bookingId, {
         incidentType: claimType,
         incidentDescription: description.trim(),
         incidentDate: incidentDate.toISOString(),
         locationDescription: location.trim() || undefined,
+        locationCoordinates: coordinates || undefined,
         itemsAffected: items.filter((item) => !isBlankItem(item)).map((item) => ({
           name: item.name.trim(),
           quantity: toNumber(item.quantity),
@@ -241,7 +327,10 @@ const FileInsuranceClaimScreen = ({ navigation, route }) => {
         })),
         claimedValue: toNumber(claimedAmount),
         policeReportNumber: policeReportNumber.trim() || undefined,
-        documents: uploaded.map((file) => ({ type: 'photo_damage', name: file.name, url: file.url })),
+        documents: [
+          ...uploaded.map((file) => ({ type: 'photo_damage', name: file.name, url: file.url })),
+          ...uploadedDocuments
+        ],
         declarationAccepted: true,
         safetyReportId: prefill.safetyReportId,
         submit: true
@@ -443,6 +532,21 @@ const FileInsuranceClaimScreen = ({ navigation, route }) => {
             onChangeText={setLocation}
             maxLength={500}
           />
+          <TouchableOpacity style={styles.gpsBtn} onPress={useCurrentLocation} disabled={locating || submitting}>
+            {locating
+              ? <ActivityIndicator size="small" color="#0C2D48" />
+              : <MaterialIcons name="my-location" size={18} color="#0C2D48" />}
+            <Text style={styles.photoBtnText}>{coordinates ? 'Update with my current location' : 'Use my current location'}</Text>
+          </TouchableOpacity>
+          {coordinates ? (
+            <View style={styles.gpsRow}>
+              <MaterialIcons name="place" size={16} color="#15803d" />
+              <Text style={styles.gpsText}>GPS position attached ({coordinates.latitude.toFixed(4)}, {coordinates.longitude.toFixed(4)})</Text>
+              <TouchableOpacity onPress={() => setCoordinates(null)} accessibilityLabel="Remove GPS position">
+                <MaterialIcons name="close" size={16} color="#64748b" />
+              </TouchableOpacity>
+            </View>
+          ) : null}
         </View>
 
         {/* Description */}
@@ -556,7 +660,7 @@ const FileInsuranceClaimScreen = ({ navigation, route }) => {
         {/* Photos */}
         <View style={styles.card}>
           <Text style={styles.cardTitle}>Photos ({photos.length}/{MAX_PHOTOS})</Text>
-          <Text style={styles.hint}>Photos of the damage, the cargo, packaging and the scene. You can add invoices and other documents on the claim page after filing.</Text>
+          <Text style={styles.hint}>Photos of the damage, the cargo, packaging and the scene. Add invoices and other papers as documents below.</Text>
           {photos.length ? (
             <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.thumbs}>
               {photos.map((photo) => (
@@ -582,6 +686,30 @@ const FileInsuranceClaimScreen = ({ navigation, route }) => {
             </TouchableOpacity>
           </View>
           {errors.photos ? <Text style={styles.error}>{errors.photos}</Text> : null}
+        </View>
+
+        {/* Documents */}
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Documents ({documents.length}/{MAX_DOCUMENTS})</Text>
+          <Text style={styles.hint}>Invoices, the police report or other papers as PDF files (or scans).</Text>
+          {documents.map((file) => (
+            <View key={file.uri} style={styles.docRow}>
+              <MaterialIcons name="picture-as-pdf" size={22} color="#b91c1c" />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.docName} numberOfLines={1}>{file.fileName}</Text>
+                <Text style={styles.docKind}>{documentKindLabel(file.kind)}</Text>
+              </View>
+              {!submitting && (
+                <TouchableOpacity onPress={() => removeDocument(file.uri)} accessibilityLabel="Remove document">
+                  <MaterialIcons name="close" size={18} color="#64748b" />
+                </TouchableOpacity>
+              )}
+            </View>
+          ))}
+          <TouchableOpacity style={[styles.photoBtn, styles.docBtn]} onPress={chooseDocumentKind} disabled={submitting}>
+            <MaterialIcons name="attach-file" size={18} color="#0C2D48" />
+            <Text style={styles.photoBtnText}>Attach PDF or document</Text>
+          </TouchableOpacity>
         </View>
 
         {/* Declaration */}
@@ -676,6 +804,13 @@ const styles = StyleSheet.create({
   photoActions: { flexDirection: 'row', gap: 10, marginTop: 12 },
   photoBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, minHeight: 44, borderRadius: 12, borderWidth: 1, borderColor: '#cbd5e1' },
   photoBtnText: { color: '#0C2D48', fontWeight: '800' },
+  docBtn: { flex: 0, marginTop: 12 },
+  docRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: '#f1f5f9' },
+  docName: { color: '#0f172a', fontWeight: '700', fontSize: 13 },
+  docKind: { color: '#64748b', fontSize: 12, marginTop: 2 },
+  gpsBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, minHeight: 40, borderRadius: 12, borderWidth: 1, borderColor: '#cbd5e1', marginTop: 10 },
+  gpsRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 8 },
+  gpsText: { flex: 1, color: '#15803d', fontSize: 12, fontWeight: '600' },
   declaration: { flexDirection: 'row', gap: 10, alignItems: 'flex-start' },
   declarationError: { borderColor: '#f87171', borderWidth: 1.5 },
   declarationText: { flex: 1, color: '#334155', fontSize: 13, lineHeight: 19 },

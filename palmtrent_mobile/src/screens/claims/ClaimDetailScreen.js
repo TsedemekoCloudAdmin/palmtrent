@@ -6,6 +6,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import * as ImagePicker from 'expo-image-picker';
+import { pickDocument, isPdfFile, withCancelOption } from '../../utils/documentPicker';
 import { useFocusEffect } from '@react-navigation/native';
 import apiService from '../../services/apiService';
 import {
@@ -123,12 +124,25 @@ const ClaimDetailScreen = ({ navigation, route }) => {
     }
   };
 
+  const pickDocumentAttachment = async () => {
+    if (attachments.length >= MAX_ATTACHMENTS) {
+      Alert.alert('Limit reached', `You can attach up to ${MAX_ATTACHMENTS} files per message.`);
+      return;
+    }
+    try {
+      const file = await pickDocument();
+      if (file) setAttachments((prev) => [...prev, file].slice(0, MAX_ATTACHMENTS));
+    } catch (e) {
+      Alert.alert('Document', e.message || 'Could not attach that file.');
+    }
+  };
+
   const chooseAttachment = () => {
-    Alert.alert('Add a photo or document', 'Photograph a document or pick a photo from your gallery.', [
+    Alert.alert('Add a photo or document', 'Take a photo, pick one from your gallery, or attach a PDF.', withCancelOption([
       { text: 'Take photo', onPress: () => pickAttachment(true) },
-      { text: 'Choose from gallery', onPress: () => pickAttachment(false) },
-      { text: 'Cancel', style: 'cancel' }
-    ]);
+      { text: 'Gallery', onPress: () => pickAttachment(false) },
+      { text: 'PDF / document', onPress: pickDocumentAttachment }
+    ]), { cancelable: true });
   };
 
   const send = async () => {
@@ -486,7 +500,14 @@ const ClaimDetailScreen = ({ navigation, route }) => {
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.thumbs}>
                   {attachments.map((file, index) => (
                     <View key={`${file.uri}-${index}`} style={styles.thumbWrap}>
-                      <Image source={{ uri: file.uri }} style={styles.thumb} />
+                      {isPdfFile(file) ? (
+                        <View style={[styles.thumb, styles.docThumb]}>
+                          <MaterialIcons name="picture-as-pdf" size={24} color="#b91c1c" />
+                          <Text style={styles.docThumbText} numberOfLines={2}>{file.fileName}</Text>
+                        </View>
+                      ) : (
+                        <Image source={{ uri: file.uri }} style={styles.thumb} />
+                      )}
                       {!sending && (
                         <TouchableOpacity
                           style={styles.thumbRemove}
@@ -590,6 +611,8 @@ const styles = StyleSheet.create({
   thumbs: { marginTop: 10 },
   thumbWrap: { marginRight: 8 },
   thumb: { width: 64, height: 64, borderRadius: 10, backgroundColor: '#e2e8f0' },
+  docThumb: { alignItems: 'center', justifyContent: 'center', padding: 4 },
+  docThumbText: { fontSize: 9, color: '#334155', textAlign: 'center', marginTop: 2 },
   thumbRemove: { position: 'absolute', top: -6, right: -6, width: 22, height: 22, borderRadius: 11, backgroundColor: '#0f172a', alignItems: 'center', justifyContent: 'center' },
   composerActions: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 12 },
   attachBtn: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 14, minHeight: 44, borderRadius: 12, borderWidth: 1, borderColor: '#cbd5e1' },
