@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import {
   bookingsAPI,
+  bookingTemplatesAPI,
   trackingAPI,
   authAPI,
   paymentsAPI,
@@ -658,6 +659,14 @@ const NewBookingTab = ({ setActiveNav }) => {
   const [insuranceQuotes, setInsuranceQuotes] = useState([]);
   const [selectedInsuranceQuote, setSelectedInsuranceQuote] = useState(null);
   const [insuranceLoading, setInsuranceLoading] = useState(false);
+  // Booking templates (saved repeat routes). Applying one only prefills the
+  // form; the quote in step 4 is always calculated fresh by the server.
+  const [templates, setTemplates] = useState([]);
+  const [canSaveTemplates, setCanSaveTemplates] = useState(true);
+  const [selectedTemplateId, setSelectedTemplateId] = useState('');
+  const [templateName, setTemplateName] = useState('');
+  const [templateMessage, setTemplateMessage] = useState('');
+  const [savingTemplate, setSavingTemplate] = useState(false);
 
   const defaultCargoTypes = ['General Goods', 'Furniture', 'Electronics', 'Agricultural', 'Building Materials', 'Machinery', 'Other'];
   const defaultVehicleTypes = ['Small Truck (1-2 tons)', 'Medium Truck (3-5 tons)', 'Large Truck (6-10 tons)', 'Flatbed Trailer', 'Container Truck'];
@@ -737,6 +746,121 @@ const NewBookingTab = ({ setActiveNav }) => {
 
     loadReferenceData();
   }, []);
+
+  useEffect(() => {
+    bookingTemplatesAPI.getAll()
+      .then((response) => {
+        setTemplates(response.data || []);
+        setCanSaveTemplates(response.meta?.canCreate !== false);
+      })
+      .catch(() => setTemplates([]));
+  }, []);
+
+  // This form asks for tons; templates saved on mobile may be in other units.
+  const templateWeightInTons = (cargo = {}) => {
+    if (cargo.weight == null) return '';
+    if (cargo.weightUnit === 'kg') return String(cargo.weight / 1000);
+    if (cargo.weightUnit === 'lbs') return String(Number((cargo.weight * 0.00045359237).toFixed(3)));
+    return String(cargo.weight);
+  };
+
+  // The city is a fixed list here; fall back to a city named in the address.
+  const templateCity = (point = {}) => {
+    if (cities.includes(point.city)) return point.city;
+    return cities.find(city => String(point.address || '').toLowerCase().includes(city.toLowerCase())) || '';
+  };
+
+  const applyTemplate = async (templateId) => {
+    setSelectedTemplateId(templateId);
+    setTemplateMessage('');
+    let template = templates.find(item => item._id === templateId);
+    if (!template) return;
+    try {
+      const response = await bookingTemplatesAPI.use(templateId);
+      if (response.data) template = response.data;
+    } catch {
+      // Counting the use is best-effort; the prefill still works.
+    }
+
+    const cargo = template.cargo || {};
+    const pickup = template.pickup || {};
+    const delivery = template.delivery || {};
+    // Set directly rather than through handleInputChange, which would clear the
+    // vehicle choice when the cargo type changes. The pickup date is untouched:
+    // templates never carry dates or prices.
+    setBookingData(prev => ({
+      ...prev,
+      pickupAddress: pickup.address || '',
+      pickupCity: templateCity(pickup),
+      pickupPhone: pickup.contactPhone || prev.pickupPhone,
+      deliveryAddress: delivery.address || '',
+      deliveryCity: templateCity(delivery),
+      deliveryPhone: delivery.contactPhone || prev.deliveryPhone,
+      cargoType: cargo.type || '',
+      cargoWeight: templateWeightInTons(cargo),
+      cargoDescription: cargo.description || template.specialInstructions || '',
+      vehicleType: template.vehicle?.vehicleType || '',
+      trailerType: template.vehicle?.trailerType || '',
+      insurance: Boolean(template.insurance?.required),
+      insuranceValue: cargo.value != null ? String(cargo.value) : '',
+      coverageType: template.insurance?.coverageType || 'standard',
+      paymentMethod: template.preferredPaymentMethod === 'clicknpay' ? 'clicknpay' : prev.paymentMethod
+    }));
+    setInsuranceQuotes([]);
+    setSelectedInsuranceQuote(null);
+    setQuote(null);
+    setTemplates(prev => prev.map(item => (item._id === template._id ? { ...item, ...template } : item)));
+  };
+
+  const saveTemplate = async () => {
+    const name = templateName.trim();
+    if (!name) {
+      setTemplateMessage('Give the template a name first.');
+      return;
+    }
+    setSavingTemplate(true);
+    setTemplateMessage('');
+    try {
+      const weight = parseFloat(bookingData.cargoWeight);
+      const value = parseFloat(bookingData.insuranceValue);
+      // Only the reusable parts of the booking are sent; no quote, no date.
+      const response = await bookingTemplatesAPI.create({
+        name,
+        pickup: {
+          address: bookingData.pickupAddress || bookingData.pickupCity,
+          city: bookingData.pickupCity,
+          contactPhone: bookingData.pickupPhone
+        },
+        delivery: {
+          address: bookingData.deliveryAddress || bookingData.deliveryCity,
+          city: bookingData.deliveryCity,
+          contactPhone: bookingData.deliveryPhone
+        },
+        cargo: {
+          type: bookingData.cargoType,
+          weight: Number.isFinite(weight) ? weight : null,
+          weightUnit: 'tonnes',
+          value: bookingData.insurance && Number.isFinite(value) ? value : null
+        },
+        specialInstructions: bookingData.cargoDescription,
+        vehicle: { vehicleType: bookingData.vehicleType, trailerType: bookingData.trailerType },
+        insurance: {
+          required: Boolean(bookingData.insurance),
+          coverageType: bookingData.insurance ? bookingData.coverageType : '',
+          optionName: bookingData.insurance ? (selectedInsuranceQuote?.productName || '') : ''
+        },
+        preferredPaymentMethod: bookingData.paymentMethod
+      });
+      setTemplates(prev => [response.data, ...prev]);
+      setSelectedTemplateId(response.data?._id || '');
+      setTemplateName('');
+      setTemplateMessage(`Saved "${name}". Pick it on the Locations step next time.`);
+    } catch (error) {
+      setTemplateMessage(error.message || 'Could not save the template.');
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
 
   const handleInputChange = (field, value) => {
     setBookingData(prev => ({
@@ -914,6 +1038,22 @@ const NewBookingTab = ({ setActiveNav }) => {
       {step === 1 && (
         <div className="booking-step">
           <h2 className="step-title">Pickup & Delivery Locations</h2>
+          {templates.length > 0 && (
+            <div className="insurance-quote-panel">
+              <div className="form-group">
+                <label>Start from a saved route</label>
+                <select value={selectedTemplateId} onChange={(e) => applyTemplate(e.target.value)}>
+                  <option value="">Choose a template...</option>
+                  {templates.map(template => (
+                    <option key={template._id} value={template._id}>
+                      {template.name}{template.shared && template.owner?.fullName ? ` (by ${template.owner.fullName})` : ''}
+                    </option>
+                  ))}
+                </select>
+                <small>Fills in the route and cargo. The price is quoted fresh for this booking.</small>
+              </div>
+            </div>
+          )}
           <div className="location-forms">
             <div className="location-card pickup">
               <h3><MapPin className="icon" /> Pickup Location</h3>
@@ -1108,6 +1248,27 @@ const NewBookingTab = ({ setActiveNav }) => {
               {bookingData.trailerType && <div className="summary-item"><span>Trailer:</span><span>{bookingData.trailerType}</span></div>}
               <div className="summary-item"><span>Date:</span><span>{bookingData.pickupDate || 'Not selected'}</span></div>
             </div>
+
+            {canSaveTemplates && (
+              <div className="insurance-quote-panel">
+                <div className="form-group">
+                  <label>Save as template for repeat bookings</label>
+                  <input
+                    type="text"
+                    maxLength={80}
+                    placeholder={`e.g., ${bookingData.pickupCity || 'Harare'} to ${bookingData.deliveryCity || 'Bulawayo'} weekly`}
+                    value={templateName}
+                    onChange={(e) => setTemplateName(e.target.value)}
+                  />
+                  <small>Saves the route, cargo, vehicle and insurance choice. Dates and prices are not saved.</small>
+                </div>
+                <button type="button" className="btn-secondary" onClick={saveTemplate} disabled={savingTemplate || !templateName.trim()}>
+                  {savingTemplate ? <Loader className="icon spinning" /> : <FileText className="icon" />}
+                  Save Template
+                </button>
+                {templateMessage && <small>{templateMessage}</small>}
+              </div>
+            )}
           </div>
           <div className="step-actions">
             <button className="btn-secondary" onClick={() => setStep(2)}><ChevronLeft className="icon" /> Back</button>

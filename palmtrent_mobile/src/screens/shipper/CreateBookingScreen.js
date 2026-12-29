@@ -17,6 +17,7 @@ import {
   ActivityIndicator
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useNavigation } from '@react-navigation/native';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import useAuth from '../../hook/useAuth';
 import * as ImagePicker from 'expo-image-picker';
@@ -27,6 +28,7 @@ import apiService from '../../services/apiService';
 
 const CreateBookingScreen = ({ onNavigate, bookingData = {}, updateBookingData }) => {
   const { user } = useAuth();
+  const navigation = useNavigation();
   const [step, setStep] = useState(1);
   const [showDateModal, setShowDateModal] = useState(false);
   const [tempDate, setTempDate] = useState('');
@@ -78,6 +80,16 @@ const CreateBookingScreen = ({ onNavigate, bookingData = {}, updateBookingData }
   // ADDED: Pricing state
   const [calculatedPricing, setCalculatedPricing] = useState(null);
 
+  // Booking templates (saved repeat routes). A template only prefills the
+  // form; the price is still quoted by the server for this booking.
+  const [templates, setTemplates] = useState([]);
+  const [canSaveTemplates, setCanSaveTemplates] = useState(true);
+  const [showTemplateModal, setShowTemplateModal] = useState(false);
+  const [showSaveTemplateModal, setShowSaveTemplateModal] = useState(false);
+  const [templateName, setTemplateName] = useState('');
+  const [savingTemplate, setSavingTemplate] = useState(false);
+  const [appliedTemplate, setAppliedTemplate] = useState(null);
+
   const [formData, setFormData] = useState({
     cargoType: bookingData.cargoType || '',
     cargoTypeId: bookingData.cargoTypeId || null,
@@ -118,6 +130,176 @@ const CreateBookingScreen = ({ onNavigate, bookingData = {}, updateBookingData }
       setDataLoading(false);
     }
   };
+
+  // Reload on focus so renames/deletes made on the manage screen show up.
+  useEffect(() => {
+    loadTemplates();
+    return navigation.addListener('focus', loadTemplates);
+  }, [navigation]);
+
+  const loadTemplates = async () => {
+    try {
+      const response = await apiService.getBookingTemplates();
+      if (response.success) {
+        setTemplates(response.data || []);
+        setCanSaveTemplates(response.meta?.canCreate !== false);
+      }
+    } catch (error) {
+      // Templates are a convenience; the form works without them.
+      console.log('Booking templates unavailable:', error.message);
+    }
+  };
+
+  // Reference lists come grouped by category; flatten them to find one item.
+  const findInGroups = (groups, predicate) => {
+    for (const group of Object.values(groups || {})) {
+      const items = Array.isArray(group) ? group : group?.items || group?.options || [];
+      const match = items.find(predicate);
+      if (match) return match;
+    }
+    return null;
+  };
+
+  // Re-select the template's cargo type and insurance option once the
+  // reference data is available (it may still be loading when a template is
+  // picked).
+  useEffect(() => {
+    if (!appliedTemplate) return;
+    const cargo = appliedTemplate.cargo || {};
+    if (cargo.type || cargo.typeId) {
+      const match = findInGroups(cargoTypes, item =>
+        (cargo.typeId && item._id === cargo.typeId) || item.name === cargo.type
+      );
+      if (match) setSelectedCargoType(match);
+    }
+    const insurance = appliedTemplate.insurance || {};
+    if (insurance.required && insurance.optionId) {
+      const option = findInGroups(insuranceOptions, item => item._id === insurance.optionId);
+      if (option) {
+        setSelectedInsurance(option);
+        setFormData(prev => ({ ...prev, insuranceOption: option }));
+      }
+    }
+  }, [appliedTemplate, cargoTypes, insuranceOptions]);
+
+  const toCoords = (point) => (
+    point?.coordinates?.latitude != null && point?.coordinates?.longitude != null
+      ? { latitude: point.coordinates.latitude, longitude: point.coordinates.longitude }
+      : null
+  );
+
+  // Templates saved on the web keep the city separately from the street.
+  const fullAddress = (point) => {
+    const address = point?.address || '';
+    if (!point?.city || address.toLowerCase().includes(point.city.toLowerCase())) return address;
+    return `${address}, ${point.city}`;
+  };
+
+  const applyTemplate = async (template) => {
+    setShowTemplateModal(false);
+    let current = template;
+    try {
+      const response = await apiService.useBookingTemplate(template._id);
+      if (response.success && response.data) current = response.data;
+    } catch (error) {
+      console.log('Could not record template use:', error.message);
+    }
+
+    const cargo = current.cargo || {};
+    // Set the values directly rather than via updateField so the saved
+    // coordinates are kept and no address search is triggered. The pickup
+    // date is left alone: templates never carry dates.
+    setFormData(prev => ({
+      ...prev,
+      cargoType: cargo.type || '',
+      cargoTypeId: cargo.typeId || null,
+      weight: cargo.weight != null ? String(cargo.weight) : '',
+      weightUnit: cargo.weightUnit || 'kg',
+      cargoValue: cargo.value != null ? String(cargo.value) : '',
+      specialInstructions: current.specialInstructions || '',
+      pickupLocation: fullAddress(current.pickup),
+      deliveryLocation: fullAddress(current.delivery),
+      insurance: Boolean(current.insurance?.required),
+      insuranceOption: null
+    }));
+    setSelectedCargoType(null);
+    setSelectedInsurance(null);
+    setLocationCoords({ pickup: toCoords(current.pickup), delivery: toCoords(current.delivery) });
+    setPinnedFields({ pickup: false, delivery: false });
+    setPickupAutoDetected(false);
+    setLocationSearchResults({ pickup: [], delivery: [] });
+    setSearchState({ pickup: 'idle', delivery: 'idle' });
+    searchSeqRef.current.pickup += 1;
+    searchSeqRef.current.delivery += 1;
+    setCalculatedPricing(null);
+    setAppliedTemplate(current);
+    setTemplates(prev => prev.map(item => (item._id === current._id ? { ...item, ...current } : item)));
+
+    if (typeof updateBookingData === 'function') {
+      updateBookingData({
+        templateId: current._id,
+        preferredPaymentMethod: current.preferredPaymentMethod || ''
+      });
+    }
+  };
+
+  const openSaveTemplate = () => {
+    // Suggest "Pickup → Delivery"; the shipper can rename it.
+    setTemplateName(`${formData.pickupLocation.split(',')[0]} → ${formData.deliveryLocation.split(',')[0]}`.slice(0, 80));
+    setShowSaveTemplateModal(true);
+  };
+
+  const saveTemplate = async () => {
+    const name = templateName.trim();
+    if (!name) {
+      Alert.alert('Name required', 'Give the template a name you will recognise, e.g. "Weekly maize to Bulawayo".');
+      return;
+    }
+
+    const toPoint = (address, coords) => ({
+      address,
+      ...(coords ? { coordinates: { latitude: coords.latitude, longitude: coords.longitude } } : {})
+    });
+
+    // Only the reusable parts of the booking are sent. No quote, no date.
+    const payload = {
+      name,
+      pickup: toPoint(formData.pickupLocation, locationCoords.pickup),
+      delivery: toPoint(formData.deliveryLocation, locationCoords.delivery),
+      cargo: {
+        type: formData.cargoType,
+        typeId: formData.cargoTypeId || selectedCargoType?._id || '',
+        weight: formData.weight === '' ? null : parseFloat(formData.weight),
+        weightUnit: formData.weightUnit || 'kg',
+        value: formData.cargoValue === '' ? null : parseFloat(formData.cargoValue)
+      },
+      specialInstructions: formData.specialInstructions,
+      vehicle: { vehicleType: vehicleRecommendation?.vehicleType || '' },
+      insurance: {
+        required: Boolean(formData.insurance),
+        optionId: selectedInsurance?._id || '',
+        optionName: selectedInsurance?.name || ''
+      },
+      preferredPaymentMethod: bookingData.preferredPaymentMethod || ''
+    };
+
+    setSavingTemplate(true);
+    try {
+      const response = await apiService.createBookingTemplate(payload);
+      if (!response.success) throw new Error(response.message || 'Could not save the template');
+      setTemplates(prev => [response.data, ...prev]);
+      setShowSaveTemplateModal(false);
+      Alert.alert('Template saved', `"${name}" is ready for your next booking on this route.`);
+    } catch (error) {
+      Alert.alert('Could not save template', error.message || 'Please try again.');
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
+  const canSaveAsTemplate = Boolean(
+    canSaveTemplates && formData.pickupLocation && formData.deliveryLocation && formData.cargoType
+  );
 
   // Load vehicle recommendation when cargo details change
   useEffect(() => {
@@ -818,6 +1000,25 @@ const CreateBookingScreen = ({ onNavigate, bookingData = {}, updateBookingData }
             <View style={styles.stepContainer}>
               <Text style={styles.stepTitle}>Cargo Details</Text>
 
+              {templates.length > 0 && (
+                <TouchableOpacity
+                  style={styles.templateBanner}
+                  onPress={() => setShowTemplateModal(true)}
+                  activeOpacity={0.7}
+                >
+                  <MaterialIcons name="bookmark" size={20} color="#0C2D48" />
+                  <View style={styles.templateBannerTextWrap}>
+                    <Text style={styles.templateBannerTitle}>
+                      {appliedTemplate ? `Using "${appliedTemplate.name}"` : 'Use a saved route'}
+                    </Text>
+                    <Text style={styles.templateBannerSubtitle}>
+                      {templates.length} template{templates.length === 1 ? '' : 's'} • prices are quoted fresh
+                    </Text>
+                  </View>
+                  <MaterialIcons name="chevron-right" size={22} color="#6b7280" />
+                </TouchableOpacity>
+              )}
+
               <View style={styles.inputContainer}>
                 <Text style={styles.label}>What are you transporting? *</Text>
                 <TouchableOpacity
@@ -1103,6 +1304,13 @@ const CreateBookingScreen = ({ onNavigate, bookingData = {}, updateBookingData }
                 </View>
               )}
 
+              {canSaveAsTemplate && (
+                <TouchableOpacity style={styles.saveTemplateButton} onPress={openSaveTemplate} activeOpacity={0.7}>
+                  <MaterialIcons name="bookmark-border" size={18} color="#0C2D48" />
+                  <Text style={styles.saveTemplateButtonText}>Save as template for repeat bookings</Text>
+                </TouchableOpacity>
+              )}
+
               {/* ADDED: Show final pricing in step 2 */}
               {calculatedPricing && (
                 <View style={styles.finalPricePreview}>
@@ -1374,6 +1582,110 @@ const CreateBookingScreen = ({ onNavigate, bookingData = {}, updateBookingData }
                     ))}
                   </ScrollView>
                 )}
+              </View>
+            </TouchableWithoutFeedback>
+          </View>
+        </TouchableWithoutFeedback>
+      </Modal>
+
+      {/* Template Picker Modal */}
+      <Modal
+        visible={showTemplateModal}
+        transparent={true}
+        animationType="slide"
+        onRequestClose={() => setShowTemplateModal(false)}
+      >
+        <TouchableWithoutFeedback onPress={() => setShowTemplateModal(false)}>
+          <View style={styles.modalOverlay}>
+            <TouchableWithoutFeedback>
+              <View style={styles.selectionModalContent}>
+                <View style={styles.selectionModalHeader}>
+                  <Text style={styles.modalTitle}>Saved Routes</Text>
+                  <TouchableOpacity onPress={() => setShowTemplateModal(false)}>
+                    <MaterialIcons name="close" size={24} color="#6b7280" />
+                  </TouchableOpacity>
+                </View>
+                <ScrollView style={styles.selectionList}>
+                  {templates.map((template) => (
+                    <TouchableOpacity
+                      key={template._id}
+                      style={[
+                        styles.selectionItem,
+                        appliedTemplate?._id === template._id && styles.selectionItemSelected
+                      ]}
+                      onPress={() => applyTemplate(template)}
+                    >
+                      <View style={styles.selectionItemContent}>
+                        <Text style={styles.selectionItemText}>{template.name}</Text>
+                        <Text style={styles.selectionItemDescription} numberOfLines={2}>
+                          {template.pickup?.address} → {template.delivery?.address}
+                        </Text>
+                        <Text style={styles.selectionItemDescription}>
+                          {[template.cargo?.type, template.shared && template.owner?.fullName ? `by ${template.owner.fullName}` : null]
+                            .filter(Boolean).join(' • ')}
+                        </Text>
+                      </View>
+                      <MaterialIcons name="chevron-right" size={22} color="#6b7280" />
+                    </TouchableOpacity>
+                  ))}
+                </ScrollView>
+                <TouchableOpacity
+                  style={styles.manageTemplatesLink}
+                  onPress={() => {
+                    setShowTemplateModal(false);
+                    navigation.navigate('BookingTemplates');
+                  }}
+                >
+                  <Text style={styles.locationButton}>Manage templates</Text>
+                </TouchableOpacity>
+              </View>
+            </TouchableWithoutFeedback>
+          </View>
+        </TouchableWithoutFeedback>
+      </Modal>
+
+      {/* Save Template Modal */}
+      <Modal
+        visible={showSaveTemplateModal}
+        transparent={true}
+        animationType="fade"
+        onRequestClose={() => setShowSaveTemplateModal(false)}
+      >
+        <TouchableWithoutFeedback onPress={() => setShowSaveTemplateModal(false)}>
+          <View style={styles.modalOverlay}>
+            <TouchableWithoutFeedback>
+              <View style={styles.modalContent}>
+                <Text style={styles.modalTitle}>Save as Template</Text>
+                <View style={styles.modalInputContainer}>
+                  <Text style={styles.modalLabel}>Template name</Text>
+                  <TextInput
+                    style={styles.modalInput}
+                    placeholder="e.g., Weekly maize to Bulawayo"
+                    value={templateName}
+                    onChangeText={setTemplateName}
+                    maxLength={80}
+                  />
+                  <Text style={styles.modalHelper}>
+                    Saves the route, cargo and insurance choice. Dates and prices are not saved — each booking is quoted fresh.
+                  </Text>
+                </View>
+                <View style={styles.modalButtons}>
+                  <TouchableOpacity
+                    style={[styles.modalButton, styles.modalCancelButton]}
+                    onPress={() => setShowSaveTemplateModal(false)}
+                  >
+                    <Text style={styles.modalCancelButtonText}>Cancel</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.modalButton, styles.modalConfirmButton]}
+                    onPress={saveTemplate}
+                    disabled={savingTemplate}
+                  >
+                    {savingTemplate
+                      ? <ActivityIndicator size="small" color="white" />
+                      : <Text style={styles.modalConfirmButtonText}>Save</Text>}
+                  </TouchableOpacity>
+                </View>
               </View>
             </TouchableWithoutFeedback>
           </View>
@@ -2293,6 +2605,52 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: '#6b7280',
     marginTop: 12,
+  },
+  // Booking template styles
+  templateBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#eff6ff',
+    borderWidth: 1,
+    borderColor: '#bfdbfe',
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 16,
+    gap: 10,
+  },
+  templateBannerTextWrap: {
+    flex: 1,
+  },
+  templateBannerTitle: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: '#0C2D48',
+  },
+  templateBannerSubtitle: {
+    fontSize: 12,
+    color: '#6b7280',
+    marginTop: 2,
+  },
+  saveTemplateButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    borderWidth: 1,
+    borderColor: '#0C2D48',
+    borderStyle: 'dashed',
+    borderRadius: 10,
+    paddingVertical: 12,
+    marginBottom: 16,
+  },
+  saveTemplateButtonText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#0C2D48',
+  },
+  manageTemplatesLink: {
+    alignItems: 'center',
+    paddingVertical: 14,
   },
 });
 

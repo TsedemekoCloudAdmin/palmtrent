@@ -107,6 +107,7 @@ app.use('/uploads', uploads);
 app.use('/api/v1/auth', auth);
 app.use('/api/v1/verification', verification);
 app.use('/api/v1/bookings', bookings);
+app.use('/api/v1/booking-templates', require('./routes/bookingTemplates'));
 app.use('/api/v1/courier', courier);
 app.use('/api/v1/shipments', shipments);
 app.use('/api/v1/corporate', corporate);
