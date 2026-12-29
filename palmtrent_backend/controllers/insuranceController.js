@@ -16,9 +16,23 @@ exports.issuePolicy = async (req, res) => {
 
     const provider = providerId ? await InsuranceProvider.findById(providerId) : null;
     const cargoValue = booking.cargoDetails?.value || 0;
-    const effectiveFrom = new Date();
-    const expiresAt = new Date(effectiveFrom);
-    expiresAt.setDate(expiresAt.getDate() + 30);
+
+    // Premium and excess are priced by the server; only admins may override them
+    const isAdmin = req.user.userType === 'admin';
+    const quote = provider ? provider.getQuote(cargoValue, booking.cargoDetails?.type || 'general', coverageType) : null;
+    if (provider && !quote && !isAdmin) {
+      return res.status(400).json({ success: false, message: 'This provider does not cover this cargo.' });
+    }
+    const pricedPremium = Number(quote?.premium ?? booking.insurance?.premium ?? 0);
+    const pricedExcess = Number(quote?.excess ?? 0);
+
+    // Cover runs from pickup to delivery; 30 days when the delivery date is unknown
+    const effectiveFrom = booking.pickupDate ? new Date(booking.pickupDate) : new Date();
+    const expiresAt = booking.deliveryDate ? new Date(booking.deliveryDate) : new Date(effectiveFrom);
+    if (!booking.deliveryDate || expiresAt <= effectiveFrom) {
+      expiresAt.setTime(effectiveFrom.getTime());
+      expiresAt.setDate(expiresAt.getDate() + 30);
+    }
 
     const policy = await InsurancePolicy.create({
       booking: booking._id,
@@ -27,9 +41,9 @@ exports.issuePolicy = async (req, res) => {
       status: 'issued',
       coverageType,
       cargoValue,
-      coverageAmount: cargoValue,
-      premium: Number(premium || booking.insurance?.premium || 0),
-      excess: Number(excess || 0),
+      coverageAmount: Number(quote?.coverageAmount ?? cargoValue),
+      premium: isAdmin && premium !== undefined ? Number(premium) : pricedPremium,
+      excess: isAdmin && excess !== undefined ? Number(excess) : pricedExcess,
       effectiveFrom,
       expiresAt,
       documentUrl,

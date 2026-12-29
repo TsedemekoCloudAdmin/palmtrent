@@ -10,11 +10,23 @@ jest.mock('../models/Shipment', () => ({}));
 jest.mock('../models/User', () => ({}));
 
 jest.mock('../models/Booking', () => ({
-  create: jest.fn()
+  create: jest.fn(),
+  findById: jest.fn()
 }));
 
-jest.mock('../services/pricingService', () => ({}));
-jest.mock('../services/distanceService', () => ({}));
+jest.mock('../models/Payment', () => ({
+  findOne: jest.fn()
+}));
+
+jest.mock('../services/pricingService', () => ({
+  calculatePricing: jest.fn()
+}));
+jest.mock('../services/distanceService', () => ({
+  calculateDistance: jest.fn().mockResolvedValue({ distance: 440, duration: 300, source: 'test' })
+}));
+jest.mock('../services/googleMapsService', () => ({
+  geocode: jest.fn().mockResolvedValue({ success: false })
+}));
 jest.mock('../controllers/whatsappController', () => ({}));
 
 jest.mock('../services/auditService', () => ({
@@ -34,10 +46,16 @@ jest.mock('../services/paymentService', () => ({
 }));
 
 const Booking = require('../models/Booking');
+const Payment = require('../models/Payment');
+const pricingService = require('../services/pricingService');
 const paymentService = require('../services/paymentService');
 const { recordAudit } = require('../services/auditService');
 const { assertCorporateCanBook } = require('../services/flowControlService');
-const { createBookingWithPayment } = require('../controllers/bookingsController');
+const { createBookingWithPayment, confirmPayment } = require('../controllers/bookingsController');
+
+function serverPricing(total) {
+  return { breakdown: { insurance: 0 }, totals: { total } };
+}
 
 function response() {
   return {
@@ -73,6 +91,7 @@ describe('bookingsController createBookingWithPayment', () => {
     };
     Booking.create.mockResolvedValue(booking);
     paymentService.createPayment.mockResolvedValue(payment);
+    pricingService.calculatePricing.mockResolvedValue(serverPricing(75));
     const res = response();
 
     await createBookingWithPayment({
@@ -155,6 +174,7 @@ describe('bookingsController createBookingWithPayment', () => {
     };
     Booking.create.mockResolvedValue(booking);
     paymentService.createPayment.mockResolvedValue(payment);
+    pricingService.calculatePricing.mockResolvedValue(serverPricing(120));
     const res = response();
 
     await createBookingWithPayment({
@@ -181,5 +201,76 @@ describe('bookingsController createBookingWithPayment', () => {
         })
       })
     }));
+  });
+
+  test('charges the server price, not the amount or pricing the client sends', async () => {
+    Booking.create.mockImplementation(async data => ({ _id: 'booking-3', ...data }));
+    paymentService.createPayment.mockResolvedValue({ _id: 'payment-3', paymentReference: 'PAY-3', paymentMethod: 'ecocash', amount: 310 });
+    pricingService.calculatePricing.mockResolvedValue(serverPricing(310));
+    const res = response();
+
+    await createBookingWithPayment({
+      user: { id: 'shipper-1', _id: 'shipper-1', userType: 'shipper' },
+      body: {
+        pickupLocation: 'Harare',
+        deliveryLocation: 'Bulawayo',
+        pickupDate: '2026-01-01',
+        pickupTimeWindow: '08:00',
+        cargoType: 'General cargo',
+        weight: 500,
+        paymentMethod: 'ecocash',
+        amount: 1,
+        pricing: { totals: { total: 1 } }
+      }
+    }, res);
+
+    expect(Booking.create).toHaveBeenCalledWith(expect.objectContaining({ totalAmount: 310 }));
+    expect(paymentService.createPayment).toHaveBeenCalledWith('booking-3', 310, 'ecocash', {});
+  });
+});
+
+describe('bookingsController confirmPayment', () => {
+  const req = (paymentReference) => ({
+    params: { id: 'booking-1' },
+    user: { id: 'shipper-1' },
+    body: { paymentReference }
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    Booking.findById.mockImplementation(() => {
+      const booking = { _id: 'booking-1', user: 'shipper-1', status: 'pending_payment' };
+      const query = Promise.resolve(booking);
+      query.populate = jest.fn(() => query);
+      return query;
+    });
+  });
+
+  test('refuses a payment the gateway has not confirmed', async () => {
+    Payment.findOne.mockResolvedValue({ booking: 'booking-1', status: 'pending' });
+    const res = response();
+
+    await confirmPayment(req('PAY-1'), res);
+
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(paymentService.confirmPayment).toBeUndefined();
+  });
+
+  test('refuses a payment that belongs to another booking', async () => {
+    Payment.findOne.mockResolvedValue({ booking: 'booking-9', status: 'confirmed' });
+    const res = response();
+
+    await confirmPayment(req('PAY-9'), res);
+
+    expect(res.status).toHaveBeenCalledWith(404);
+  });
+
+  test('acknowledges a gateway-confirmed payment', async () => {
+    Payment.findOne.mockResolvedValue({ booking: 'booking-1', status: 'confirmed' });
+    const res = response();
+
+    await confirmPayment(req('PAY-1'), res);
+
+    expect(res.status).toHaveBeenCalledWith(200);
   });
 });

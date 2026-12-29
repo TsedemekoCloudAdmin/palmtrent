@@ -8,12 +8,10 @@ const Shipment = require('../models/Shipment');
 const User = require('../models/User');
 const CorporateAccount = require('../models/CorporateAccount');
 const { validationResult } = require('express-validator');
-const whatsappController = require('./whatsappController');
 const { recordAudit } = require('../services/auditService');
 const ecocashOpenApiService = require('../services/ecocashOpenApiService');
 const {
   assertBookingTransition,
-  assertBookingReadyForMatching,
   assertCorporateCanBook,
   reserveCorporateCredit,
   releaseCorporateCredit
@@ -343,7 +341,8 @@ exports.createBooking = async (req, res) => {
 
     // Transform frontend data to match backend schema
     const routeCoordinates = await resolveRouteCoordinates(req.body);
-    const transformedData = transformFrontendToBackend(req.body, req.user, routeCoordinates);
+    const pricing = await calculateServerPricing(req.body, req.user, routeCoordinates);
+    const transformedData = transformFrontendToBackend({ ...req.body, pricing }, req.user, routeCoordinates);
 
     console.log("Transformed booking data:");
     console.log(JSON.stringify(transformedData, null, 2));
@@ -449,18 +448,22 @@ function transformFrontendToBackend(frontendData, user, routeCoordinates = null)
   const insuranceSelection = typeof insurance === 'object' && insurance !== null
     ? insurance
     : { required: !!insurance };
+  // Premium comes from server pricing; cover is capped at the declared cargo value
+  // the premium was priced on.
   const insurancePremium = Number(
-    insuranceSelection.premium ??
     pricing?.breakdown?.insurance ??
     pricing?.insurance ??
     0
   );
-  const insuranceCoverage = Number(
+  const declaredCargoValue = Number(cargoValue || 0);
+  const requestedCoverage = Number(
     insuranceSelection.coverage ??
     insuranceSelection.coverageAmount ??
-    cargoValue ??
-    0
+    declaredCargoValue
   );
+  const insuranceCoverage = declaredCargoValue > 0
+    ? Math.min(requestedCoverage, declaredCargoValue)
+    : requestedCoverage;
 
   // Generate booking reference
   const generateBookingReference = () => {
@@ -619,16 +622,29 @@ exports.updateBooking = async (req, res) => {
       });
     }
 
+    // Money, payment, assignment and status are owned by the server; status
+    // changes go through their dedicated endpoints (payment, cancel, accept).
+    const SERVER_OWNED_FIELDS = [
+      'status', 'pricing', 'totalAmount', 'payment', 'paymentStatus', 'paymentConfirmedAt',
+      'escrow', 'commission', 'transporter', 'driver', 'user', 'shipper', 'corporateAccount',
+      'bookingReference', 'matchResults'
+    ];
+    SERVER_OWNED_FIELDS.forEach(field => delete req.body[field]);
+
+    if (!['draft', 'pending_payment'].includes(booking.status)) {
+      return res.status(409).json({
+        success: false,
+        message: 'Bookings can only be edited before payment.'
+      });
+    }
+
     // Recalculate pricing if relevant fields changed
     if (shouldRecalculatePricing(req.body)) {
       req.body.pricing = await pricingService.calculatePricing({
         ...booking.toObject(),
         ...req.body
       });
-    }
-
-    if (req.body.status) {
-      assertBookingTransition(booking.status, req.body.status);
+      req.body.totalAmount = req.body.pricing?.totals?.total;
     }
 
     const before = {
@@ -669,14 +685,16 @@ exports.updateBooking = async (req, res) => {
 };
 
 // Confirm payment for booking - From your code
+// Clients call this after the payment screen reports success. It never confirms
+// a payment itself: confirmation only comes from a gateway webhook or a gateway
+// status poll (paymentController.checkPaymentStatus), which also escrows the
+// booking and broadcasts it. This endpoint just checks that has happened.
 exports.confirmPayment = async (req, res) => {
   try {
-    const { paymentReference, paymentMethod } = req.body;
+    const Payment = require('../models/Payment');
+    const { paymentReference } = req.body;
 
     const booking = await Booking.findById(req.params.id);
-    console.log("=============== Confirm Paayment ==============")
-console.log(booking)
-    console.log("=============== Confirm Paayment ==============")
     if (!booking) {
       return res.status(404).json({
         success: false,
@@ -691,83 +709,30 @@ console.log(booking)
       });
     }
 
-    if (booking.status !== 'draft' && booking.status !== 'pending_payment') {
-      return res.status(400).json({
+    const payment = paymentReference ? await Payment.findOne({ paymentReference }) : null;
+    if (!payment || String(payment.booking) !== String(booking._id)) {
+      return res.status(404).json({
         success: false,
-        message: 'Booking payment already processed'
+        message: 'Payment not found for this booking'
       });
     }
 
-    // Use payment service to confirm payment
-    const paymentService = require('../services/paymentService');
-    await paymentService.confirmPayment(paymentReference, {
-      gateway: paymentService.getGatewayForMethod(paymentMethod || 'digital')
-    });
-
-    assertBookingTransition(booking.status, 'payment_confirmed');
-
-    // CRITICAL: Update booking status to payment_confirmed and set timestamp
-    booking.paymentStatus = 'confirmed';
-    booking.payment.status = 'confirmed';
-    booking.paymentConfirmedAt = new Date();
-    booking.status = 'payment_confirmed';
-    await booking.save();
-
-    await recordAudit({
-      actor: req.user,
-      action: 'booking.payment_confirmed',
-      entityType: 'Booking',
-      entityId: booking._id,
-      entityRef: booking.bookingReference,
-      after: { status: booking.status, paymentStatus: booking.paymentStatus, paymentReference },
-      req
-    });
-
-    // CRITICAL: Trigger matching service to find and notify transporters
-    const matchingService = require('../services/matchingService');
-    let matchingResult = null;
-    try {
-      await assertBookingReadyForMatching(booking);
-      matchingResult = await matchingService.findAndNotifyTransporters(booking._id, 10);
-      console.log(`Matching triggered for booking ${booking.bookingReference}:`, matchingResult);
-    } catch (matchingError) {
-      console.error('Error triggering matching:', matchingError);
-      // Payment is confirmed but matching failed - booking stays in payment_confirmed status
-      // Admin can manually trigger matching later
+    if (payment.status !== 'confirmed') {
+      return res.status(409).json({
+        success: false,
+        message: 'Payment has not been confirmed by the payment provider yet.',
+        data: { paymentStatus: payment.status }
+      });
     }
 
-    // Get updated booking with populated fields
     const updatedBooking = await Booking.findById(req.params.id)
       .populate('user', 'fullName phone email')
       .populate('transporter', 'fullName phone rating');
 
-    // Send WhatsApp notification to shipper confirming payment
-    try {
-      await whatsappController.sendBookingStatusUpdate(updatedBooking, 'payment_confirmed');
-    } catch (whatsappError) {
-      console.error('WhatsApp notification error:', whatsappError);
-    }
-
-    // Build response with matching results
-    const responseData = {
-      booking: updatedBooking
-    };
-
-    if (matchingResult && matchingResult.success) {
-      responseData.matching = {
-        success: true,
-        notifiedCount: matchingResult.notifiedCount,
-        eligibleCount: matchingResult.eligibleCount,
-        message: `Notified ${matchingResult.notifiedCount} top transporters`
-      };
-    }
-
     res.status(200).json({
       success: true,
-      message: matchingResult && matchingResult.success
-        ? `Payment confirmed! Notified ${matchingResult.notifiedCount} transporters for your booking.`
-        : 'Payment confirmed. Finding transporters for your booking...',
-      data: responseData
+      message: 'Payment confirmed. Finding transporters for your booking...',
+      data: { booking: updatedBooking }
     });
   } catch (error) {
     console.error('Error confirming payment:', error);
@@ -799,10 +764,11 @@ exports.createBookingWithPayment = async (req, res) => {
 
     // Transform frontend data
     const routeCoordinates = await resolveRouteCoordinates(req.body);
-    const transformedData = transformFrontendToBackend(req.body, req.user, routeCoordinates);
+    const pricing = await calculateServerPricing(req.body, req.user, routeCoordinates);
+    const transformedData = transformFrontendToBackend({ ...req.body, pricing }, req.user, routeCoordinates);
 
     // Create booking
-    const bookingAmount = transformedData.totalAmount || transformedData.pricing?.totals?.total || req.body.amount || 0;
+    const bookingAmount = transformedData.totalAmount || 0;
     const corporateAccount = await assertCorporateCanBook(req.user, bookingAmount);
     if (corporateAccount && !transformedData.corporateAccount) {
       transformedData.corporateAccount = corporateAccount._id;
@@ -816,11 +782,11 @@ exports.createBookingWithPayment = async (req, res) => {
 
     // Create payment if payment method is provided
     let payment = null;
-    if (req.body.paymentMethod && req.body.amount) {
+    if (req.body.paymentMethod && bookingAmount > 0) {
       const paymentService = require('../services/paymentService');
       payment = await paymentService.createPayment(
         booking._id,
-        req.body.amount,
+        bookingAmount,
         req.body.paymentMethod,
         req.body.customer || {}
       );
@@ -1138,13 +1104,7 @@ exports.calculatePricing = async (req, res) => {
       });
     }
 
-    // Invoice bookings are priced on the account's credit terms
-    const paymentMethod = String(bookingData.paymentMethod || '').toLowerCase();
-    if (req.user?.corporateAccount && (paymentMethod === 'corporate' || paymentMethod === 'invoice')) {
-      const account = await CorporateAccount.findById(req.user.corporateAccount).select('paymentTerms');
-      bookingData.corporateAccount = req.user.corporateAccount;
-      bookingData.paymentTerms = account?.paymentTerms;
-    }
+    await applyCorporatePaymentTerms(bookingData, req.user);
 
     // Calculate pricing using the service
     const pricing = await pricingService.calculatePricing(bookingData);
@@ -1246,6 +1206,43 @@ exports.getPricingConfig = async (req, res) => {
     });
   }
 };
+
+// Invoice bookings are priced on the account's credit terms
+async function applyCorporatePaymentTerms(bookingData, user) {
+  const paymentMethod = String(bookingData.paymentMethod || '').toLowerCase();
+  if (user?.corporateAccount && (paymentMethod === 'corporate' || paymentMethod === 'invoice')) {
+    const account = await CorporateAccount.findById(user.corporateAccount).select('paymentTerms');
+    bookingData.corporateAccount = user.corporateAccount;
+    bookingData.paymentTerms = account?.paymentTerms;
+  }
+  return bookingData;
+}
+
+// Price a booking on the server from its create payload. Mirrors the quote the
+// client requested from /calculate-pricing, but the distance always comes from
+// the server so a client cannot lower the price by editing its own quote.
+async function calculateServerPricing(frontendData, user, routeCoordinates) {
+  const [pickupLng, pickupLat] = routeCoordinates?.pickup?.coordinates || [];
+  const [deliveryLng, deliveryLat] = routeCoordinates?.delivery?.coordinates || [];
+  const insurance = frontendData.insurance;
+  const bookingData = await normalizePricingRequest({
+    pickup: { address: frontendData.pickupLocation, lat: pickupLat || undefined, lng: pickupLng || undefined },
+    delivery: { address: frontendData.deliveryLocation, lat: deliveryLat || undefined, lng: deliveryLng || undefined },
+    cargoDetails: {
+      type: frontendData.cargoType,
+      weight: parseFloat(frontendData.weight) || 0,
+      value: parseFloat(frontendData.cargoValue) || 0,
+      specialRequirements: frontendData.specialInstructions ? [frontendData.specialInstructions] : []
+    },
+    insurance: { required: typeof insurance === 'object' && insurance !== null ? !!insurance.required : !!insurance },
+    paymentMethod: frontendData.paymentMethod,
+    bookingType: frontendData.bookingType || 'single',
+    isCrossBorder: frontendData.isCrossBorder || false,
+    urgency: frontendData.urgency || 'standard'
+  });
+  await applyCorporatePaymentTerms(bookingData, user);
+  return pricingService.calculatePricing(bookingData);
+}
 
 async function normalizePricingRequest(payload) {
   if (payload.route?.distance) {

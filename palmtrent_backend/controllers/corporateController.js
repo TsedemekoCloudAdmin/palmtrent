@@ -827,6 +827,15 @@ exports.updateInvoiceStatus = async (req, res) => {
     const invoice = await Invoice.findOne(query);
     if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found' });
 
+    // Settling or cancelling what an account owes is a Palmtrent finance action,
+    // never something the account's own managers can do.
+    if (['paid', 'cancelled'].includes(status) && req.user.userType !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Only Palmtrent finance can mark invoices paid or cancelled.' });
+    }
+    if (status === 'paid' && invoice.status === 'paid') {
+      return res.status(409).json({ success: false, message: 'Invoice is already paid.' });
+    }
+
     const before = { status: invoice.status, total: invoice.total };
     invoice.status = status || invoice.status;
     if (notes) invoice.notes = notes;
