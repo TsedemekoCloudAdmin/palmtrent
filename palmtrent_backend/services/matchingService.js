@@ -306,12 +306,84 @@ function rankTransporters(transporters, booking) {
 }
 
 /**
- * Find and notify top matching transporters
+ * Transporters this booking must not alert again: everyone offered in an
+ * earlier round and everyone who declined.
+ */
+function getOfferedTransporterIds(booking) {
+  const offered = (booking.matchResults?.topMatches || []).map(match => normalizeId(match.transporter));
+  const declined = (booking.declines || []).map(decline => normalizeId(decline.transporter));
+  return new Set([...offered, ...declined].filter(Boolean));
+}
+
+/**
+ * Re-run eligibility now (so newly active or unblocked transporters count) and
+ * pick the best-ranked transporters not yet offered this job.
+ */
+async function selectNextOfferBatch(booking, count) {
+  const eligibleTransporters = await findEligibleTransporters(booking);
+  const excluded = getOfferedTransporterIds(booking);
+  const fresh = eligibleTransporters.filter(t => !excluded.has(normalizeId(t.transporter._id)));
+  return {
+    eligibleCount: eligibleTransporters.length,
+    batch: rankTransporters(fresh, booking).slice(0, count)
+  };
+}
+
+function buildOfferEntries(batch, round, notifiedAt = new Date()) {
+  return batch.map(t => ({
+    transporter: t.transporter._id,
+    score: t.matchScore,
+    distance: t.distance,
+    notifiedAt,
+    round
+  }));
+}
+
+/**
+ * Send the new-job alert (WhatsApp, in-app and push) to one batch.
+ */
+async function notifyTransporterBatch(booking, batch) {
+  if (!batch.length) return;
+  const whatsappController = require('../controllers/whatsappController');
+  const notificationService = require('./notificationService');
+
+  // Collect transporter IDs for WhatsApp notification
+  const transporterIds = batch.map(t => t.transporter._id);
+
+  // Send WhatsApp job alerts to eligible transporters
+  try {
+    await whatsappController.sendNewJobNotification(booking, transporterIds);
+    console.log(`WhatsApp notifications sent to ${transporterIds.length} transporters`);
+  } catch (whatsappError) {
+    console.error('Error sending WhatsApp notifications:', whatsappError);
+    // Continue even if WhatsApp fails
+  }
+
+  // Send in-app notifications and push when device tokens are available.
+  try {
+    for (const transporterData of batch) {
+      await notificationService.notify(
+        transporterData.transporter._id,
+        'new_job',
+        'New Job Available!',
+        `${booking.route.pickup.address} to ${booking.route.delivery.address}`,
+        { bookingId: booking._id.toString(), type: 'new_job' }
+      );
+    }
+  } catch (pushError) {
+    console.error('Error sending push notifications:', pushError);
+  }
+}
+
+/**
+ * Find and notify top matching transporters (starts the next offer round).
+ * Transporters already offered or who declined are never alerted again; the
+ * offer cascade (services/offerCascadeService) alerts later batches.
  * @param {String} bookingId - Booking ID
- * @param {Number} count - Number of top transporters to notify (default 10)
+ * @param {Number} count - Number of top transporters to notify (default: offers.batchSize)
  * @returns {Object} - Notification results
  */
-async function findAndNotifyTransporters(bookingId, count = 10) {
+async function findAndNotifyTransporters(bookingId, count) {
   try {
     // Fetch booking
     const booking = await Booking.findById(bookingId)
@@ -325,77 +397,53 @@ async function findAndNotifyTransporters(bookingId, count = 10) {
     // CRITICAL: Verify payment is confirmed before matching
     await assertBookingReadyForMatching(booking);
 
-    // Find eligible transporters
-    const eligibleTransporters = await findEligibleTransporters(booking);
+    const { getOfferSettings } = require('./offerCascadeService');
+    const settings = await getOfferSettings();
+    const batchSize = count || settings.batchSize;
 
-    if (eligibleTransporters.length === 0) {
-      console.log('No eligible transporters found for booking:', bookingId);
-      return {
-        success: false,
-        message: 'No transporters available matching your requirements',
-        eligibleCount: 0,
-        notifiedCount: 0
-      };
-    }
-
-    // Rank transporters by match score
-    const rankedTransporters = rankTransporters(eligibleTransporters, booking);
-
-    // Select top N transporters
-    const topTransporters = rankedTransporters.slice(0, count);
+    // Find eligible transporters not yet offered this job, ranked by match score
+    const { eligibleCount, batch: topTransporters } = await selectNextOfferBatch(booking, batchSize);
 
     console.log(`Top ${topTransporters.length} transporters for booking ${booking.bookingReference}:`);
     topTransporters.forEach((t, index) => {
       console.log(`${index + 1}. ${t.transporter.fullName} - Score: ${t.matchScore}, Distance: ${t.distance}km`);
     });
 
-    // Notify top transporters via WhatsApp and push notifications
-    const whatsappController = require('../controllers/whatsappController');
-    const notificationService = require('./notificationService');
-
-    // Collect transporter IDs for WhatsApp notification
-    const transporterIds = topTransporters.map(t => t.transporter._id);
-
-    // Send WhatsApp job alerts to eligible transporters
-    try {
-      await whatsappController.sendNewJobNotification(booking, transporterIds);
-      console.log(`WhatsApp notifications sent to ${transporterIds.length} transporters`);
-    } catch (whatsappError) {
-      console.error('Error sending WhatsApp notifications:', whatsappError);
-      // Continue even if WhatsApp fails
-    }
-
-    // Send in-app notifications and push when device tokens are available.
-    try {
-      for (const transporterData of topTransporters) {
-        await notificationService.notify(
-          transporterData.transporter._id,
-          'new_job',
-          'New Job Available!',
-          `${booking.route.pickup.address} to ${booking.route.delivery.address}`,
-          { bookingId: booking._id.toString(), type: 'new_job' }
-        );
-      }
-    } catch (pushError) {
-      console.error('Error sending push notifications:', pushError);
-    }
-
-    // Store match results in booking for reference
+    // Start the next round even when nobody new is eligible, so the cascade
+    // retries when it expires and the shipper notice clock runs
+    const now = new Date();
+    const previous = booking.matchResults || {};
+    const round = Number(previous.round || 0) + 1;
     booking.matchResults = {
-      totalEligible: eligibleTransporters.length,
-      notifiedCount: topTransporters.length,
-      topMatches: topTransporters.map(t => ({
-        transporter: t.transporter._id,
-        score: t.matchScore,
-        distance: t.distance,
-        notifiedAt: new Date()
-      })),
-      expiresAt: new Date(Date.now() + 30 * 60 * 1000) // 30 minutes from now
+      totalEligible: eligibleCount,
+      notifiedCount: Number(previous.notifiedCount || 0) + topTransporters.length,
+      topMatches: [
+        ...(previous.topMatches || []),
+        ...buildOfferEntries(topTransporters, round, now)
+      ],
+      round,
+      startedAt: previous.startedAt || now,
+      roundStartedAt: now,
+      expiresAt: new Date(now.getTime() + settings.windowMinutes * 60 * 1000),
+      shipperNotifiedAt: previous.shipperNotifiedAt
     };
 
     // Update booking status
     booking.status = 'finding_transporter';
     await booking.save();
+
+    if (topTransporters.length === 0) {
+      console.log('No eligible transporters found for booking:', bookingId);
+      return {
+        success: false,
+        message: 'No transporters available matching your requirements',
+        eligibleCount,
+        notifiedCount: 0
+      };
+    }
+
+    // Notify top transporters via WhatsApp and push notifications
+    await notifyTransporterBatch(booking, topTransporters);
 
     await recordAudit({
       action: 'booking.broadcasted',
@@ -404,7 +452,8 @@ async function findAndNotifyTransporters(bookingId, count = 10) {
       entityRef: booking.bookingReference,
       after: {
         status: booking.status,
-        eligibleCount: eligibleTransporters.length,
+        round,
+        eligibleCount,
         notifiedCount: topTransporters.length
       }
     });
@@ -412,8 +461,9 @@ async function findAndNotifyTransporters(bookingId, count = 10) {
     return {
       success: true,
       message: `Notified top ${topTransporters.length} transporters`,
-      eligibleCount: eligibleTransporters.length,
+      eligibleCount,
       notifiedCount: topTransporters.length,
+      round,
       topMatches: topTransporters.map(t => ({
         transporterId: t.transporter._id,
         name: t.transporter.fullName,
@@ -561,6 +611,10 @@ module.exports = {
   calculateMatchScore,
   rankTransporters,
   findAndNotifyTransporters,
+  getOfferedTransporterIds,
+  selectNextOfferBatch,
+  buildOfferEntries,
+  notifyTransporterBatch,
   getAvailableJobsForTransporter,
   calculateDistance,
   filterAvailableVehicles,

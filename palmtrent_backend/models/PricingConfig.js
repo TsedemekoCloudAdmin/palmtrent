@@ -132,6 +132,15 @@ const pricingConfigSchema = new mongoose.Schema({
     graceHours: { type: Number, default: 48, min: 0 }
   },
 
+  // Job offers (how it works §3.1 Step 3): each batch of transporters has
+  // windowMinutes to respond before the next batch is alerted; the shipper is
+  // told after shipperNoticeHours with no transporter (0 turns the notice off)
+  offers: {
+    windowMinutes: { type: Number, default: 30, min: 1 },
+    batchSize: { type: Number, default: 10, min: 1 },
+    shipperNoticeHours: { type: Number, default: 2, min: 0 }
+  },
+
   // Return load discount (when driver has return load guaranteed)
   returnLoadDiscount: {
     type: Number,

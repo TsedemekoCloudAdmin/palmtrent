@@ -5,6 +5,7 @@ const Booking = require('../models/Booking');
 const Shipment = require('../models/Shipment');
 const Escrow = require('../models/Escrow');
 const matchingService = require('../services/matchingService');
+const offerCascadeService = require('../services/offerCascadeService');
 const escrowService = require('../services/escrowService');
 const whatsappController = require('./whatsappController');
 const notificationService = require('../services/notificationService');
@@ -486,6 +487,13 @@ exports.declineJob = async (req, res) => {
 
       await booking.save();
       await matchingService.recordTransporterOfferResponse(transporterId, 'declined');
+
+      // Everyone in this offer round declined: alert the next batch now
+      try {
+        await offerCascadeService.advanceIfAllDeclined(booking._id);
+      } catch (cascadeError) {
+        console.error('Offer cascade after decline failed:', cascadeError);
+      }
     }
 
     res.status(200).json({

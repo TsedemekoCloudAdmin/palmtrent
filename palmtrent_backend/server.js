@@ -188,6 +188,14 @@ server.listen(PORT, () => {
   console.log(`Socket.io enabled for real-time features`);
 });
 
+// Single-instance deployments can move job offers on in-process instead of a
+// 5-minute cron (scripts/runMaintenanceJobs.js offers); off by default
+if (process.env.ENABLE_OFFER_CASCADE_SCHEDULER === 'true') {
+  const offerCascadeService = require('./services/offerCascadeService');
+  setInterval(() => offerCascadeService.processDueOffers()
+    .catch(error => console.error('Offer cascade failed:', error)), 5 * 60 * 1000).unref();
+}
+
 // Handle unhandled promise rejections
 process.on('unhandledRejection', (err, promise) => {
   console.log('Unhandled Rejection at:', promise, 'reason:', err);

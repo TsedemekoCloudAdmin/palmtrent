@@ -10,6 +10,7 @@ const corporateInvoiceService = require('../services/corporateInvoiceService');
 const ecocashOpenApiService = require('../services/ecocashOpenApiService');
 const paymentReconciliationService = require('../services/paymentReconciliationService');
 const paymentService = require('../services/paymentService');
+const offerCascadeService = require('../services/offerCascadeService');
 const { runJobSet } = require('../services/jobRunnerService');
 
 const requestedTasks = process.argv
@@ -19,7 +20,9 @@ const requestedTasks = process.argv
 // expire-payments runs last so reconciliation can confirm late payments first.
 // corporate-invoices bills the previous month once per account (safe to run
 // daily or late); corporate-invoice-reminders handles due and overdue invoices.
-const defaultTasks = ['escrow', 'payouts', 'documents', 'shipments', 'corporate-reports', 'corporate-invoices', 'corporate-invoice-reminders', 'payments', 'ecocash-agent', 'expire-payments'];
+// offers moves job offers on to the next transporters; it also needs its own
+// 5-minute schedule because offer windows are 30 minutes.
+const defaultTasks = ['offers', 'escrow', 'payouts', 'documents', 'shipments', 'corporate-reports', 'corporate-invoices', 'corporate-invoice-reminders', 'payments', 'ecocash-agent', 'expire-payments'];
 
 const runMaintenanceJobs = async () => {
   if (!process.env.MONGODB_URI) {
@@ -39,7 +42,8 @@ const runMaintenanceJobs = async () => {
     payments: () => paymentReconciliationService.reconcileAllPendingPayments(),
     'openapi-payments': () => paymentReconciliationService.reconcilePendingOpenApiPayments(),
     'ecocash-agent': () => ecocashOpenApiService.reconcilePendingCashAgentPayments(),
-    'expire-payments': () => paymentService.expireOverduePayments()
+    'expire-payments': () => paymentService.expireOverduePayments(),
+    offers: () => offerCascadeService.processDueOffers()
   };
 
   const taskList = requestedTasks.length > 0 ? requestedTasks : defaultTasks;

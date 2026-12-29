@@ -1030,6 +1030,13 @@ exports.rejectJob = async (req, res) => {
 
     if (booking) {
       await matchingService.recordTransporterOfferResponse(transporterId, 'declined');
+
+      // Everyone in this offer round declined: alert the next batch now
+      try {
+        await require('../services/offerCascadeService').advanceIfAllDeclined(booking._id);
+      } catch (cascadeError) {
+        console.error('Offer cascade after decline failed:', cascadeError);
+      }
     }
 
     await recordAudit({

@@ -471,16 +471,20 @@ const bookingSchema = new mongoose.Schema({
     type: Date
   },
 
-  // Match results (from matching algorithm)
+  // Match results (from matching algorithm). Offers go out in rounds: each
+  // round alerts a batch of not-yet-offered transporters and expires at
+  // expiresAt, when services/offerCascadeService moves on to the next batch.
   matchResults: {
     totalEligible: {
       type: Number,
       default: 0
     },
+    // Transporters alerted across all rounds
     notifiedCount: {
       type: Number,
       default: 0
     },
+    // Every transporter ever offered this job (never re-alerted)
     topMatches: [{
       transporter: {
         type: mongoose.Schema.Types.ObjectId,
@@ -494,9 +498,27 @@ const bookingSchema = new mongoose.Schema({
       },
       notifiedAt: {
         type: Date
+      },
+      round: {
+        type: Number
       }
     }],
+    // Current round; the cascade claims a round by matching round + expiresAt
+    round: {
+      type: Number,
+      default: 0
+    },
+    startedAt: {
+      type: Date
+    },
+    roundStartedAt: {
+      type: Date
+    },
     expiresAt: {
+      type: Date
+    },
+    // Set once when the shipper is told no transporter has accepted yet
+    shipperNotifiedAt: {
       type: Date
     }
   },

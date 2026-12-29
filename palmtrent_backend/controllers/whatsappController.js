@@ -1054,6 +1054,12 @@ async function handleJobAcceptance(from, bookingId, accepted, user) {
         ];
         await booking.save();
         await matchingService.recordTransporterOfferResponse(user._id, 'declined');
+        // Move the offer on now if everyone in this round has declined
+        try {
+          await require('../services/offerCascadeService').advanceIfAllDeclined(booking._id);
+        } catch (cascadeError) {
+          console.error('Offer cascade after WhatsApp decline failed:', cascadeError);
+        }
       }
       return whatsappService.sendTextMessage(from,
         'Job declined. We\'ll notify you of other available jobs.');
