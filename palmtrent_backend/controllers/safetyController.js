@@ -429,9 +429,32 @@ exports.adminGetIncidents = async (req, res) => {
   }
 };
 
+// Fatigue / speed reports may only be tied to a shipment the caller operates,
+// otherwise anyone could file reports against another carrier's trip.
+async function assertOperatedShipment(shipmentId, user) {
+  if (!shipmentId) return null;
+  const shipment = await Shipment.findById(shipmentId);
+  if (!shipment) {
+    const error = new Error('Shipment not found');
+    error.statusCode = 404;
+    throw error;
+  }
+  if (!(await canOperateShipment(shipment, user))) {
+    const error = new Error('Not authorized for this shipment');
+    error.statusCode = 403;
+    throw error;
+  }
+  return shipment;
+}
+
 exports.reportFatigue = async (req, res) => {
   try {
     const { shipmentId, hoursDriving, lastRestAt, location } = req.body;
+    try {
+      await assertOperatedShipment(shipmentId, req.user);
+    } catch (accessError) {
+      return res.status(accessError.statusCode || 400).json({ success: false, message: accessError.message });
+    }
     const restRequired = Number(hoursDriving || 0) >= 8;
     const report = await SafetyReport.create({
       reporter: req.user.id,
@@ -452,6 +475,11 @@ exports.reportFatigue = async (req, res) => {
 exports.reportSpeedAlert = async (req, res) => {
   try {
     const { shipmentId, speed, speedLimit, location } = req.body;
+    try {
+      await assertOperatedShipment(shipmentId, req.user);
+    } catch (accessError) {
+      return res.status(accessError.statusCode || 400).json({ success: false, message: accessError.message });
+    }
     const severity = Number(speed) > Number(speedLimit || 0) + 20 ? 'high' : 'medium';
     const report = await SafetyReport.create({
       reporter: req.user.id,
@@ -471,7 +499,9 @@ exports.reportSpeedAlert = async (req, res) => {
 
 exports.getSafetyReports = async (req, res) => {
   try {
-    const { status, type, incidentType, severity, page = 1, limit = 20 } = req.query;
+    const { status, type, incidentType, severity } = req.query;
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
     const admin = isAdmin(req.user);
     const query = admin ? {} : { reporter: req.user.id };
     if (status) query.status = status;
@@ -486,10 +516,10 @@ exports.getSafetyReports = async (req, res) => {
     const reports = await finder
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
-      .limit(parseInt(limit));
+      .limit(limit);
     const total = await SafetyReport.countDocuments(query);
 
-    res.json({ success: true, data: reports.map(report => presentReport(report, req.user)), pagination: { page: parseInt(page), limit: parseInt(limit), total, pages: Math.ceil(total / limit) } });
+    res.json({ success: true, data: reports.map(report => presentReport(report, req.user)), pagination: { page, limit, total, pages: Math.ceil(total / limit) } });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to fetch safety reports', error: error.message });
   }

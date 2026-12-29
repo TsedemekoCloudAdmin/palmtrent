@@ -77,12 +77,28 @@ const serializeMessage = (message, currentUserId) => {
   };
 };
 
+const MAX_MESSAGE_LENGTH = 1000;
+// Flood guard: a participant may post at most this many messages per booking
+// conversation inside the window below.
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const RATE_LIMIT_MAX_MESSAGES = 20;
+
+const httpError = (message, statusCode) => {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+};
+
 const listMessages = async ({ bookingId, user, limit = 50, before }) => {
   const booking = await assertBookingChatAccess(bookingId, user);
 
   const query = { booking: booking._id };
   if (before) {
-    query.createdAt = { $lt: new Date(before) };
+    const beforeDate = new Date(before);
+    if (Number.isNaN(beforeDate.getTime())) {
+      throw httpError('Invalid before timestamp', 400);
+    }
+    query.createdAt = { $lt: beforeDate };
   }
 
   const messages = await ChatMessage.find(query)
@@ -96,14 +112,24 @@ const listMessages = async ({ bookingId, user, limit = 50, before }) => {
 };
 
 const sendMessage = async ({ bookingId, user, message }) => {
-  const trimmed = String(message || '').trim();
+  const trimmed = typeof message === 'string' ? message.trim() : '';
   if (!trimmed) {
-    const error = new Error('Message is required');
-    error.statusCode = 400;
-    throw error;
+    throw httpError('Message is required', 400);
+  }
+  if (trimmed.length > MAX_MESSAGE_LENGTH) {
+    throw httpError(`Message must be ${MAX_MESSAGE_LENGTH} characters or fewer`, 400);
   }
 
   const booking = await assertBookingChatAccess(bookingId, user);
+
+  const recentCount = await ChatMessage.countDocuments({
+    booking: booking._id,
+    sender: user.id || user._id,
+    createdAt: { $gte: new Date(Date.now() - RATE_LIMIT_WINDOW_MS) }
+  });
+  if (recentCount >= RATE_LIMIT_MAX_MESSAGES) {
+    throw httpError('You are sending messages too quickly. Please wait a moment.', 429);
+  }
 
   const chatMessage = await ChatMessage.create({
     booking: booking._id,
@@ -141,5 +167,6 @@ module.exports = {
   listMessages,
   sendMessage,
   markRead,
-  serializeMessage
+  serializeMessage,
+  RATE_LIMIT_MAX_MESSAGES
 };

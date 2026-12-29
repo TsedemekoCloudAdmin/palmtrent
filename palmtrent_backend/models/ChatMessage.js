@@ -14,7 +14,9 @@ const chatMessageSchema = new mongoose.Schema({
   },
   senderRole: {
     type: String,
-    enum: ['shipper', 'transporter', 'trailer_owner', 'corporate', 'admin', 'driver'],
+    // Every User.userType can be a booking participant (multi-role users keep
+    // their primary userType), so all of them must be accepted here.
+    enum: ['shipper', 'transporter', 'trailer_owner', 'rental_owner', 'driver', 'roadside_provider', 'corporate', 'admin', 'clerk'],
     required: true
   },
   message: {

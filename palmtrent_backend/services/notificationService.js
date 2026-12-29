@@ -122,7 +122,7 @@ class NotificationService {
           body
         },
         data: {
-          ...data,
+          ...this.toFcmData(data),
           click_action: 'FLUTTER_NOTIFICATION_CLICK'
         },
         token: fcmToken
@@ -134,7 +134,14 @@ class NotificationService {
       return { success: true, messageId: response };
     } catch (error) {
       console.error('Push notification error:', error);
-      return { success: false, error: error.message };
+      return {
+        success: false,
+        error: error.message,
+        invalidToken: [
+          'messaging/registration-token-not-registered',
+          'messaging/invalid-registration-token'
+        ].includes(error.code)
+      };
     }
   }
 
@@ -159,7 +166,7 @@ class NotificationService {
           body
         },
         data: {
-          ...data,
+          ...this.toFcmData(data),
           click_action: 'FLUTTER_NOTIFICATION_CLICK'
         },
         tokens: fcmTokens
@@ -183,7 +190,7 @@ class NotificationService {
    * Send push notification via Expo Push Service
    */
   async sendExpoPushNotification(expoPushToken, title, body, data = {}, channelId = 'default') {
-    if (!expoPushToken || !expoPushToken.startsWith('ExponentPushToken')) {
+    if (!this.isExpoPushToken(expoPushToken)) {
       return { success: false, reason: 'Invalid Expo push token' };
     }
 
@@ -212,11 +219,71 @@ class NotificationService {
       if (result.status === 'ok') {
         return { success: true, ticketId: result.id };
       } else {
-        return { success: false, error: result.message || 'Unknown error' };
+        return {
+          success: false,
+          error: result.message || 'Unknown error',
+          // Expo reports a dead token (app uninstalled / token rotated) this way;
+          // keeping it means every future push fails silently.
+          invalidToken: result.details?.error === 'DeviceNotRegistered'
+        };
       }
     } catch (error) {
       console.error('Expo push notification error:', error.response?.data || error.message);
       return { success: false, error: error.message };
+    }
+  }
+
+  isExpoPushToken(token) {
+    return typeof token === 'string' &&
+      (token.startsWith('ExponentPushToken[') || token.startsWith('ExpoPushToken['));
+  }
+
+  /**
+   * FCM rejects data payloads whose values are not strings, so flatten them.
+   */
+  toFcmData(data = {}) {
+    const out = {};
+    Object.entries(data || {}).forEach(([key, value]) => {
+      if (value === undefined || value === null) return;
+      out[key] = typeof value === 'string' ? value : (
+        typeof value === 'object' ? JSON.stringify(value) : String(value)
+      );
+    });
+    return out;
+  }
+
+  /**
+   * Push to whichever token the user has (Expo preferred, FCM fallback) and
+   * drop tokens the provider says are dead.
+   */
+  async pushToUser(user, title, body, data = {}, channelId = 'default') {
+    let pushResult = { success: false, reason: 'No push token' };
+    if (!user) return pushResult;
+
+    if (user.expoPushToken) {
+      pushResult = await this.sendExpoPushNotification(user.expoPushToken, title, body, data, channelId);
+      if (pushResult.invalidToken) {
+        await this.clearPushToken(user._id, 'expoPushToken', user.expoPushToken);
+      }
+    }
+
+    if (!pushResult.success && user.fcmToken) {
+      pushResult = await this.sendPushNotification(user.fcmToken, title, body, data);
+      if (pushResult.invalidToken) {
+        await this.clearPushToken(user._id, 'fcmToken', user.fcmToken);
+      }
+    }
+
+    return pushResult;
+  }
+
+  async clearPushToken(userId, field, token) {
+    try {
+      const User = require('../models/User');
+      // Only clear if it is still the same token (the device may have re-registered).
+      await User.updateOne({ _id: userId, [field]: token }, { $set: { [field]: null } });
+    } catch (error) {
+      console.warn(`Failed to clear dead ${field}:`, error.message);
     }
   }
 
@@ -229,7 +296,7 @@ class NotificationService {
     }
 
     // Filter valid Expo tokens
-    const validTokens = expoPushTokens.filter(t => t && t.startsWith('ExponentPushToken'));
+    const validTokens = expoPushTokens.filter(t => this.isExpoPushToken(t));
 
     if (validTokens.length === 0) {
       return { success: false, reason: 'No valid Expo tokens' };
@@ -274,43 +341,41 @@ class NotificationService {
    * Create and send notification to user
    */
   async notify(userId, type, title, body, data = {}) {
+    // Notifications are a side effect of the caller's real work (accepting an
+    // SOS, settling a claim, ...). A failure here must never undo or 500 that
+    // work, so errors are logged and swallowed and null is returned.
+    if (!userId) return null;
+
+    let notification;
     try {
       // Create in-app notification
-      const notification = await Notification.create({
+      notification = await Notification.create({
         user: userId,
         type,
         title,
         body,
         data
       });
+    } catch (error) {
+      console.error('Notification error:', error.message);
+      return null;
+    }
 
+    try {
       // Get user's push tokens
       const User = require('../models/User');
       const user = await User.findById(userId).select('fcmToken expoPushToken');
 
-      let pushResult = { success: false };
-
-      // Try Expo push token first (preferred for React Native/Expo apps)
-      if (user?.expoPushToken) {
-        pushResult = await this.sendExpoPushNotification(
-          user.expoPushToken,
+      if (user?.expoPushToken || user?.fcmToken) {
+        // Expo token first (preferred for React Native/Expo apps), FCM as fallback.
+        const pushResult = await this.pushToUser(
+          user,
           title,
           body,
           { notificationId: notification._id.toString(), type, ...data },
           this.getChannelForType(type)
         );
-      }
-      // Fallback to FCM if Expo fails or not available
-      else if (user?.fcmToken) {
-        pushResult = await this.sendPushNotification(
-          user.fcmToken,
-          title,
-          body,
-          { notificationId: notification._id.toString(), type, ...data }
-        );
-      }
 
-      if (user?.expoPushToken || user?.fcmToken) {
         notification.pushSent = pushResult.success;
         notification.pushSentAt = new Date();
         if (!pushResult.success) {
@@ -318,12 +383,11 @@ class NotificationService {
         }
         await notification.save();
       }
-
-      return notification;
     } catch (error) {
-      console.error('Notification error:', error);
-      throw error;
+      console.error('Push notification delivery error:', error.message);
     }
+
+    return notification;
   }
 
   /**
@@ -579,7 +643,11 @@ class NotificationService {
    * Get user's notifications
    */
   async getUserNotifications(userId, options = {}) {
-    const { page = 1, limit = 20, unreadOnly = false } = options;
+    const { unreadOnly = false } = options;
+    // Clients pass these straight from the query string; NaN or a huge limit
+    // would otherwise break pagination or load the whole collection.
+    const page = Math.max(1, Number.parseInt(options.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, Number.parseInt(options.limit, 10) || 20));
 
     const query = { user: userId };
     if (unreadOnly) query.read = false;
@@ -608,6 +676,8 @@ class NotificationService {
    * Mark notification as read
    */
   async markAsRead(notificationId, userId) {
+    if (!mongoose.Types.ObjectId.isValid(notificationId)) return null;
+
     const notification = await Notification.findOneAndUpdate(
       { _id: notificationId, user: userId },
       { read: true, readAt: new Date() },
@@ -657,17 +727,18 @@ class NotificationService {
         data: { ...data, priority }
       });
 
-      // Get user's FCM token for high priority notifications
+      // Push high priority notifications (Expo first, FCM fallback)
       if (priority === 'high') {
         const User = require('../models/User');
-        const user = await User.findById(userId).select('fcmToken');
+        const user = await User.findById(userId).select('fcmToken expoPushToken');
 
-        if (user?.fcmToken) {
-          const pushResult = await this.sendPushNotification(
-            user.fcmToken,
+        if (user?.expoPushToken || user?.fcmToken) {
+          const pushResult = await this.pushToUser(
+            user,
             title,
             message,
-            { notificationId: notification._id.toString(), type, ...data }
+            { notificationId: notification._id.toString(), type, ...data },
+            this.getChannelForType(type)
           );
 
           notification.pushSent = pushResult.success;

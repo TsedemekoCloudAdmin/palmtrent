@@ -22,7 +22,7 @@ const {
   adminRecordInsurerPayment,
   adminGetClaimPackage
 } = require('../controllers/claimsController');
-const { protect } = require('../middleware/auth');
+const { protect, requirePlatformAdmin } = require('../middleware/auth');
 
 const claimsDir = path.join(__dirname, '..', 'uploads', 'claims');
 fs.mkdirSync(claimsDir, { recursive: true });
@@ -54,16 +54,17 @@ router.get('/my', getMyClaims);
 router.post('/booking/:bookingId', createClaim);
 
 // Admin routes must be registered before /:claimId
-router.get('/admin/all', adminGetClaims);
-router.put('/admin/:claimId/status', adminUpdateStatus);
+// Clerks (courier-desk agents) must not review or settle claims and disputes.
+router.get('/admin/all', requirePlatformAdmin, adminGetClaims);
+router.put('/admin/:claimId/status', requirePlatformAdmin, adminUpdateStatus);
 
 // Insurance claims: Palmtrent review, then the insurer decides and pays.
 // Insurers have no webhook yet; admins record what the insurer reports.
-router.get('/admin/:claimId/package', adminGetClaimPackage);
-router.post('/admin/:claimId/review', adminReviewClaim);
-router.post('/admin/:claimId/insurer/submit', adminSubmitToInsurer);
-router.post('/admin/:claimId/insurer/decision', adminRecordInsurerDecision);
-router.post('/admin/:claimId/insurer/payment', adminRecordInsurerPayment);
+router.get('/admin/:claimId/package', requirePlatformAdmin, adminGetClaimPackage);
+router.post('/admin/:claimId/review', requirePlatformAdmin, adminReviewClaim);
+router.post('/admin/:claimId/insurer/submit', requirePlatformAdmin, adminSubmitToInsurer);
+router.post('/admin/:claimId/insurer/decision', requirePlatformAdmin, adminRecordInsurerDecision);
+router.post('/admin/:claimId/insurer/payment', requirePlatformAdmin, adminRecordInsurerPayment);
 
 router.get('/:claimId', getClaim);
 router.post('/:claimId/documents', uploadDocument);

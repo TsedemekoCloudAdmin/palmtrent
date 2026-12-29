@@ -17,6 +17,27 @@ function normalizePriority(priority) {
   return VALID_PRIORITIES.has(value) ? value : 'normal';
 }
 
+const VALID_SOURCES = new Set(['mobile', 'web', 'admin', 'api']);
+
+function normalizeSource(source) {
+  const value = String(source || 'mobile').trim().toLowerCase();
+  return VALID_SOURCES.has(value) ? value : 'api';
+}
+
+function isSupportStaff(user) {
+  return user?.userType === 'admin';
+}
+
+// Internal notes are staff-only; strip them (and anything about them) before
+// a ticket goes back to the person who raised it.
+function toRequesterView(ticket, user) {
+  if (!ticket || isSupportStaff(user)) return ticket;
+  const plain = typeof ticket.toObject === 'function' ? ticket.toObject() : { ...ticket };
+  plain.conversation = (plain.conversation || []).filter(entry => !entry.internal);
+  delete plain.assignedTo;
+  return plain;
+}
+
 function canAccessTicket(ticket, user) {
   return user.userType === 'admin' || ticket.requester?.toString?.() === user.id || ticket.requester?._id?.toString?.() === user.id;
 }
@@ -73,7 +94,7 @@ exports.createTicket = async (req, res) => {
       subject: subject?.trim() || 'Support request',
       message: message.trim(),
       booking: bookingId || undefined,
-      source,
+      source: normalizeSource(source),
       priority: normalizePriority(priority),
       contact: {
         name: req.user.fullName,
@@ -120,26 +141,33 @@ exports.createTicket = async (req, res) => {
 
 exports.getMyTickets = async (req, res) => {
   try {
-    const { status, page = 1, limit = 20 } = req.query;
+    const { status } = req.query;
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 20));
     const query = req.user.userType === 'admin' ? {} : { requester: req.user.id };
-    if (status && status !== 'all') query.status = status;
+    if (status && status !== 'all') {
+      if (!VALID_STATUSES.has(status)) {
+        return res.status(400).json({ success: false, message: 'Invalid ticket status' });
+      }
+      query.status = status;
+    }
 
     const tickets = await SupportTicket.find(query)
       .populate('requester', 'fullName email phone userType')
       .populate('booking', 'bookingReference status')
       .sort({ createdAt: -1 })
-      .skip((Number(page) - 1) * Number(limit))
-      .limit(Number(limit));
+      .skip((page - 1) * limit)
+      .limit(limit);
     const total = await SupportTicket.countDocuments(query);
 
     res.json({
       success: true,
-      data: tickets,
+      data: tickets.map(ticket => toRequesterView(ticket, req.user)),
       pagination: {
-        page: Number(page),
-        limit: Number(limit),
+        page,
+        limit,
         total,
-        pages: Math.ceil(total / Number(limit))
+        pages: Math.ceil(total / limit)
       }
     });
   } catch (error) {
@@ -159,7 +187,7 @@ exports.getTicket = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Not authorized to access this ticket' });
     }
 
-    res.json({ success: true, data: ticket });
+    res.json({ success: true, data: toRequesterView(ticket, req.user) });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to fetch support ticket' });
   }
@@ -181,13 +209,18 @@ exports.addReply = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Only admins can add internal notes' });
     }
 
+    const isInternal = req.user.userType === 'admin' ? Boolean(internal) : false;
     ticket.conversation.push({
       author: req.user.id,
       authorRole: req.user.userType,
       message: message.trim(),
-      internal: req.user.userType === 'admin' ? Boolean(internal) : false
+      internal: isInternal
     });
-    ticket.status = req.user.userType === 'admin' ? 'pending' : 'open';
+    // An internal note is invisible to the requester, so it must not move the
+    // ticket's visible status either.
+    if (!isInternal) {
+      ticket.status = req.user.userType === 'admin' ? 'pending' : 'open';
+    }
     await ticket.save();
 
     await recordAudit({
@@ -200,7 +233,18 @@ exports.addReply = async (req, res) => {
       req
     });
 
-    res.json({ success: true, message: 'Reply added', data: ticket });
+    const requesterId = ticket.requester?._id?.toString?.() || ticket.requester?.toString?.();
+    if (req.user.userType === 'admin' && !isInternal && requesterId && requesterId !== req.user.id) {
+      notificationService.notify(
+        requesterId,
+        'system_message',
+        'Support replied',
+        `Palmtrent support replied to ${ticket.ticketReference}.`,
+        { ticketId: ticket._id.toString(), ticketReference: ticket.ticketReference }
+      ).catch(() => {});
+    }
+
+    res.json({ success: true, message: 'Reply added', data: toRequesterView(ticket, req.user) });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to add reply' });
   }

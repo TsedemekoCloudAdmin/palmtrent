@@ -15,12 +15,30 @@ exports.registerDevice = async (req, res) => {
     }
 
     // Determine token type and update user
-    const updateData = {};
+    if (typeof pushToken !== 'string' || pushToken.length > 512) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid push token'
+      });
+    }
 
-    if (expoPushToken || pushToken.startsWith('ExponentPushToken')) {
-      updateData.expoPushToken = pushToken;
-    } else {
-      updateData.fcmToken = pushToken;
+    const updateData = {};
+    const tokenField = (expoPushToken || notificationService.isExpoPushToken?.(pushToken) ||
+      pushToken.startsWith('ExponentPushToken'))
+      ? 'expoPushToken'
+      : 'fcmToken';
+    updateData[tokenField] = pushToken;
+
+    // A device token belongs to one signed-in account. If another account
+    // used this phone before (shared device, re-login), stop sending its
+    // pushes here - they would show that user's trip/payment details.
+    try {
+      await User.updateMany(
+        { _id: { $ne: req.user.id }, [tokenField]: pushToken },
+        { $set: { [tokenField]: null } }
+      );
+    } catch (error) {
+      console.warn('Failed to release push token from other accounts:', error.message);
     }
 
     // Store device info if provided

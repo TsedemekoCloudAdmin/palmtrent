@@ -14,7 +14,7 @@ const supportTicketSchema = new mongoose.Schema({
   },
   requesterRole: {
     type: String,
-    enum: ['shipper', 'transporter', 'trailer_owner', 'corporate', 'admin'],
+    enum: ['shipper', 'transporter', 'trailer_owner', 'rental_owner', 'driver', 'roadside_provider', 'corporate', 'admin', 'clerk'],
     required: true
   },
   category: {

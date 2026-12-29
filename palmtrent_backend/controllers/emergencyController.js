@@ -187,6 +187,56 @@ async function getSubscribedRoadsideUserIds(userIds = []) {
   return new Set(subscriptions.map(subscription => String(subscription.user)));
 }
 
+const CLOSED_EMERGENCY_STATUSES = ['resolved', 'cancelled', 'false_alarm'];
+// Responder states that mean "committed to this SOS" (busy, not available)
+const COMMITTED_RESPONDER_STATUSES = ['accepted', 'on_scene'];
+
+function emergencyClosed(emergency) {
+  return CLOSED_EMERGENCY_STATUSES.includes(emergency?.status);
+}
+
+// Who may read an SOS record (it carries the caller's phone and live
+// location): the person who raised it, platform staff, the booking/shipment
+// parties it is attached to, and roadside responders it was sent to.
+async function canViewEmergency(emergency, user) {
+  const userId = toIdString(user?._id || user?.id);
+  if (!userId) return false;
+  // Clerks are courier-desk agents, not SOS operators
+  if (isPlatformStaff(user) && user.platformRole !== 'clerk' && user.userType !== 'clerk') return true;
+  if (toIdString(emergency.triggeredBy) === userId) return true;
+
+  const bookingId = toIdString(emergency.booking);
+  const shipmentId = toIdString(emergency.shipment);
+  if (bookingId || shipmentId) {
+    const [booking, shipment] = await Promise.all([
+      bookingId ? Booking.findById(bookingId).select('shipper transporter user corporateAccount') : null,
+      shipmentId ? Shipment.findById(shipmentId).select('shipper transporter assignedDriver') : null
+    ]);
+    if ((booking || shipment) && await isEmergencyContextParty(user, booking, shipment)) return true;
+  }
+
+  const responderEntries = emergency.response?.responders || [];
+  if (responderEntries.some(item => toIdString(item.user) === userId)) return true;
+  if (responderEntries.some(item => item.responder)) {
+    const responder = await EmergencyResponder.findOne({ user: userId }).select('_id');
+    if (responder && responderEntries.some(item => toIdString(item.responder) === toIdString(responder._id))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// When an SOS ends (cancelled / resolved by support) any provider still
+// committed to it must go back online, or they never receive another job.
+async function releaseCommittedResponders(emergency) {
+  const committed = (emergency.response?.responders || [])
+    .filter(item => COMMITTED_RESPONDER_STATUSES.includes(item.status) && item.responder);
+  await Promise.allSettled(committed.map(item => EmergencyResponder.updateOne(
+    { _id: item.responder._id || item.responder, 'availability.status': 'busy' },
+    { $set: { 'availability.status': 'available', 'availability.isAvailable': true } }
+  )));
+}
+
 function ensureEmergencyRuntimeFields(emergency) {
   if (!Array.isArray(emergency.timeline)) emergency.timeline = [];
   if (!Array.isArray(emergency.notifications)) emergency.notifications = [];
@@ -382,12 +432,21 @@ exports.updateLocation = async (req, res) => {
       });
     }
 
-    emergency.location = {
-      type: 'Point',
-      coordinates: location.coordinates,
-      address: location.address,
-      city: location.city
-    };
+    if (emergencyClosed(emergency)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Emergency already closed'
+      });
+    }
+
+    const normalizedLocation = normalizeLocation(location || {});
+    if (!hasUsableCoordinates(normalizedLocation)) {
+      return res.status(400).json({
+        success: false,
+        message: 'A valid location is required'
+      });
+    }
+    emergency.location = normalizedLocation;
 
     await emergency.addTimelineEvent('Location updated', req.user.id);
 
@@ -443,6 +502,7 @@ exports.cancelEmergency = async (req, res) => {
       `Emergency cancelled: ${reason || 'User cancelled'}`,
       req.user.id
     );
+    await releaseCommittedResponders(emergency);
 
     // Notify support of cancellation
     await notifySupportOfCancellation(emergency);
@@ -540,6 +600,13 @@ exports.getEmergencyStatus = async (req, res) => {
       return res.status(404).json({
         success: false,
         message: 'Emergency not found'
+      });
+    }
+
+    if (!(await canViewEmergency(emergency, req.user))) {
+      return res.status(403).json({
+        success: false,
+        message: 'Not authorized to view this emergency'
       });
     }
 
@@ -760,6 +827,10 @@ exports.respondToEmergency = async (req, res) => {
       return res.status(403).json({ success: false, message: 'This SOS was not assigned to you' });
     }
 
+    if (emergencyClosed(emergency)) {
+      return res.status(409).json({ success: false, message: 'This SOS request is already closed.' });
+    }
+
     if (action === 'quote' || action === 'submit_quote') {
       if (!(await hasActiveRoadsideSubscription(req.user.id))) {
         return res.status(402).json({
@@ -822,11 +893,36 @@ exports.respondToEmergency = async (req, res) => {
       });
       await notifyAccountableTransporterOfRoadsideAcceptance(emergency, responder);
     } else if (action === 'decline') {
+      if ([...COMMITTED_RESPONDER_STATUSES, 'completed', 'declined'].includes(responseItem.status)) {
+        return res.status(409).json({
+          success: false,
+          message: 'You have already committed to this SOS. Contact Palmtrent support to hand it over.'
+        });
+      }
+      // Declining after the requester approved this provider's quote voids
+      // the unpaid charge, so nobody is asked to pay for help that won't come.
+      if (responseItem.status === 'quote_accepted' && emergency.billing?.paymentStatus !== 'paid') {
+        emergency.billing = {
+          ...(emergency.billing || {}),
+          amount: 0,
+          platformFee: 0,
+          providerEarnings: 0,
+          paymentStatus: 'pending',
+          payment: undefined,
+          paymentReference: undefined
+        };
+      }
       responseItem.status = 'declined';
       responseItem.declinedAt = new Date();
       responseItem.notes = notes;
       emergency.timeline.push({ event: 'Roadside responder declined SOS', actor: req.user.id, notes });
     } else if (action === 'on_scene') {
+      if (responseItem.status !== 'accepted') {
+        return res.status(409).json({
+          success: false,
+          message: 'Accept the SOS before marking yourself on scene.'
+        });
+      }
       responseItem.status = 'on_scene';
       responseItem.arrivedAt = new Date();
       emergency.status = 'on_scene';
@@ -879,6 +975,18 @@ exports.acceptRoadsideQuote = async (req, res) => {
     );
     if (!responseItem || responseItem.status !== 'quote_submitted' || !responseItem.quote?.total) {
       return res.status(404).json({ success: false, message: 'No pending quote was found for this responder.' });
+    }
+
+    if (emergencyClosed(emergency)) {
+      return res.status(409).json({ success: false, message: 'This SOS request is already closed.' });
+    }
+
+    // Only one provider can be engaged (and billed) per SOS.
+    const alreadyEngaged = emergency.response.responders.find(item =>
+      item !== responseItem && ['quote_accepted', ...COMMITTED_RESPONDER_STATUSES, 'completed'].includes(item.status)
+    );
+    if (alreadyEngaged) {
+      return res.status(409).json({ success: false, message: 'Another roadside provider\'s quote has already been accepted for this SOS.' });
     }
 
     const authority = await resolveEmergencyPaymentAuthority(emergency, req.user);
@@ -986,6 +1094,20 @@ exports.createEmergencyPayment = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: 'This SOS request does not have an approved assistance quote yet.'
+      });
+    }
+
+    // Checked before either payment route: a second call must never take the
+    // money again (freight allocation deducts the transporter's escrow at once).
+    if (emergency.billing?.paymentStatus === 'paid' || emergency.billing?.freightAllocation?.amount) {
+      return res.json({
+        success: true,
+        message: 'This SOS assistance payment is already confirmed.',
+        data: {
+          paymentRequired: false,
+          paymentReference: emergency.billing.paymentReference,
+          emergency
+        }
       });
     }
 
@@ -1125,10 +1247,13 @@ exports.createEmergencyPayment = async (req, res) => {
       });
     }
 
+    // Reuse an open payment only if it is for the currently approved amount
+    // (a newer quote replaces the charge).
     let payment = emergency.billing?.paymentReference
       ? await Payment.findOne({
           emergency: emergency._id,
           paymentReference: emergency.billing.paymentReference,
+          amount,
           status: { $in: ['pending', 'initiated', 'processing'] }
         })
       : null;
@@ -1239,6 +1364,10 @@ exports.acknowledgeEmergency = async (req, res) => {
       });
     }
 
+    if (emergencyClosed(emergency)) {
+      return res.status(409).json({ success: false, message: 'Emergency already closed' });
+    }
+
     await emergency.acknowledge(req.user.id);
 
     // Notify user that help is acknowledged
@@ -1273,6 +1402,10 @@ exports.dispatchResponder = async (req, res) => {
         success: false,
         message: 'Emergency not found'
       });
+    }
+
+    if (emergencyClosed(emergency)) {
+      return res.status(409).json({ success: false, message: 'Emergency already closed' });
     }
 
     await emergency.dispatchResponder(responderType, req.user.id);
@@ -1311,7 +1444,12 @@ exports.resolveEmergency = async (req, res) => {
       });
     }
 
+    if (emergencyClosed(emergency)) {
+      return res.status(409).json({ success: false, message: 'Emergency already closed' });
+    }
+
     await emergency.resolve(req.user.id, notes);
+    await releaseCommittedResponders(emergency);
 
     res.json({
       success: true,

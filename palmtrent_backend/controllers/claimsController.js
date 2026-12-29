@@ -82,6 +82,51 @@ async function notifyClaimUsers(userIds, claim, title, body) {
   ));
 }
 
+const OPEN_DISPUTE_STATUSES = ['submitted', 'under_review', 'additional_info_required'];
+// Platform dispute lifecycle (Disputes desk / admin status endpoint)
+const DISPUTE_TRANSITIONS = {
+  submitted: ['under_review', 'additional_info_required', 'approved', 'partially_approved', 'rejected', 'closed'],
+  under_review: ['additional_info_required', 'approved', 'partially_approved', 'rejected', 'closed'],
+  additional_info_required: ['under_review', 'approved', 'partially_approved', 'rejected', 'closed'],
+  approved: ['paid', 'closed'],
+  partially_approved: ['paid', 'closed'],
+  rejected: ['closed'],
+  paid: ['closed'],
+  closed: [],
+  withdrawn: []
+};
+const DISPUTE_RULING_STATUSES = ['approved', 'partially_approved', 'rejected'];
+
+function disputeClaimedValue(claimedValue, booking) {
+  const value = Number(claimedValue || booking.cargoDetails?.value || 0);
+  return Number.isFinite(value) && value > 0 ? Math.round(value * 100) / 100 : 0;
+}
+
+// Puts a booking that a dispute moved to 'disputed' back where it was once
+// the dispute is over (withdrawn or ruled), unless another dispute is open.
+// Never throws: the dispute outcome is already saved.
+async function restoreBookingAfterDispute(claim) {
+  const previous = claim.metadata?.previousBookingStatus;
+  if (!previous) return;
+  try {
+    const bookingId = claim.booking?._id || claim.booking;
+    const otherOpen = await InsuranceClaim.findOne({
+      booking: bookingId,
+      _id: { $ne: claim._id },
+      'metadata.caseType': 'platform_dispute',
+      status: { $in: OPEN_DISPUTE_STATUSES }
+    });
+    if (otherOpen) return;
+    const booking = await Booking.findById(bookingId);
+    if (booking && booking.status === 'disputed') {
+      booking.status = previous;
+      await booking.save();
+    }
+  } catch (error) {
+    console.error('Restoring booking after dispute failed:', error.message);
+  }
+}
+
 async function holdEscrowForClaim(booking, claim, userId, reason, description) {
   try {
     const escrow = await escrowService.raiseDispute(booking._id, userId, reason, description);
@@ -146,15 +191,21 @@ exports.createDispute = async (req, res) => {
       });
     }
 
+    // Only a withdrawn dispute can be filed again. A ruled (or closed) dispute
+    // is final: re-filing would put the escrow back on hold after the payout
+    // was decided.
     const existingDispute = await InsuranceClaim.findOne({
       booking: bookingId,
       'metadata.caseType': 'platform_dispute',
-      status: { $nin: ['closed', 'withdrawn', 'rejected'] }
+      status: { $ne: 'withdrawn' }
     });
     if (existingDispute) {
+      const stillOpen = OPEN_DISPUTE_STATUSES.includes(existingDispute.status);
       return res.status(409).json({
         success: false,
-        message: 'An active dispute already exists for this booking',
+        message: stillOpen
+          ? 'An active dispute already exists for this booking'
+          : 'A dispute on this booking has already been decided',
         data: {
           claimId: existingDispute._id,
           claimReference: existingDispute.claimReference,
@@ -209,7 +260,7 @@ exports.createDispute = async (req, res) => {
       cargo: {
         description: booking.cargoDetails?.description || booking.cargoDetails?.type,
         declaredValue: booking.cargoDetails?.value || 0,
-        claimedValue: Number(claimedValue || booking.cargoDetails?.value || 0)
+        claimedValue: disputeClaimedValue(claimedValue, booking)
       },
       documents: uploadedDocuments,
       status: 'submitted',
@@ -219,7 +270,9 @@ exports.createDispute = async (req, res) => {
       metadata: {
         caseType: 'platform_dispute',
         category: disputeCategory,
-        desiredOutcome
+        desiredOutcome,
+        // Restored when the dispute closes so the trip can carry on
+        ...(booking.status !== nextBookingStatus ? { previousBookingStatus: booking.status } : {})
       }
     });
 
@@ -274,6 +327,8 @@ const CLAIMABLE_BOOKING_STATUSES = ['pickup_started', 'picked_up', 'in_progress'
 const INSURANCE_INCIDENT_TYPES = ['damage', 'loss', 'theft', 'partial_loss', 'contamination', 'delay', 'other'];
 const MAX_CLAIM_ITEMS = 50;
 const MAX_CLAIM_DOCUMENTS = 10;
+// Total evidence across the life of a case (initial upload + later additions)
+const MAX_CASE_DOCUMENTS = 30;
 // Allow for a phone clock that runs slightly ahead of the server
 const INCIDENT_CLOCK_SKEW_MS = 10 * 60 * 1000;
 
@@ -357,6 +412,8 @@ function hasClaimPhoto(claim) {
 async function markClaimSubmitted(claim, booking, userId) {
   claim.status = 'submitted';
   claim.timeline.submittedAt = new Date();
+  // SLA clocks run from submission: a draft can sit for days before it is sent.
+  if (typeof claim.setSLADeadlines === 'function') claim.setSLADeadlines();
   if (booking) {
     await holdEscrowForClaim(
       booking,
@@ -606,6 +663,19 @@ exports.uploadDocument = async (req, res) => {
       return res.status(403).json({
         success: false,
         message: 'Not authorized to upload documents to this claim'
+      });
+    }
+
+    if (CLOSED_CLAIM_STATUSES.includes(claim.status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'This case is closed and no longer accepts documents'
+      });
+    }
+    if ((claim.documents || []).length >= MAX_CASE_DOCUMENTS) {
+      return res.status(400).json({
+        success: false,
+        message: `A case can hold at most ${MAX_CASE_DOCUMENTS} documents`
       });
     }
 
@@ -905,7 +975,7 @@ exports.withdrawClaim = async (req, res) => {
       });
     }
 
-    if (['approved', 'paid', 'closed', 'insurer_approved', 'insurer_partially_approved', 'insurer_rejected', 'rejected', 'withdrawn'].includes(claim.status)) {
+    if (['approved', 'partially_approved', 'paid', 'closed', 'insurer_approved', 'insurer_partially_approved', 'insurer_rejected', 'rejected', 'withdrawn'].includes(claim.status)) {
       return res.status(400).json({
         success: false,
         message: 'Cannot withdraw claim in current status'
@@ -913,11 +983,26 @@ exports.withdrawClaim = async (req, res) => {
     }
 
     claim.status = 'withdrawn';
-    if (isInsuranceClaim(claim)) {
-      claim.timeline.closedAt = new Date();
-      await releaseInsuranceEscrowHold(claim, `Insurance claim ${claim.claimReference} withdrawn by claimant`);
-    }
+    claim.timeline.closedAt = new Date();
+    // Either kind of case may have put the job payment on hold; withdrawing
+    // must hand it back to the normal release flow, or it stays frozen.
+    await releaseInsuranceEscrowHold(
+      claim,
+      isInsuranceClaim(claim)
+        ? `Insurance claim ${claim.claimReference} withdrawn by claimant`
+        : `Dispute ${claim.claimReference} withdrawn by claimant`
+    );
     await claim.save();
+
+    if (!isInsuranceClaim(claim)) {
+      await restoreBookingAfterDispute(claim);
+      await notifyClaimUsers(
+        [claim.respondent?.user],
+        claim,
+        'Dispute withdrawn',
+        `Dispute ${claim.claimReference} was withdrawn. No further action is needed.`
+      );
+    }
 
     res.json({
       success: true,
@@ -946,6 +1031,28 @@ async function applyClaimStatusUpdate(claim, body, req, options = {}) {
   const { status, notes, assessment, settlement, rejection, escrowResolution } = body;
   const actorId = req.user.id || req.user._id;
   const before = { status: claim.status, settlement: claim.settlement };
+
+  if (!status) {
+    throw httpError(400, 'status is required');
+  }
+  if (!isInsuranceClaim(claim) && status !== claim.status) {
+    const allowed = DISPUTE_TRANSITIONS[claim.status] || [];
+    if (!allowed.includes(status)) {
+      throw httpError(409, `A dispute that is ${String(claim.status).replace(/_/g, ' ')} cannot move to ${String(status).replace(/_/g, ' ')}`);
+    }
+  }
+  if (!isInsuranceClaim(claim) && status === claim.status && DISPUTE_TRANSITIONS[claim.status]?.length === 0) {
+    throw httpError(409, 'This dispute is closed');
+  }
+  if (escrowResolution && !isInsuranceClaim(claim) && !DISPUTE_RULING_STATUSES.includes(status)) {
+    throw httpError(400, 'Escrow can only be settled with an approve, partial or reject ruling');
+  }
+  // A ruling decides who gets the held job payment; without one the escrow
+  // would stay frozen with nothing left to release it.
+  if (!isInsuranceClaim(claim) && !escrowResolution && status !== claim.status &&
+    DISPUTE_RULING_STATUSES.includes(status) && claim.metadata?.escrowHold?.status === 'held') {
+    throw httpError(400, 'This dispute holds the job payment in escrow: include escrowResolution with the ruling');
+  }
 
   if (escrowResolution) {
     const { resolution, resolvedInFavorOf, splitPercentage } = escrowResolution;
@@ -1011,6 +1118,11 @@ async function applyClaimStatusUpdate(claim, body, req, options = {}) {
 
   if (status === 'closed') {
     claim.timeline.closedAt = new Date();
+    // Closed without a ruling: the dispute is dropped, so its escrow hold goes
+    // back to the normal release flow (a ruled dispute already settled it).
+    if (!isInsuranceClaim(claim) && OPEN_DISPUTE_STATUSES.includes(before.status)) {
+      await releaseInsuranceEscrowHold(claim, `Dispute ${claim.claimReference} closed without a ruling`);
+    }
   }
 
   if (escrowResolution) {
@@ -1062,6 +1174,11 @@ async function applyClaimStatusUpdate(claim, body, req, options = {}) {
   }
 
   await claim.save();
+
+  if (!isInsuranceClaim(claim) && before.status !== claim.status &&
+    [...DISPUTE_RULING_STATUSES, 'closed'].includes(claim.status)) {
+    await restoreBookingAfterDispute(claim);
+  }
 
   await recordAudit({
     actor: req.user,
@@ -1632,7 +1749,9 @@ exports.adminGetClaims = async (req, res) => {
       });
     }
 
-    const { status, caseType, page = 1, limit = 20 } = req.query;
+    const { status, caseType } = req.query;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
 
     const query = {};
     if (status) query.status = { $in: String(status).split(',') };
@@ -1645,7 +1764,7 @@ exports.adminGetClaims = async (req, res) => {
       .populate('claimant.user', 'name email')
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
-      .limit(parseInt(limit));
+      .limit(limit);
 
     const total = await InsuranceClaim.countDocuments(query);
     const stats = await InsuranceClaim.getStatistics();
@@ -1656,8 +1775,8 @@ exports.adminGetClaims = async (req, res) => {
         claims,
         statistics: stats,
         pagination: {
-          page: parseInt(page),
-          limit: parseInt(limit),
+          page,
+          limit,
           total,
           pages: Math.ceil(total / limit)
         }

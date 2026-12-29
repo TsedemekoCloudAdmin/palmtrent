@@ -232,6 +232,12 @@ function presentReport(report, viewer) {
     // Evidence and the reporter's own answers stay between the reporter and Palmtrent
     delete data.guidedAnswers;
     delete data.claimGuidance;
+    delete data.attachments;
+    delete data.supportTicket;
+    // A named reporter is shown by name and role only, never their contact details
+    if (data.reporter && typeof data.reporter === 'object' && data.reporter.fullName !== undefined) {
+      data.reporter = { _id: data.reporter._id, fullName: data.reporter.fullName, userType: data.reporter.userType };
+    }
   }
   data.isMine = Boolean(isReporter);
   return data;

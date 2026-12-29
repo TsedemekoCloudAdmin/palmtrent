@@ -1,5 +1,5 @@
 jest.mock('../models/Booking', () => ({ findById: jest.fn() }));
-jest.mock('../models/InsurancePolicy', () => ({ findById: jest.fn(), create: jest.fn(), find: jest.fn() }));
+jest.mock('../models/InsurancePolicy', () => ({ findById: jest.fn(), findOne: jest.fn().mockResolvedValue(null), create: jest.fn(), find: jest.fn() }));
 jest.mock('../models/InsuranceProvider', () => ({ findById: jest.fn() }));
 jest.mock('../services/auditService', () => ({ recordAudit: jest.fn() }));
 jest.mock('../services/monetizationService', () => ({ recordLedgerEntryOnce: jest.fn() }));

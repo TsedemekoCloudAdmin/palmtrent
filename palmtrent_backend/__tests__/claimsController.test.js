@@ -72,7 +72,7 @@ describe('claimsController createDispute', () => {
     expect(InsuranceClaim.findOne).toHaveBeenCalledWith({
       booking: 'booking-1',
       'metadata.caseType': 'platform_dispute',
-      status: { $nin: ['closed', 'withdrawn', 'rejected'] }
+      status: { $ne: 'withdrawn' }
     });
     expect(res.status).toHaveBeenCalledWith(409);
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({

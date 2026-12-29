@@ -61,15 +61,32 @@ async function recordReferralCommission(policy, provider, type) {
 exports.recordReferralCommission = recordReferralCommission;
 exports.commissionRateFor = commissionRateFor;
 
+const LIVE_POLICY_STATUSES = ['draft', 'issued', 'active'];
+const MAX_RENEWAL_DAYS = 365;
+
 exports.issuePolicy = async (req, res) => {
   try {
     const { bookingId, providerId, coverageType = 'standard', premium, excess, documentUrl } = req.body;
     const booking = await Booking.findById(bookingId);
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
 
-    const isOwner = booking.user.toString() === req.user.id || booking.shipper.toString() === req.user.id;
+    const isOwner = booking.user?.toString() === req.user.id || booking.shipper?.toString() === req.user.id;
     if (!isOwner && req.user.userType !== 'admin') {
       return res.status(403).json({ success: false, message: 'Not authorized' });
+    }
+
+    // One live policy per booking: a second issue would double the premium
+    // and book a second referral commission.
+    const livePolicy = await InsurancePolicy.findOne({
+      booking: booking._id,
+      status: { $in: LIVE_POLICY_STATUSES }
+    });
+    if (livePolicy) {
+      return res.status(409).json({
+        success: false,
+        message: 'This booking already has an active insurance policy',
+        data: { policyId: livePolicy._id, policyNumber: livePolicy.policyNumber }
+      });
     }
 
     const provider = providerId ? await InsuranceProvider.findById(providerId) : null;
@@ -95,7 +112,7 @@ exports.issuePolicy = async (req, res) => {
     const policy = await InsurancePolicy.create({
       booking: booking._id,
       provider: provider?._id,
-      holder: booking.user,
+      holder: booking.user || booking.shipper,
       status: 'issued',
       coverageType,
       cargoValue,
@@ -144,16 +161,31 @@ exports.renewPolicy = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
+    // A policy is renewed once; renewing a renewed/cancelled one would issue
+    // duplicate cover and book duplicate commission.
+    if (['renewed', 'cancelled', 'draft'].includes(current.status)) {
+      return res.status(409).json({ success: false, message: `A ${current.status} policy cannot be renewed` });
+    }
+
+    // Premium is priced by Palmtrent: only admins may override it on renewal
+    const isAdmin = req.user.userType === 'admin';
+    const requestedPremium = Number(req.body.premium);
+    const premium = isAdmin && req.body.premium !== undefined && Number.isFinite(requestedPremium) && requestedPremium >= 0
+      ? requestedPremium
+      : Number(current.premium || 0);
+    const requestedDays = Number.parseInt(req.body.days, 10);
+    const days = Number.isFinite(requestedDays) && requestedDays > 0 ? Math.min(requestedDays, MAX_RENEWAL_DAYS) : 30;
+
     const effectiveFrom = new Date();
     const expiresAt = new Date(effectiveFrom);
-    expiresAt.setDate(expiresAt.getDate() + Number(req.body.days || 30));
+    expiresAt.setDate(expiresAt.getDate() + days);
 
     const renewal = await InsurancePolicy.create({
       ...current.toObject(),
       _id: undefined,
       policyNumber: undefined,
       status: 'issued',
-      premium: Number(req.body.premium || current.premium || 0),
+      premium,
       effectiveFrom,
       expiresAt,
       renewalOf: current._id,

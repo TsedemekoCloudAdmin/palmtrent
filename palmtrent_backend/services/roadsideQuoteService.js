@@ -107,7 +107,9 @@ async function buildRoadsideQuote(emergency, responder, payload = {}, config = {
     : Number(baseTotal.toFixed(2));
 
   if (isTow && safeDistanceKm <= 0) {
-    throw new Error('A towing quote must include the distance in kilometres or destination coordinates.');
+    const error = new Error('A towing quote must include the distance in kilometres or destination coordinates.');
+    error.statusCode = 400;
+    throw error;
   }
 
   const fees = await calculateRoadsideProviderFees(total, 'digital');
