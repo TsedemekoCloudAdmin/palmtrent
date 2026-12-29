@@ -14,7 +14,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import { WebView } from 'react-native-webview';
-import { isMapboxConfigured, buildTrackingMapHtml } from '../../services/mapboxConfig';
+import { isMapsConfigured, buildTrackingMapHtml, mapsWebViewSource } from '../../services/googleMapsConfig';
 import apiService from '../../services/apiService';
 
 const { width, height } = Dimensions.get('window');
@@ -110,7 +110,7 @@ const TrailerTrackingScreen = ({ navigation, route }) => {
     : { latitude: region.latitude, longitude: region.longitude };
   // Build the map document once; move the marker via injectJavaScript on updates.
   const mapHtml = useMemo(() => {
-    if (!isMapboxConfigured()) return null;
+    if (!isMapsConfigured()) return null;
     return buildTrackingMapHtml({
       center: mapCenter,
       vehicle: (currentLocation?.latitude && currentLocation?.longitude)
@@ -165,12 +165,12 @@ const TrailerTrackingScreen = ({ navigation, route }) => {
       <ScrollView style={styles.scrollView} showsVerticalScrollIndicator={false}>
         {/* Map View */}
         <View style={styles.mapContainer}>
-          {isMapboxConfigured() && mapHtml ? (
+          {isMapsConfigured() && mapHtml ? (
             <WebView
               ref={mapRef}
               style={styles.map}
               originWhitelist={['*']}
-              source={{ html: mapHtml }}
+              source={mapsWebViewSource(mapHtml)}
               javaScriptEnabled
               domStorageEnabled
               scrollEnabled={false}
@@ -185,7 +185,7 @@ const TrailerTrackingScreen = ({ navigation, route }) => {
           ) : (
             <View style={[styles.map, styles.mapUnavailable]}>
               <MaterialIcons name="map" size={40} color="#0C2D48" />
-              <Text style={styles.mapUnavailableText}>Map unavailable — Mapbox token not configured.</Text>
+              <Text style={styles.mapUnavailableText}>Map unavailable — Google Maps API key not configured.</Text>
             </View>
           )}
 

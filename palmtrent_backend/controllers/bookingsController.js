@@ -397,14 +397,14 @@ function toGeoPoint(value) {
 // coordinates captured by the client (address autocomplete / GPS); falls back to
 // geocoding the address string so bookings are never stored at [0,0] silently.
 async function resolveRouteCoordinates(frontendData) {
-  const mapboxService = require('../services/mapboxService');
+  const googleMapsService = require('../services/googleMapsService');
 
   const resolveOne = async (clientCoordinates, address) => {
     const fromClient = toGeoPoint(clientCoordinates);
     if (fromClient) return fromClient;
     if (!address) return null;
     try {
-      const result = await mapboxService.geocode(address);
+      const result = await googleMapsService.geocode(address);
       if (result.success && result.data?.coordinates) {
         return toGeoPoint(result.data.coordinates);
       }

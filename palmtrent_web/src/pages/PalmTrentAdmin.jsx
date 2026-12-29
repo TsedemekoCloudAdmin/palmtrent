@@ -4190,8 +4190,8 @@ const INTEGRATION_FIELDS = {
     { key: 'reconcileMinIntervalMs', label: 'Minimum Lookup Interval (ms)' },
     { key: 'reconcileDelayMs', label: 'Delay Between Lookups (ms)' }
   ],
-  mapbox: [
-    { key: 'accessToken', label: 'Access Token', secret: true }
+  googleMaps: [
+    { key: 'apiKey', label: 'API Key (Geocoding, Places, Directions, Distance Matrix)', secret: true }
   ],
   emergencyDispatch: [
     { key: 'baseUrl', label: 'Dispatch API URL' },

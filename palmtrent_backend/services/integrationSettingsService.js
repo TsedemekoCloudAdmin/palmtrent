@@ -48,14 +48,14 @@ const definitions = {
       reconcileDelayMs: 'ECOCASH_RECONCILE_DELAY_MS'
     }
   },
-  mapbox: {
-    provider: 'mapbox',
-    label: 'Mapbox',
+  googleMaps: {
+    provider: 'googleMaps',
+    label: 'Google Maps Platform',
     category: 'maps',
-    requiredFields: ['accessToken'],
-    secretFields: ['accessToken'],
+    requiredFields: ['apiKey'],
+    secretFields: ['apiKey'],
     envMap: {
-      accessToken: 'MAPBOX_ACCESS_TOKEN'
+      apiKey: 'GOOGLE_MAPS_API_KEY'
     }
   },
   whatsapp: {

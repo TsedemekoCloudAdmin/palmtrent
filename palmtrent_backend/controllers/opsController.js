@@ -36,7 +36,7 @@ exports.readiness = async (req, res) => {
   const providerNames = [
     'openapiAfrica',
     'paynow',
-    'mapbox',
+    'googleMaps',
     'whatsapp',
     'email',
     'firebase',
@@ -49,7 +49,7 @@ exports.readiness = async (req, res) => {
   const missingProviders = [];
   const productionRequiredProviders = new Set([
     'openapiAfrica',
-    'mapbox',
+    'googleMaps',
     'whatsapp',
     'email',
     'firebase',
@@ -123,7 +123,7 @@ exports.readiness = async (req, res) => {
     paynowDirectRailConfigured: checks.paynow.configured,
     ecocashConfigured: checks.openapiAfrica.configured || checks.paynow.configured,
     oneMoneyConfigured: checks.openapiAfrica.configured || checks.paynow.configured,
-    mapboxConfigured: checks.mapbox.configured,
+    googleMapsConfigured: checks.googleMaps.configured,
     whatsappConfigured: checks.whatsapp.configured,
     emailConfigured: checks.email.configured,
     firebaseConfigured: checks.firebase.configured,

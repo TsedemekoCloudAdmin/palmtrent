@@ -1,5 +1,5 @@
 const distanceService = require('../services/distanceService');
-const mapboxService = require('../services/mapboxService');
+const googleMapsService = require('../services/googleMapsService');
 const addressSearchService = require('../services/addressSearchService');
 
 const allowLocationFallback = () => process.env.NODE_ENV !== 'production' ||
@@ -239,7 +239,7 @@ exports.geocode = async (req, res) => {
     }
 
     // Multi-provider lookup that relaxes the query until it matches, so
-    // street addresses Mapbox has never heard of still resolve.
+    // street addresses one provider has never heard of still resolve.
     const resolved = await addressSearchService.resolveAddress(address);
 
     if (resolved) {
@@ -258,7 +258,7 @@ exports.geocode = async (req, res) => {
       });
     }
 
-    const result = await mapboxService.geocode(address);
+    const result = await googleMapsService.geocode(address);
 
     if (result.success) {
       res.json({
@@ -269,7 +269,7 @@ exports.geocode = async (req, res) => {
           coordinates: result.data.coordinates,
           context: result.data.context,
           allResults: result.data.allResults,
-          source: result.data.isFallback ? 'fallback' : 'mapbox'
+          source: result.data.isFallback ? 'fallback' : 'google'
         }
       });
     } else {
@@ -303,7 +303,7 @@ exports.optimizeRoute = async (req, res) => {
       });
     }
 
-    const result = await mapboxService.optimizeRoute(origin, stops, options || {});
+    const result = await googleMapsService.optimizeRoute(origin, stops, options || {});
 
     if (result.success) {
       res.json({
@@ -341,7 +341,7 @@ exports.getDistanceMatrix = async (req, res) => {
       });
     }
 
-    const result = await mapboxService.getDistanceMatrix(origins, destinations);
+    const result = await googleMapsService.getDistanceMatrix(origins, destinations);
 
     if (result.success) {
       res.json({

@@ -1,12 +1,15 @@
 const axios = require('axios');
 
 jest.mock('axios');
-jest.mock('../services/mapboxService', () => ({
+jest.mock('../services/googleMapsService', () => ({
   searchLocations: jest.fn(),
-  reverseGeocode: jest.fn()
+  autocomplete: jest.fn(),
+  getPlaceDetails: jest.fn(),
+  reverseGeocode: jest.fn(),
+  isPlusCode: (text) => /^[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,}/i.test(String(text || '').trim())
 }));
 
-const mapboxService = require('../services/mapboxService');
+const googleMapsService = require('../services/googleMapsService');
 const addressSearchService = require('../services/addressSearchService');
 
 const nominatimHit = (overrides = {}) => ({
@@ -17,6 +20,17 @@ const nominatimHit = (overrides = {}) => ({
   type: 'residential',
   importance: 0.3,
   address: { road: 'Mashingwe Street', suburb: 'Mabvuku', city: 'Harare', country: 'Zimbabwe', country_code: 'zw' },
+  ...overrides
+});
+
+const googleHit = (overrides = {}) => ({
+  placeId: 'ChIJ-mashingwe',
+  address: '19 Mashingwe St, New Mabvuku, Harare, Zimbabwe',
+  placeName: '19 Mashingwe Street',
+  coordinates: { latitude: -17.8401, longitude: 31.1660 },
+  type: 'street_address',
+  relevance: 1,
+  context: { street: 'Mashingwe Street', streetNumber: '19', neighborhood: 'New Mabvuku', city: 'Harare', country: 'Zimbabwe', countryCode: 'ZW' },
   ...overrides
 });
 
@@ -50,8 +64,26 @@ describe('addressSearchService.searchAddresses', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     // The service caches by query, so vary the suburb between tests.
-    mapboxService.searchLocations.mockResolvedValue({ success: true, data: [] });
+    googleMapsService.searchLocations.mockResolvedValue({ success: true, data: [] });
+    googleMapsService.autocomplete.mockResolvedValue({ success: true, data: [] });
     axios.get.mockResolvedValue({ data: [] });
+  });
+
+  it('returns the Google street address with exact precision when Google maps it', async () => {
+    googleMapsService.searchLocations.mockResolvedValue({ success: true, data: [googleHit()] });
+
+    const results = await addressSearchService.searchAddresses('19 Mashingwe St, New Mabvuku, Harare, Zimbabwe');
+
+    expect(results).toHaveLength(1);
+    expect(results[0].address).toBe('19 Mashingwe St, New Mabvuku, Harare, Zimbabwe');
+    expect(results[0].coordinates).toEqual({ latitude: -17.8401, longitude: 31.1660 });
+    expect(results[0].precision).toBe('exact');
+    expect(results[0].approximate).toBe(false);
+    expect(results[0].source).toBe('google');
+    // Google named the street, so the looser variants were never sent.
+    expect(googleMapsService.searchLocations).toHaveBeenCalledTimes(1);
+    expect(axios.get).not.toHaveBeenCalled();
+    expect(googleMapsService.autocomplete).not.toHaveBeenCalled();
   });
 
   it('re-attaches the house number when only the street is mapped', async () => {
@@ -73,16 +105,17 @@ describe('addressSearchService.searchAddresses', () => {
   });
 
   it('keeps the typed street line when only the suburb exists on the map', async () => {
-    // What Mapbox really answers for a Mabvuku street address: the suburb.
-    mapboxService.searchLocations.mockResolvedValue({
+    // What a geocoder answers for an unmapped Mabvuku street: the suburb.
+    googleMapsService.searchLocations.mockResolvedValue({
       success: true,
       data: [{
+        placeId: 'ChIJ-mabvuku',
         address: 'Mabvuku, Harare, Zimbabwe',
         placeName: 'Mabvuku',
         coordinates: { latitude: -17.8347, longitude: 31.1877 },
-        type: 'locality',
+        type: 'sublocality',
         relevance: 0.537,
-        context: { city: 'Harare', country: 'Zimbabwe', countryCode: 'ZW' }
+        context: { neighborhood: 'Mabvuku', city: 'Harare', country: 'Zimbabwe', countryCode: 'ZW' }
       }]
     });
     axios.get.mockResolvedValue({ data: [] });
@@ -97,14 +130,15 @@ describe('addressSearchService.searchAddresses', () => {
     expect(results[0].approximate).toBe(true);
   });
 
-  it('does not call OpenStreetMap when Mapbox is confident', async () => {
-    mapboxService.searchLocations.mockResolvedValue({
+  it('does not call OpenStreetMap when Google is confident', async () => {
+    googleMapsService.searchLocations.mockResolvedValue({
       success: true,
       data: [{
-        address: 'Kwekwe, Midlands, Zimbabwe',
+        placeId: 'ChIJ-kwekwe',
+        address: 'Kwekwe, Zimbabwe',
         placeName: 'Kwekwe',
         coordinates: { latitude: -18.9281, longitude: 29.8147 },
-        type: 'place',
+        type: 'locality',
         relevance: 1,
         context: { city: 'Kwekwe', country: 'Zimbabwe', countryCode: 'ZW' }
       }]
@@ -113,20 +147,43 @@ describe('addressSearchService.searchAddresses', () => {
     const results = await addressSearchService.searchAddresses('Kwekwe');
 
     expect(axios.get).not.toHaveBeenCalled();
-    expect(results[0].source).toBe('mapbox');
+    expect(results[0].source).toBe('google');
     expect(results[0].approximate).toBe(false);
   });
 
-  it('ranks the result that matches the most of the typed address first', async () => {
-    mapboxService.searchLocations.mockResolvedValue({
+  it('offers Places predictions without coordinates while the shipper is still typing', async () => {
+    googleMapsService.autocomplete.mockResolvedValue({
       success: true,
       data: [{
+        placeId: 'ChIJ-chizhanje',
+        address: 'Chizhanje Road, Mabvuku, Harare, Zimbabwe',
+        placeName: 'Chizhanje Road',
+        secondaryText: 'Mabvuku, Harare, Zimbabwe',
+        type: 'route',
+        coordinates: null
+      }]
+    });
+
+    const results = await addressSearchService.searchAddresses('Chizhanje Ro, Mabvuku, Harare');
+
+    expect(results).toHaveLength(1);
+    expect(results[0].address).toBe('Chizhanje Road, Mabvuku, Harare, Zimbabwe');
+    expect(results[0].placeId).toBe('ChIJ-chizhanje');
+    expect(results[0].coordinates).toBeNull();
+    expect(results[0].source).toBe('google');
+  });
+
+  it('ranks the result that matches the most of the typed address first', async () => {
+    googleMapsService.searchLocations.mockResolvedValue({
+      success: true,
+      data: [{
+        placeId: 'ChIJ-harare',
         address: 'Harare, Zimbabwe',
         placeName: 'Harare',
         coordinates: { latitude: -17.8292, longitude: 31.0522 },
-        type: 'place',
+        type: 'locality',
         relevance: 0.6,
-        context: { city: 'Harare' }
+        context: { city: 'Harare', countryCode: 'ZW' }
       }]
     });
     axios.get.mockResolvedValue({
@@ -139,10 +196,48 @@ describe('addressSearchService.searchAddresses', () => {
   });
 
   it('returns nothing rather than throwing when every provider fails', async () => {
-    mapboxService.searchLocations.mockRejectedValue(new Error('mapbox down'));
+    googleMapsService.searchLocations.mockRejectedValue(new Error('google down'));
+    googleMapsService.autocomplete.mockRejectedValue(new Error('google down'));
     axios.get.mockRejectedValue(new Error('nominatim down'));
 
     await expect(addressSearchService.searchAddresses('Nowhere Street, Ruwa')).resolves.toEqual([]);
+  });
+});
+
+describe('addressSearchService.resolveAddress', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    googleMapsService.searchLocations.mockResolvedValue({ success: true, data: [] });
+    googleMapsService.autocomplete.mockResolvedValue({ success: true, data: [] });
+    axios.get.mockResolvedValue({ data: [] });
+  });
+
+  it('fetches place details when the best match is a prediction', async () => {
+    googleMapsService.autocomplete.mockResolvedValue({
+      success: true,
+      data: [{
+        placeId: 'ChIJ-msasa',
+        address: 'Msasa Industrial, Harare, Zimbabwe',
+        placeName: 'Msasa Industrial',
+        secondaryText: 'Harare, Zimbabwe',
+        type: 'sublocality',
+        coordinates: null
+      }]
+    });
+    googleMapsService.getPlaceDetails.mockResolvedValue({
+      placeId: 'ChIJ-msasa',
+      address: 'Msasa Industrial, Harare, Zimbabwe',
+      lat: -17.8531,
+      lng: 31.1198,
+      coordinates: { latitude: -17.8531, longitude: 31.1198 },
+      context: { city: 'Harare', country: 'Zimbabwe', countryCode: 'ZW' }
+    });
+
+    const resolved = await addressSearchService.resolveAddress('Msasa Indus, Harare');
+
+    expect(googleMapsService.getPlaceDetails).toHaveBeenCalledWith('ChIJ-msasa');
+    expect(resolved.coordinates).toEqual({ latitude: -17.8531, longitude: 31.1198 });
+    expect(resolved.context.countryCode).toBe('ZW');
   });
 });
 
@@ -152,9 +247,9 @@ describe('addressSearchService.reverseLookup', () => {
   });
 
   it('prefers the provider that can name the street', async () => {
-    mapboxService.reverseGeocode.mockResolvedValue({
+    googleMapsService.reverseGeocode.mockResolvedValue({
       success: true,
-      data: { address: 'Harare, Zimbabwe', placeName: 'Harare', context: { city: 'Harare' } }
+      data: { address: 'Harare, Zimbabwe', placeName: 'Harare', context: { city: 'Harare' }, hasStreet: false, isPlusCode: false }
     });
     axios.get.mockResolvedValue({ data: nominatimHit() });
 
@@ -164,16 +259,47 @@ describe('addressSearchService.reverseLookup', () => {
     expect(result.address).toBe('Mashingwe Street, Mabvuku, Harare, Zimbabwe');
   });
 
-  it('keeps the Mapbox answer when OpenStreetMap has nothing', async () => {
-    mapboxService.reverseGeocode.mockResolvedValue({
+  it('treats a plus code as no street and asks OpenStreetMap', async () => {
+    googleMapsService.reverseGeocode.mockResolvedValue({
       success: true,
-      data: { address: 'Harare, Zimbabwe', placeName: 'Harare', context: { city: 'Harare' } }
+      data: { address: '5R9V+XX Harare, Zimbabwe', placeName: 'Harare', context: { city: 'Harare' }, hasStreet: false, isPlusCode: true }
+    });
+    axios.get.mockResolvedValue({ data: nominatimHit() });
+
+    const result = await addressSearchService.reverseLookup(-17.8399, 31.1656);
+
+    expect(result.source).toBe('nominatim');
+  });
+
+  it('keeps the Google street address without asking OpenStreetMap', async () => {
+    googleMapsService.reverseGeocode.mockResolvedValue({
+      success: true,
+      data: {
+        address: '19 Mashingwe St, New Mabvuku, Harare, Zimbabwe',
+        placeName: '19 Mashingwe Street',
+        context: { street: 'Mashingwe Street', streetNumber: '19', city: 'Harare', countryCode: 'ZW' },
+        hasStreet: true,
+        isPlusCode: false
+      }
+    });
+
+    const result = await addressSearchService.reverseLookup(-17.8401, 31.1660);
+
+    expect(axios.get).not.toHaveBeenCalled();
+    expect(result.source).toBe('google');
+    expect(result.address).toBe('19 Mashingwe St, New Mabvuku, Harare, Zimbabwe');
+  });
+
+  it('keeps the Google answer when OpenStreetMap has nothing', async () => {
+    googleMapsService.reverseGeocode.mockResolvedValue({
+      success: true,
+      data: { address: 'Harare, Zimbabwe', placeName: 'Harare', context: { city: 'Harare' }, hasStreet: false, isPlusCode: false }
     });
     axios.get.mockResolvedValue({ data: {} });
 
     const result = await addressSearchService.reverseLookup(-17.8292, 31.0522);
 
-    expect(result.source).toBe('mapbox');
+    expect(result.source).toBe('google');
     expect(result.address).toBe('Harare, Zimbabwe');
   });
 });

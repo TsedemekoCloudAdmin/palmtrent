@@ -4,21 +4,25 @@
  * Resolves the free-text pickup/delivery addresses shippers type into real
  * coordinates.
  *
- * Mapbox on its own is not enough here: its address layer barely covers
- * Zimbabwean high-density suburbs, so a perfectly valid address like
- * "19 Mashingwe St, Mabvuku, Harare, Zimbabwe" comes back with zero features.
- * OpenStreetMap (queried through Nominatim) does have those streets, so both
- * providers are consulted and their results merged.
+ * Google Maps is the primary provider: it maps the streets of Zimbabwe's
+ * high-density suburbs, so "19 Mashingwe St, Mabvuku, Harare, Zimbabwe" comes
+ * back as a real point. OpenStreetMap (queried through Nominatim) is consulted
+ * as a second opinion whenever Google cannot name the street that was typed,
+ * and the two result sets are merged and ranked.
  *
  * When the exact query finds nothing the query is progressively relaxed —
  * street abbreviations are expanded, the country suffix is dropped, then the
  * house number, then the street itself — and the house number is re-attached to
  * whichever street matched, so the shipper still sees the address they typed
  * even when only the street could be located.
+ *
+ * For partially typed input (autocomplete while typing) Google Places
+ * predictions are added. Those carry a placeId but no coordinates; the client
+ * resolves the coordinates through /routes/place/:placeId once one is picked.
  */
 
 const axios = require('axios');
-const mapboxService = require('./mapboxService');
+const googleMapsService = require('./googleMapsService');
 
 // Countries PalmTrent operates in / routes through.
 const SEARCH_COUNTRY_CODES = ['zw', 'za', 'bw', 'zm', 'mz', 'na'];
@@ -96,8 +100,6 @@ const cached = async (provider, query, loader) => {
 
 // ============ Query normalisation ============
 
-const titleCaseToken = (token) => token.charAt(0).toUpperCase() + token.slice(1);
-
 /**
  * Expand street abbreviations inside one comma-separated part of an address.
  * The first token is left alone so a suburb literally called "St Marys" or a
@@ -135,7 +137,7 @@ const buildVariants = (raw) => {
   const parts = splitParts(cleaned);
   if (!parts.length) return [];
 
-  // Strip a trailing country name — Mapbox and Nominatim are already scoped by
+  // Strip a trailing country name — Google and Nominatim are already scoped by
   // country code, and an extra "Zimbabwe" on the end hurts more than it helps.
   const lastPart = parts[parts.length - 1].toLowerCase();
   const countryCode = COUNTRY_ALIASES[lastPart] || null;
@@ -161,9 +163,8 @@ const buildVariants = (raw) => {
     add([houseMatch[2], ...core.slice(1)], 'street');
   }
   if (core.length > 1) {
-    // Neither Mapbox nor OpenStreetMap maps the streets of Zimbabwe's
-    // high-density suburbs, so the suburb is often the most precise thing that
-    // can be located at all.
+    // Some streets in Zimbabwe's high-density suburbs are on no map at all, so
+    // the suburb is sometimes the most precise thing that can be located.
     add(core.slice(1), 'area');
   }
 
@@ -209,9 +210,11 @@ const toNumber = (value) => {
   return Number.isFinite(parsed) ? parsed : null;
 };
 
-const searchWithMapbox = async (query, countryCode) => {
+const hasCoordinates = (result) => result.lat !== null && result.lng !== null;
+
+const searchWithGoogle = async (query, countryCode) => {
   try {
-    const result = await mapboxService.searchLocations(query, {
+    const result = await googleMapsService.searchLocations(query, {
       countries: countriesFor(countryCode),
       limit: 8
     });
@@ -227,7 +230,8 @@ const searchWithMapbox = async (query, countryCode) => {
         return {
           address: feature.address || feature.placeName || query,
           placeName: feature.placeName || '',
-          city: feature.context?.city || feature.context?.locality || '',
+          placeId: feature.placeId || null,
+          city: feature.context?.city || feature.context?.locality || feature.context?.neighborhood || '',
           region: feature.context?.region || '',
           country: feature.context?.country || '',
           countryCode: feature.context?.countryCode || '',
@@ -237,13 +241,49 @@ const searchWithMapbox = async (query, countryCode) => {
           relevance: toNumber(feature.relevance) ?? 0.5,
           // getFallbackSearch() marks its hard-coded city list this way; those
           // are city centres, not the address that was asked for.
-          source: feature.isFallback ? 'estimated' : 'mapbox',
+          source: feature.isFallback ? 'estimated' : 'google',
           approximate: Boolean(feature.isFallback)
         };
       })
       .filter(Boolean);
   } catch (error) {
-    console.error('Mapbox address search error:', error.message);
+    console.error('Google address search error:', error.message);
+    return [];
+  }
+};
+
+/**
+ * Places Autocomplete predictions for what has been typed so far. They have no
+ * coordinates yet — the client fetches those once the shipper picks one.
+ */
+const autocompleteWithGoogle = async (query, countryCode) => {
+  try {
+    const result = await googleMapsService.autocomplete(query, {
+      countries: countriesFor(countryCode),
+      limit: 6
+    });
+
+    if (!result || !result.success || !Array.isArray(result.data)) return [];
+
+    return result.data
+      .filter((prediction) => prediction.placeId && prediction.address)
+      .map((prediction) => ({
+        address: prediction.address,
+        placeName: prediction.placeName || '',
+        placeId: prediction.placeId,
+        city: prediction.secondaryText ? prediction.secondaryText.split(',')[0].trim() : '',
+        region: '',
+        country: '',
+        countryCode: '',
+        lat: null,
+        lng: null,
+        type: prediction.type || 'location',
+        relevance: 0.6,
+        source: 'google',
+        approximate: false
+      }));
+  } catch (error) {
+    console.error('Google autocomplete error:', error.message);
     return [];
   }
 };
@@ -296,6 +336,7 @@ const searchWithNominatim = async (query, countryCode) =>
           return {
             address: result.display_name,
             placeName: result.name || String(result.display_name).split(',')[0],
+            placeId: null,
             city: details.city || details.town || details.village || details.municipality || '',
             region: details.state || '',
             country: details.country || '',
@@ -304,7 +345,7 @@ const searchWithNominatim = async (query, countryCode) =>
             lng,
             type: result.type || 'location',
             // Nominatim's importance is 0..1 but skews low; treat it as a mild
-            // signal rather than a Mapbox-style relevance score.
+            // signal rather than a Google-style relevance score.
             relevance: Math.min(1, (toNumber(result.importance) ?? 0.2) + 0.5),
             source: 'nominatim',
             approximate: false
@@ -325,7 +366,8 @@ const normalizeAddressKey = (address) =>
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 
-const coordKey = (result) => `${result.lat.toFixed(4)},${result.lng.toFixed(4)}`;
+const coordKey = (result) =>
+  hasCoordinates(result) ? `${result.lat.toFixed(4)},${result.lng.toFixed(4)}` : null;
 
 const IGNORED_SCORE_TOKENS = new Set([
   ...Object.keys(COUNTRY_ALIASES),
@@ -353,6 +395,8 @@ const scoreResult = (result, profile) => {
 
   if (result.approximate) score -= 0.1;
   if (result.source === 'estimated') score -= 0.4;
+  // A prediction still needs a second request to be placed on the map.
+  if (!hasCoordinates(result)) score -= 0.05;
 
   // A street with the right name in the wrong town is worse than useless — the
   // region is full of streets named after the same people.
@@ -374,18 +418,6 @@ const scoreResult = (result, profile) => {
 };
 
 /**
- * Reconcile a provider's answer with what the shipper actually typed.
- *
- * Neither provider maps the streets of Zimbabwe's high-density suburbs, so
- * "19 Mashingwe Street, Mabvuku, Harare" comes back as plain "Mabvuku, Harare".
- * Dropping the shipper's text would leave the driver with a suburb and nothing
- * else, so it is kept and the result is marked as coarser than it reads:
- *
- *   exact  - the provider matched the street (and number, if one was given)
- *   street - the street matched, the house number is not mapped
- *   area   - only the suburb/city matched; the street line is the shipper's own
- */
-/**
  * Does this result name both the street and the town the shipper typed? A hit
  * on the street alone is not enough — "Samora Machel Street, Durban" must not
  * count as having found "Samora Machel Avenue, Harare".
@@ -398,6 +430,18 @@ const matchesTypedAddress = (result, profile) => {
   );
 };
 
+/**
+ * Reconcile a provider's answer with what the shipper actually typed.
+ *
+ * When a street is on no map, "19 Mashingwe Street, Mabvuku, Harare" comes
+ * back as plain "Mabvuku, Harare". Dropping the shipper's text would leave the
+ * driver with a suburb and nothing else, so it is kept and the result is
+ * marked as coarser than it reads:
+ *
+ *   exact  - the provider matched the street (and number, if one was given)
+ *   street - the street matched, the house number is not mapped
+ *   area   - only the suburb/city matched; the street line is the shipper's own
+ */
 const alignToTypedAddress = (result, lead) => {
   if (!lead || !lead.text) return { ...result, precision: 'exact' };
 
@@ -450,38 +494,49 @@ const searchAddresses = async (rawQuery, options = {}) => {
     for (const result of results) {
       const byCoord = coordKey(result);
       const byAddress = normalizeAddressKey(result.address);
-      if (seenCoords.has(byCoord) || seenAddresses.has(byAddress)) continue;
+      if ((byCoord && seenCoords.has(byCoord)) || seenAddresses.has(byAddress)) continue;
 
-      seenCoords.add(byCoord);
+      if (byCoord) seenCoords.add(byCoord);
       seenAddresses.add(byAddress);
       collected.push({ ...result, precision: variant.precision });
     }
   };
 
   const profile = buildQueryProfile(rawQuery);
+  const found = () => collected.some((result) => matchesTypedAddress(result, profile));
 
-  // Mapbox is not rate limited, so every variant goes out at once.
-  const mapboxRounds = await Promise.all(
-    variants.map((variant) =>
-      cached('mapbox', variant.query, () => searchWithMapbox(variant.query, variant.countryCode))
-    )
-  );
-  mapboxRounds.forEach((results, index) => collect(results, variants[index]));
+  // Google Geocoding is billed per request, so the variants are tried most
+  // specific first and the search stops as soon as one names the typed street.
+  for (const variant of variants) {
+    const results = await cached('google', variant.query, () =>
+      searchWithGoogle(variant.query, variant.countryCode)
+    );
+    collect(results, variant);
+    if (found()) break;
+  }
 
-  // Only pay for OpenStreetMap when nothing Mapbox returned actually names the
-  // street that was typed. Its calls are throttled to one per second, so they
-  // are fired together and the area-level variant is skipped — Mapbox already
-  // covers suburbs and cities well.
-  if (!collected.some((result) => matchesTypedAddress(result, profile))) {
+  // Nothing Google geocoded names the street that was typed. Ask Places for
+  // predictions of what is being typed (the shipper may still be mid-word) and
+  // OpenStreetMap for streets Google has not mapped. Nominatim calls are
+  // throttled to one per second, so they are fired together and the area-level
+  // variant is skipped — Google already covers suburbs and cities well.
+  if (!found()) {
+    const [lead] = variants;
     const osmVariants = variants.filter((variant) => variant.precision !== 'area');
-    const osmRounds = await Promise.all(
-      osmVariants.map((variant) =>
+
+    const [predictions, ...osmRounds] = await Promise.all([
+      cached('google-autocomplete', lead.query, () =>
+        autocompleteWithGoogle(lead.query, lead.countryCode)
+      ),
+      ...osmVariants.map((variant) =>
         cached('nominatim', variant.query, () =>
           searchWithNominatim(variant.query, variant.countryCode)
         )
       )
-    );
+    ]);
+
     osmRounds.forEach((results, index) => collect(results, osmVariants[index]));
+    collect(predictions, lead);
   }
 
   // Rank on what the providers actually returned, then restore the shipper's
@@ -501,13 +556,15 @@ const searchAddresses = async (rawQuery, options = {}) => {
       const aligned = alignToTypedAddress(result, profile);
       return {
         ...aligned,
-        coordinates: { latitude: aligned.lat, longitude: aligned.lng }
+        coordinates: hasCoordinates(aligned)
+          ? { latitude: aligned.lat, longitude: aligned.lng }
+          : null
       };
     });
 };
 
 /**
- * Resolve a single address to its best match.
+ * Resolve a single address to its best match with coordinates.
  *
  * @param {string} rawQuery
  * @returns {Promise<object|null>}
@@ -516,10 +573,34 @@ const resolveAddress = async (rawQuery) => {
   const results = await searchAddresses(rawQuery, { limit: 5 });
   if (!results.length) return null;
 
-  const [best] = results;
+  let best = results[0];
+
+  // The top match may be an autocomplete prediction; place it on the map.
+  if (!hasCoordinates(best) && best.placeId) {
+    const details = await googleMapsService.getPlaceDetails(best.placeId);
+    if (details) {
+      best = {
+        ...best,
+        lat: details.lat,
+        lng: details.lng,
+        coordinates: details.coordinates,
+        city: best.city || details.context?.city || '',
+        region: best.region || details.context?.region || '',
+        country: best.country || details.context?.country || '',
+        countryCode: best.countryCode || details.context?.countryCode || ''
+      };
+    }
+  }
+
+  if (!hasCoordinates(best)) {
+    best = results.find(hasCoordinates) || null;
+  }
+  if (!best) return null;
+
   return {
     address: best.address,
     placeName: best.placeName,
+    placeId: best.placeId || null,
     coordinates: { latitude: best.lat, longitude: best.lng },
     context: {
       city: best.city,
@@ -532,6 +613,7 @@ const resolveAddress = async (rawQuery) => {
     allResults: results.map((result) => ({
       address: result.address,
       placeName: result.placeName,
+      placeId: result.placeId || null,
       coordinates: result.coordinates,
       approximate: Boolean(result.approximate),
       source: result.source
@@ -588,9 +670,9 @@ const reverseWithNominatim = async (latitude, longitude) =>
 /**
  * Turn coordinates into the most specific address available.
  *
- * Mapbox usually answers a Zimbabwean coordinate with nothing more precise than
- * "Harare, Zimbabwe", which is useless as a pickup address, so OpenStreetMap is
- * consulted whenever the Mapbox answer has no street in it.
+ * Google answers with a street address where it has one, and with a plus code
+ * or just "Harare, Zimbabwe" where it does not — useless as a pickup address —
+ * so OpenStreetMap is consulted whenever the Google answer has no street in it.
  *
  * @param {number} latitude
  * @param {number} longitude
@@ -600,21 +682,30 @@ const reverseLookup = async (latitude, longitude) => {
   let best = null;
 
   try {
-    const result = await mapboxService.reverseGeocode(latitude, longitude);
+    const result = await googleMapsService.reverseGeocode(latitude, longitude);
     if (result?.success && result.data?.address && !result.data.isFallback) {
+      const data = result.data;
+      const plusCode = typeof data.isPlusCode === 'boolean'
+        ? data.isPlusCode
+        : googleMapsService.isPlusCode(data.address);
       best = {
-        address: result.data.address,
-        placeName: result.data.placeName || '',
-        city: result.data.context?.city || '',
-        region: result.data.context?.region || '',
-        country: result.data.context?.country || '',
-        countryCode: result.data.context?.countryCode || '',
-        hasStreet: /^\d/.test(result.data.address),
-        source: 'mapbox'
+        address: data.address,
+        placeName: data.placeName || '',
+        placeId: data.placeId || null,
+        city: data.context?.city || data.context?.locality || '',
+        region: data.context?.region || '',
+        country: data.context?.country || '',
+        countryCode: data.context?.countryCode || '',
+        hasStreet: !plusCode && (
+          typeof data.hasStreet === 'boolean'
+            ? data.hasStreet
+            : Boolean(data.context?.street) || /^\d/.test(data.address)
+        ),
+        source: 'google'
       };
     }
   } catch (error) {
-    console.error('Mapbox reverse lookup error:', error.message);
+    console.error('Google reverse lookup error:', error.message);
   }
 
   if (best?.hasStreet && detailLevel(best.address) >= 3) return best;

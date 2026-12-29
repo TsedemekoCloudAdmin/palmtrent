@@ -44,7 +44,8 @@
       "eas": {
         "projectId": "fb040d7e-0ce7-427d-ae2d-c66df60e9d03"
       },
-      "mapboxPublicToken": "pk.eyJ1IjoicGFsbXRyZW50IiwiYSI6ImNtcHpwOTRmYjA3ZjMycHM5Z212dXFsYTkifQ.TvESEQoV3kXXBqxOzd_Wfw"
+      "googleMapsApiKey": "REPLACE_WITH_GOOGLE_MAPS_JS_API_KEY",
+      "googleMapsReferrer": "https://maps.palmtrent.app/"
     },
     "plugins": [
       "expo-camera",

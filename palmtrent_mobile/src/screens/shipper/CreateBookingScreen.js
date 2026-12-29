@@ -546,7 +546,7 @@ const CreateBookingScreen = ({ onNavigate, bookingData = {}, updateBookingData }
             longitude: result.coordinates.longitude
           };
           // Update the form field with the canonical full address returned by
-          // Mapbox so "Mashingwe" becomes "19 Mashingwe, New Mabvuku, Harare, Zimbabwe".
+          // Google so "Mashingwe" becomes "19 Mashingwe, New Mabvuku, Harare, Zimbabwe".
           const formField = key === 'pickup' ? 'pickupLocation' : 'deliveryLocation';
           if (result.address && result.address !== address) {
             setFormData(prev => ({ ...prev, [formField]: result.address }));

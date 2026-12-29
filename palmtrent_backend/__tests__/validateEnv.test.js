@@ -15,7 +15,7 @@ describe('production environment validation', () => {
     API_BASE_URL: 'https://api.palmtrent.example',
     CORS_ORIGINS: 'https://app.palmtrent.example',
     INTERNAL_JOB_KEY: 'job-key',
-    MAPBOX_ACCESS_TOKEN: 'mapbox-token',
+    GOOGLE_MAPS_API_KEY: 'google-maps-key',
     OPENAPI_AFRICA_PUBLIC_UNIQUE_ID: 'clicknpay-public-id',
     OPENAPI_AFRICA_RETURN_URL: 'https://app.palmtrent.example/payment/return',
     WHATSAPP_PHONE_NUMBER_ID: 'phone-number-id',

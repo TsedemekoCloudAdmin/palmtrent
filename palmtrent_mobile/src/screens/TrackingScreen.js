@@ -17,7 +17,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import { WebView } from 'react-native-webview';
-import { isMapboxConfigured, buildTrackingMapHtml } from '../services/mapboxConfig';
+import { isMapsConfigured, buildTrackingMapHtml, mapsWebViewSource } from '../services/googleMapsConfig';
 import useAuth from '../hook/useAuth';
 import apiService from '../services/apiService';
 import socketService from '../services/socketService';
@@ -462,7 +462,7 @@ const TrackingScreen = ({ navigation, onNavigate, route }) => {
   // injectJavaScript instead. Keyed on the coordinate values.
   const mapCenter = liveCoord || pickupCoords || deliveryCoords;
   const mapHtml = useMemo(() => {
-    if (!isMapboxConfigured() || !mapCenter) return null;
+    if (!isMapsConfigured() || !mapCenter) return null;
     return buildTrackingMapHtml({
       center: mapCenter,
       pickup: pickupCoords,
@@ -898,11 +898,11 @@ const TrackingScreen = ({ navigation, onNavigate, route }) => {
       >
         {/* Map Section */}
         <View style={styles.mapSection}>
-          {!isMapboxConfigured() ? (
+          {!isMapsConfigured() ? (
             <View style={styles.mapPlaceholder}>
               <MaterialIcons name="map" size={48} color="#0C2D48" />
               <Text style={styles.mapTitle}>Map unavailable</Text>
-              <Text style={styles.mapSubtitle}>Mapbox access token is not configured.</Text>
+              <Text style={styles.mapSubtitle}>Google Maps API key is not configured.</Text>
             </View>
           ) : !mapHtml ? (
             <View style={styles.mapPlaceholder}>
@@ -915,7 +915,7 @@ const TrackingScreen = ({ navigation, onNavigate, route }) => {
               ref={mapRef}
               style={styles.map}
               originWhitelist={['*']}
-              source={{ html: mapHtml }}
+              source={mapsWebViewSource(mapHtml)}
               javaScriptEnabled
               domStorageEnabled
               scrollEnabled={false}

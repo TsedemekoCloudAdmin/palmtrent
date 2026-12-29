@@ -19,7 +19,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
-import { buildLocationPickerHtml, isMapboxConfigured } from '../services/mapboxConfig';
+import { buildLocationPickerHtml, isMapsConfigured, mapsWebViewSource } from '../services/googleMapsConfig';
 import locationService from '../services/locationService';
 
 const ADDRESS_LOOKUP_DELAY_MS = 600;
@@ -55,7 +55,7 @@ const LocationPickerModal = ({
   const [locating, setLocating] = useState(false);
   const [mapError, setMapError] = useState(null);
 
-  const configured = isMapboxConfigured();
+  const configured = isMapsConfigured();
 
   // Build the document once per opening. Rebuilding on every pin move would
   // reload the WebView and throw away the shipper's pan/zoom.
@@ -209,7 +209,7 @@ const LocationPickerModal = ({
                 ref={webRef}
                 style={styles.map}
                 originWhitelist={['*']}
-                source={{ html: mapHtml }}
+                source={mapsWebViewSource(mapHtml)}
                 javaScriptEnabled
                 domStorageEnabled
                 onMessage={handleMessage}

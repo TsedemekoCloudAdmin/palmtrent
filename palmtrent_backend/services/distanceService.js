@@ -2,14 +2,14 @@
  * Distance Calculation Service
  *
  * Provides accurate distance and duration calculations using:
- * 1. Mapbox API (primary)
- * 2. Google Maps Distance Matrix API (fallback)
- * 3. OpenRouteService API (fallback)
- * 4. Haversine formula (final fallback)
+ * 1. Google Maps Directions API (primary, via googleMapsService)
+ * 2. Google Maps Distance Matrix API by address (when coordinates cannot be resolved)
+ * 3. OpenRouteService API (optional fallback)
+ * 4. Haversine formula (final fallback, outside production only)
  */
 
 const axios = require('axios');
-const mapboxService = require('./mapboxService');
+const googleMapsService = require('./googleMapsService');
 const addressSearchService = require('./addressSearchService');
 
 const allowEstimatedDistanceFallback = () => process.env.NODE_ENV !== 'production' ||
@@ -56,7 +56,6 @@ const ROAD_FACTORS = {
 
 class DistanceService {
   constructor() {
-    this.googleApiKey = process.env.GOOGLE_MAPS_API_KEY;
     this.openRouteApiKey = process.env.OPENROUTE_API_KEY;
   }
 
@@ -68,15 +67,14 @@ class DistanceService {
    */
   async calculateDistance(origin, destination) {
     try {
-      // Try Mapbox API first (primary)
-      const mapboxResult = await this.calculateWithMapbox(origin, destination);
-      if (mapboxResult) return mapboxResult;
+      // Google Directions first (primary): real road route with geometry.
+      const directionsResult = await this.calculateWithGoogleDirections(origin, destination);
+      if (directionsResult) return directionsResult;
 
-      // Fallback to Google Maps API
-      if (this.googleApiKey) {
-        const googleResult = await this.calculateWithGoogle(origin, destination);
-        if (googleResult) return googleResult;
-      }
+      // Google Distance Matrix accepts raw address strings, so it can still
+      // answer when neither address could be geocoded to a point.
+      const matrixResult = await this.calculateWithGoogleDistanceMatrix(origin, destination);
+      if (matrixResult) return matrixResult;
 
       // Fallback to OpenRouteService
       if (this.openRouteApiKey) {
@@ -100,9 +98,9 @@ class DistanceService {
   }
 
   /**
-   * Mapbox Directions API (primary)
+   * Google Maps Directions API (primary)
    */
-  async calculateWithMapbox(origin, destination) {
+  async calculateWithGoogleDirections(origin, destination) {
     try {
       const [originCoords, destCoords] = await Promise.all([
         this.resolveCoordinates(origin),
@@ -111,12 +109,12 @@ class DistanceService {
 
       if (!originCoords || !destCoords) return null;
 
-      const result = await mapboxService.calculateRoute(
+      const result = await googleMapsService.calculateRoute(
         { latitude: originCoords.lat, longitude: originCoords.lng },
         { latitude: destCoords.lat, longitude: destCoords.lng }
       );
 
-      // An estimated fallback route is not a Mapbox answer — let the caller try
+      // An estimated fallback route is not a Google answer — let the caller try
       // the other providers before settling for an estimate.
       if (!result.success || result.data.isFallback) return null;
 
@@ -126,7 +124,7 @@ class DistanceService {
         duration: result.data.duration.formatted,
         durationMinutes: result.data.duration.minutes,
         route: `${origin.address || 'Origin'} → ${destination.address || 'Destination'}`,
-        source: 'mapbox',
+        source: 'google',
         coordinates: {
           origin: originCoords,
           destination: destCoords
@@ -135,7 +133,7 @@ class DistanceService {
         legs: result.data.legs
       };
     } catch (error) {
-      console.error('Mapbox API error:', error.message);
+      console.error('Google Directions error:', error.message);
       return null;
     }
   }
@@ -170,24 +168,30 @@ class DistanceService {
   }
 
   /**
-   * Google Maps Distance Matrix API
+   * Google Maps Distance Matrix API, addressed by coordinates when available
+   * and by the raw address string otherwise.
    */
-  async calculateWithGoogle(origin, destination) {
+  async calculateWithGoogleDistanceMatrix(origin, destination) {
     try {
+      const apiKey = await googleMapsService.getApiKey();
+      if (!apiKey) return null;
+
       const originStr = origin.lat && origin.lng
         ? `${origin.lat},${origin.lng}`
         : origin.address;
       const destStr = destination.lat && destination.lng
         ? `${destination.lat},${destination.lng}`
         : destination.address;
+      if (!originStr || !destStr) return null;
 
       const response = await axios.get('https://maps.googleapis.com/maps/api/distancematrix/json', {
         params: {
           origins: originStr,
           destinations: destStr,
-          key: this.googleApiKey,
+          key: apiKey,
           units: 'metric',
-          mode: 'driving'
+          mode: 'driving',
+          region: 'zw'
         },
         timeout: 10000
       });
@@ -204,7 +208,7 @@ class DistanceService {
           duration: this.formatDuration(durationSeconds),
           durationMinutes: Math.round(durationSeconds / 60),
           route: `${origin.address || originStr} → ${destination.address || destStr}`,
-          source: 'google_maps',
+          source: 'google_distance_matrix',
           coordinates: {
             origin: this.parseCoordinates(origin),
             destination: this.parseCoordinates(destination)
@@ -214,7 +218,7 @@ class DistanceService {
 
       return null;
     } catch (error) {
-      console.error('Google Maps API error:', error.message);
+      console.error('Google Distance Matrix error:', error.message);
       return null;
     }
   }
@@ -445,8 +449,9 @@ class DistanceService {
    */
   async searchLocations(query, country = 'Zimbabwe') {
     try {
-      // Mapbox + OpenStreetMap, with the query progressively relaxed until
-      // something matches. Both are real geocoders, so this runs in production.
+      // Google Maps (geocoding + Places autocomplete) and OpenStreetMap, with
+      // the query progressively relaxed until something matches. All real
+      // geocoders, so this runs in production.
       const results = await addressSearchService.searchAddresses(query);
       if (results.length > 0) {
         return results.map(loc => ({
@@ -454,6 +459,9 @@ class DistanceService {
           // "19 Mashingwe Street, Mabvuku, Harare, Zimbabwe" are preserved.
           address: loc.address,
           placeName: loc.placeName,
+          // Google place id — set for autocomplete predictions, which carry no
+          // coordinates until /routes/place/:placeId is called.
+          placeId: loc.placeId || null,
           city: loc.city || loc.placeName,
           lat: loc.lat,
           lng: loc.lng,
@@ -465,12 +473,6 @@ class DistanceService {
           approximate: Boolean(loc.approximate),
           source: loc.source
         }));
-      }
-
-      // Google Places, if a key is configured.
-      if (this.googleApiKey) {
-        const googleResults = await this.searchWithGoogle(query, country);
-        if (googleResults.length > 0) return googleResults;
       }
 
       if (!allowLocationSearchFallback()) {
@@ -485,45 +487,6 @@ class DistanceService {
         throw error;
       }
       return this.searchLocal(query);
-    }
-  }
-
-  /**
-   * Google Places Autocomplete
-   */
-  async searchWithGoogle(query, country) {
-    try {
-      const response = await axios.get('https://maps.googleapis.com/maps/api/place/autocomplete/json', {
-        params: {
-          input: query,
-          key: this.googleApiKey,
-          types: 'geocode|establishment',
-          components: `country:zw|country:za|country:bw|country:zm|country:mz`,
-          language: 'en'
-        },
-        timeout: 5000
-      });
-
-      if (response.data.status === 'OK') {
-        return response.data.predictions.map(prediction => ({
-          // Google returns the full description e.g. "19 Mashingwe, New Mabvuku, Harare, Zimbabwe"
-          address: prediction.description,
-          placeName: prediction.structured_formatting?.main_text || prediction.description,
-          placeId: prediction.place_id,
-          city: prediction.structured_formatting?.secondary_text || '',
-          // Coordinates are not in autocomplete — caller must fetch via /routes/place/:placeId
-          lat: null,
-          lng: null,
-          coordinates: null,
-          type: prediction.types?.[0] || 'location',
-          source: 'google'
-        }));
-      }
-
-      return [];
-    } catch (error) {
-      console.error('Google Places error:', error.message);
-      return [];
     }
   }
 
@@ -591,36 +554,10 @@ class DistanceService {
   }
 
   /**
-   * Get place details (for coordinates)
+   * Get place details (coordinates for a Google place id)
    */
   async getPlaceDetails(placeId) {
-    if (!this.googleApiKey) return null;
-
-    try {
-      const response = await axios.get('https://maps.googleapis.com/maps/api/place/details/json', {
-        params: {
-          place_id: placeId,
-          key: this.googleApiKey,
-          fields: 'geometry,formatted_address,name'
-        },
-        timeout: 5000
-      });
-
-      if (response.data.status === 'OK') {
-        const result = response.data.result;
-        return {
-          address: result.formatted_address,
-          name: result.name,
-          lat: result.geometry.location.lat,
-          lng: result.geometry.location.lng
-        };
-      }
-
-      return null;
-    } catch (error) {
-      console.error('Place details error:', error.message);
-      return null;
-    }
+    return googleMapsService.getPlaceDetails(placeId);
   }
 }
 

@@ -8,7 +8,7 @@
 - `API_BASE_URL`
 - `CORS_ORIGINS`
 - `INTERNAL_JOB_KEY`
-- `MAPBOX_ACCESS_TOKEN`
+- `GOOGLE_MAPS_API_KEY` (Google Maps Platform key with Geocoding, Places, Directions and Distance Matrix APIs enabled)
 - `OPENAPI_AFRICA_PUBLIC_UNIQUE_ID`
 - `OPENAPI_AFRICA_RETURN_URL`
 - `WHATSAPP_PHONE_NUMBER_ID`
@@ -54,6 +54,6 @@ Upload, routing, and geocoding code paths also fail closed at runtime in product
    - Schedule `npm run jobs:maintenance` at least hourly in production so escrow releases, document expiry checks, shipment maintenance, and due corporate report emails are processed.
 8. Put the API behind TLS and configure production CORS domains.
 
-ClicknPay/OpenAPI Africa, Mapbox, WhatsApp, Firebase, SMTP email, upload scanning, and object storage require real provider credentials before production traffic. Paynow direct EcoCash/OneMoney credentials are required only when `ENABLE_PAYNOW_DIRECT_RAIL=true`.
+ClicknPay/OpenAPI Africa, Google Maps, WhatsApp, Firebase, SMTP email, upload scanning, and object storage require real provider credentials before production traffic. Paynow direct EcoCash/OneMoney credentials are required only when `ENABLE_PAYNOW_DIRECT_RAIL=true`.
 
 For temporary staging smoke tests only, set `DISABLE_SMS_DELIVERY=true` to bypass Twilio delivery and phone-verification blocking during registration. Do not leave this enabled for production traffic.

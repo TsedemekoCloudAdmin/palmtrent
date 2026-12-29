@@ -1,5 +1,5 @@
 // src/services/locationService.js
-// Location service using Mapbox API through backend
+// Location service using Google Maps Platform through the backend
 import * as Location from 'expo-location';
 import apiService from './apiService';
 
@@ -118,7 +118,7 @@ export const locationService = {
   },
 
   /**
-   * Reverse geocoding - get address from coordinates (using Mapbox via backend)
+   * Reverse geocoding - get address from coordinates (using Google Maps via backend)
    * @param {number} latitude
    * @param {number} longitude
    * @returns {Promise<object>}
@@ -156,7 +156,7 @@ export const locationService = {
   },
 
   /**
-   * Geocode - get coordinates from address (using Mapbox via backend)
+   * Geocode - get coordinates from address (using Google Maps via backend)
    * @param {string} address
    * @returns {Promise<object>}
    */
@@ -168,7 +168,7 @@ export const locationService = {
 
       if (response.success) {
         return {
-          // The full canonical address returned by Mapbox (e.g. place_name)
+          // The full canonical address returned by the geocoder (formatted_address)
           address: response.data.address || response.data.placeName || address,
           placeName: response.data.placeName,
           coordinates: response.data.coordinates,
@@ -186,7 +186,7 @@ export const locationService = {
   },
 
   /**
-   * Calculate distance and route between two points (using Mapbox via backend)
+   * Calculate distance and route between two points (using Google Maps via backend)
    * @param {string} pickupLocation - Pickup address
    * @param {string} deliveryLocation - Delivery address
    * @param {object} pickupCoords - Optional pickup coordinates {lat, lng}
@@ -237,7 +237,7 @@ export const locationService = {
   },
 
   /**
-   * Search locations / autocomplete (using Mapbox via backend)
+   * Search locations / autocomplete (using Google Maps via backend)
    * Returns the full place_name (e.g. "19 Mashingwe, New Mabvuku, Harare, Zimbabwe")
    * including street-level results, not just city/suburb names.
    */
@@ -277,7 +277,7 @@ export const locationService = {
   },
 
   /**
-   * Optimize route for multiple stops (using Mapbox via backend)
+   * Optimize route for multiple stops (using Google Maps via backend)
    * @param {object} origin - Starting point {latitude, longitude}
    * @param {array} stops - Array of stops [{latitude, longitude}, ...]
    * @param {object} options - Optimization options
@@ -312,7 +312,7 @@ export const locationService = {
   },
 
   /**
-   * Get distance matrix between multiple points (using Mapbox via backend)
+   * Get distance matrix between multiple points (using Google Maps via backend)
    * @param {array} origins - Array of origin coordinates
    * @param {array} destinations - Array of destination coordinates
    * @returns {Promise<object>}
