@@ -563,6 +563,35 @@ const bookingSchema = new mongoose.Schema({
         default: false
       }
     },
+    // The destination's full checklist at booking time; `confirmed` is the
+    // shipper's "I have this document" tick. Uploads land in `documents`.
+    requiredDocumentList: [{
+      key: String,
+      name: String,
+      description: String,
+      required: { type: Boolean, default: true },
+      uploadRequired: { type: Boolean, default: false },
+      confirmed: { type: Boolean, default: false }
+    }],
+    // Customs declaration captured at booking (cross border.pdf, Step 1)
+    cargoDeclaration: {
+      hsCode: String,
+      description: String,
+      declaredValue: Number,
+      countryOfOrigin: String,
+      intendedUse: String,
+      dangerousGoods: { type: Boolean, default: false },
+      dangerousGoodsClass: String
+    },
+    preferences: {
+      preferredCrossingTime: String,
+      customsBroker: String,
+      preClearance: { type: Boolean, default: false }
+    },
+    yellowCardRequired: {
+      type: Boolean,
+      default: true
+    },
     documents: [{
       // Wrapped so Mongoose reads this as a field, not as an array of strings
       type: { type: String },

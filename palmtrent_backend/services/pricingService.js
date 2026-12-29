@@ -1,5 +1,8 @@
 const PricingConfig = require('../models/PricingConfig');
+const CrossBorderDestination = require('../models/CrossBorderDestination');
 const monetizationService = require('./monetizationService');
+
+const roundMoney = (value) => Math.round(Number(value || 0) * 100) / 100;
 
 class PricingService {
   
@@ -55,9 +58,10 @@ class PricingService {
     // Step 8: Apply return load discount
     baseTransportFee = this.applyReturnLoadDiscount(baseTransportFee, bookingData, config);
     
-    // Step 9: Apply cross-border surcharges
-    const crossBorderFees = this.calculateCrossBorderFees(bookingData, config);
-    
+    // Step 9: Apply cross-border surcharges (border/documentation fees go to the
+    // platform, the Yellow Card premium to the insurer - none of it to the transporter)
+    const crossBorderFees = await this.calculateCrossBorderFees(bookingData, config);
+
     // Step 10: Calculate platform fee based on payment method (goes to platform)
     const platformFeeData = await this.calculatePlatformFee(
       baseTransportFee + crossBorderFees.total,
@@ -73,15 +77,23 @@ class PricingService {
     // Step 12: Calculate totals
     const subtotal = baseTransportFee + crossBorderFees.total + platformFeeData.platformFee + insuranceFee;
     const total = Math.round(subtotal * 100) / 100; // Round to 2 decimal places
-    
-    // Calculate transporter earnings (base transport fee + cross-border fees)
-    const transporterEarnings = baseTransportFee + crossBorderFees.total;    
+
+    // Transporter earns the transport fee only; commission is taken from that alone.
+    const transporterEarnings = baseTransportFee;
     const commissionData = await this.calculateTransporterCommission(
-       transporterEarnings, 
+       transporterEarnings,
        bookingData,
        config
     );
     const transporterNetEarnings = transporterEarnings - commissionData.commission;
+
+    // Who receives what. Insurer: cargo cover + Yellow Card premium. Platform:
+    // platform fee + commission + border/documentation/customs fees, and it
+    // absorbs rounding so the three totals always add up to the shipper's total.
+    const transporterTotal = Math.round(transporterNetEarnings);
+    const insuranceTotal = Math.round(insuranceFee + crossBorderFees.insurancePremium);
+    const platformTotal = Math.round(total) - transporterTotal - insuranceTotal;
+    const platformCrossBorderFees = crossBorderFees.platformTotal;
     return {
   breakdown: {
     // Transporter gets this amount (after commission)
@@ -95,14 +107,20 @@ class PricingService {
           baseSurcharge: crossBorderFees.baseSurcharge,
           documentationFee: crossBorderFees.documentationFee,
           insurancePremium: crossBorderFees.insurancePremium,
-          total: crossBorderFees.total
+          customsClearanceFee: crossBorderFees.customsClearanceFee,
+          transitPermitFee: crossBorderFees.transitPermitFee,
+          total: crossBorderFees.total,
+          platformTotal: crossBorderFees.platformTotal,
+          insurerTotal: crossBorderFees.insurancePremium,
+          source: crossBorderFees.source,
+          destinationCountry: crossBorderFees.destinationCountry
         },
-        
+
         // Platform keeps this amount
         platformFee: Math.round(platformFeeData.platformFee),
         platformFeeRate: platformFeeData.rate,
         paymentMethod: bookingData.paymentMethod || 'digital',
-        
+
         // Insurance provider gets this amount
         insurance: Math.round(insuranceFee),
         insuranceRate: bookingData.insurance?.required ? config.insurance.baseRate : 0
@@ -110,34 +128,40 @@ class PricingService {
       totals: {
     subtotal: Math.round(subtotal),
     total: Math.round(total),
-    // Clear separation of who gets what
-    platformTotal: Math.round(platformFeeData.platformFee + commissionData.commission),
-    transporterTotal: Math.round(transporterNetEarnings),
-    insuranceTotal: Math.round(insuranceFee)
+    // Clear separation of who gets what (platformTotal + transporterTotal + insuranceTotal = total)
+    platformTotal,
+    transporterTotal,
+    insuranceTotal
   },
   feeAllocation: {
     platform: {
-      amount: Math.round(platformFeeData.platformFee + commissionData.commission),
-      description: `Platform fee (${(platformFeeData.rate * 100).toFixed(1)}%) + Transporter commission (${(commissionData.rate * 100).toFixed(1)}%)`,
+      amount: platformTotal,
+      description: `Platform fee (${(platformFeeData.rate * 100).toFixed(1)}%) + Transporter commission (${(commissionData.rate * 100).toFixed(1)}%)` +
+        (platformCrossBorderFees > 0 ? ' + Cross-border border/documentation fees' : ''),
       breakdown: {
         platformFee: Math.round(platformFeeData.platformFee),
-        transporterCommission: Math.round(commissionData.commission)
+        transporterCommission: Math.round(commissionData.commission),
+        crossBorderFees: Math.round(platformCrossBorderFees)
       }
     },
     transporter: {
-      amount: Math.round(transporterNetEarnings),
+      amount: transporterTotal,
       description: 'Transport service fee (after commission)',
       grossAmount: Math.round(transporterEarnings),
       commission: Math.round(commissionData.commission)
     },
         insurance: {
-          amount: Math.round(insuranceFee),
-          description: 'Cargo insurance',
-          type: 'insurance'
+          amount: insuranceTotal,
+          description: crossBorderFees.insurancePremium > 0 ? 'Cargo insurance + Yellow Card premium' : 'Cargo insurance',
+          type: 'insurance',
+          breakdown: {
+            cargoInsurance: Math.round(insuranceFee),
+            yellowCardPremium: Math.round(crossBorderFees.insurancePremium)
+          }
         }
       },
       discountsApplied: this.getAppliedDiscounts(bookingData, config),
-      surchargesApplied: this.getAppliedSurcharges(bookingData, config),
+      surchargesApplied: this.getAppliedSurcharges(bookingData, config, crossBorderFees),
       configVersion: config._id,
       calculatedAt: new Date()
     };
@@ -430,26 +454,78 @@ class PricingService {
   }
   
   /**
-   * Calculate cross-border fees
+   * Look up the active destination a cross-border booking is priced against.
+   * Always read from the database by country code, never from the request body,
+   * so a client cannot supply its own fee table.
    */
-  calculateCrossBorderFees(bookingData, config) {
+  async resolveCrossBorderDestination(bookingData) {
+    const requested = bookingData.crossBorder?.destinationCountry || bookingData.destinationCountry;
+    const countryCode = String(requested?.countryCode || requested || '').trim().toUpperCase();
+    if (!countryCode) return null;
+    try {
+      return await CrossBorderDestination.findOne({ countryCode, isActive: true });
+    } catch (error) {
+      console.error('Cross-border destination lookup failed:', error.message);
+      return null;
+    }
+  }
+
+  /**
+   * Calculate cross-border fees.
+   *
+   * Single source of truth for cross-border fees: the destination's own
+   * CrossBorderDestination.pricing when the booking names an active destination,
+   * otherwise the global PricingConfig.crossBorder values as a fallback.
+   *
+   * Allocation (cross border.pdf, "Pricing Transparency"): the border surcharge,
+   * documentation handling, customs clearance and transit permit fees are
+   * platform revenue (platformTotal); the Yellow Card premium (insurancePremium)
+   * goes to the insurer. None of these are paid to the transporter.
+   */
+  async calculateCrossBorderFees(bookingData, config) {
+    const empty = {
+      baseSurcharge: 0,
+      documentationFee: 0,
+      insurancePremium: 0,
+      customsClearanceFee: 0,
+      transitPermitFee: 0,
+      total: 0,
+      platformTotal: 0,
+      source: null,
+      destinationCountry: null
+    };
     if (!bookingData.isCrossBorder && !bookingData.crossBorder?.enabled) {
-      return {
-        baseSurcharge: 0,
-        documentationFee: 0,
-        insurancePremium: 0,
-        total: 0
+      return empty;
+    }
+
+    const destination = await this.resolveCrossBorderDestination(bookingData);
+    const yellowCardRequired = bookingData.crossBorder?.yellowCardRequired !== false;
+    let fees;
+    if (destination?.pricing) {
+      const pricing = destination.pricing;
+      fees = {
+        ...empty,
+        baseSurcharge: roundMoney(pricing.crossBorderSurcharge),
+        documentationFee: roundMoney(pricing.documentationHandling),
+        insurancePremium: yellowCardRequired ? roundMoney(pricing.yellowCardInsurance) : 0,
+        customsClearanceFee: roundMoney(pricing.customsClearanceFee),
+        transitPermitFee: roundMoney(pricing.transitPermitFee),
+        source: 'destination',
+        destinationCountry: destination.countryCode
+      };
+    } else {
+      const global = config.crossBorder || {};
+      fees = {
+        ...empty,
+        baseSurcharge: roundMoney(global.baseSurcharge),
+        documentationFee: roundMoney(global.documentationFee),
+        insurancePremium: yellowCardRequired ? roundMoney(global.insurancePremium) : 0,
+        source: 'config'
       };
     }
-    
-    const fees = {
-      baseSurcharge: config.crossBorder.baseSurcharge,
-      documentationFee: config.crossBorder.documentationFee,
-      insurancePremium: config.crossBorder.insurancePremium,
-      total: 0
-    };
-    
-    fees.total = fees.baseSurcharge + fees.documentationFee + fees.insurancePremium;
+
+    fees.platformTotal = roundMoney(fees.baseSurcharge + fees.documentationFee + fees.customsClearanceFee + fees.transitPermitFee);
+    fees.total = roundMoney(fees.platformTotal + fees.insurancePremium);
     return fees;
   }
   
@@ -570,7 +646,7 @@ class PricingService {
   /**
    * Get list of applied surcharges
    */
-  getAppliedSurcharges(bookingData, config) {
+  getAppliedSurcharges(bookingData, config, crossBorderFees = null) {
     const surcharges = [];
     
     // Short distance surcharge
@@ -633,9 +709,11 @@ class PricingService {
       surcharges.push({
         type: 'cross_border',
         description: 'Cross-border fees',
-        amount: config.crossBorder.baseSurcharge + 
-                config.crossBorder.documentationFee + 
-                config.crossBorder.insurancePremium
+        amount: crossBorderFees
+          ? crossBorderFees.total
+          : config.crossBorder.baseSurcharge +
+            config.crossBorder.documentationFee +
+            config.crossBorder.insurancePremium
       });
     }
     

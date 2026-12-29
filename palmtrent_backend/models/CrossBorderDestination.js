@@ -62,6 +62,9 @@ const crossBorderDestinationSchema = new mongoose.Schema({
 
   // Required Documents
   requiredDocuments: [{
+    // Stable identifier stored on bookings and used as the uploaded document's
+    // type; derived from the name when absent (crossBorderController.documentKey).
+    key: String,
     name: String,
     description: String,
     required: { type: Boolean, default: true },

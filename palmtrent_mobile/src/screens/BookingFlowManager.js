@@ -22,7 +22,11 @@ const BookingFlowManager = ({ navigation, route }) => {
     vehicles: [],
     route: {},
     payment: {},
-    trailerRental: null
+    trailerRental: null,
+    // Set by CrossBorderBookingScreen: the `crossBorder` payload for
+    // create-with-payment, and picked files uploaded once the booking exists
+    crossBorderDetails: null,
+    crossBorderDocuments: []
   });
   // Track visited steps so Android hardware-back steps within the flow instead of
   // popping the whole "Booking" route at once.

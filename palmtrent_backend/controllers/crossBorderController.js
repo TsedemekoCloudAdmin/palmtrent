@@ -1,16 +1,34 @@
 const CrossBorderDestination = require('../models/CrossBorderDestination');
 const Booking = require('../models/Booking');
 const { recordAudit } = require('../services/auditService');
-const { assertCorporateCanBook, reserveCorporateCredit } = require('../services/flowControlService');
-const monetizationService = require('../services/monetizationService');
 const pricingService = require('../services/pricingService');
 const distanceService = require('../services/distanceService');
 
 const locationAddress = (location) => location?.address || (typeof location === 'string' ? location : '');
 
-// Base fare from the platform's per-km rates: road distance when both ends are
-// known, otherwise the destination's approximate distance from Zimbabwe.
-async function calculateBaseFare({ destination, pickupLocation, deliveryLocation, vehicleType }) {
+// Booking.crossBorder.requiredDocuments only has flags for these four documents
+const LEGACY_REQUIRED_FLAGS = ['commercialInvoice', 'packingList', 'certificateOrigin', 'cargoManifest'];
+const LEGACY_DOCUMENT_KEYS = { certificateOfOrigin: 'certificateOrigin' };
+
+// Stable key for a destination document: its `key`, else the camel-cased name
+// ('Certificate of Origin' -> 'certificateOrigin'). The mobile app derives the
+// same key and uploads each file with it as the document type.
+function documentKey(document) {
+  if (document?.key) return document.key;
+  const words = String(document?.name || document || '').replace(/[^A-Za-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+  const key = words.map((word, index) => index === 0
+    ? word.toLowerCase()
+    : word.charAt(0).toUpperCase() + word.slice(1).toLowerCase()).join('');
+  return LEGACY_DOCUMENT_KEYS[key] || key;
+}
+
+const looseKey = (value) => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const cleanText = (value, max = 500) => (value === undefined || value === null ? undefined : String(value).trim().slice(0, max));
+const isBorderPostOpen = (borderPost) => Boolean(borderPost) && borderPost.currentStatus !== 'closed';
+
+// Distance for pricing: road distance when both ends are known, otherwise the
+// destination's approximate distance from Zimbabwe.
+async function resolveDistance({ destination, pickupLocation, deliveryLocation }) {
   let distance = Number(destination.distanceFromOrigin?.value || 0);
   const pickup = locationAddress(pickupLocation);
   const delivery = locationAddress(deliveryLocation);
@@ -22,15 +40,141 @@ async function calculateBaseFare({ destination, pickupLocation, deliveryLocation
       console.error('Cross-border distance lookup failed:', error.message);
     }
   }
-  const config = await pricingService.getActivePricingConfig();
-  return Math.round(pricingService.calculateBaseTransportFee({ route: { distance }, vehicleType }, config));
+  return distance;
 }
 
-function generateBookingReference() {
-  const timestamp = Date.now().toString(36);
-  const random = Math.random().toString(36).substring(2, 8).toUpperCase();
-  return `PT-XB-${timestamp}-${random}`;
+// Validate the cross-border part of a booking payload against the destination
+// catalogue. Returns null for a domestic booking, { error } when the country or
+// border post is unknown/inactive/closed, else { destination, borderPost, details }.
+async function resolveCrossBorderSelection(payload = {}) {
+  const details = payload.crossBorder && typeof payload.crossBorder === 'object' ? payload.crossBorder : {};
+  const requested = details.destinationCountry || payload.destinationCountry;
+  const wantsCrossBorder = payload.isCrossBorder === true || payload.isCrossBorder === 'true' ||
+    payload.crossBorder === true || details.enabled === true || Boolean(requested);
+  if (!wantsCrossBorder) return null;
+
+  const countryCode = String(requested?.countryCode || requested || '').trim().toUpperCase();
+  if (!countryCode) {
+    return { error: 'Select a destination country for this cross-border booking.' };
+  }
+  const destination = await CrossBorderDestination.findOne({ countryCode, isActive: true });
+  if (!destination) {
+    return { error: `Cross-border destination ${countryCode} is not available.` };
+  }
+
+  const requestedPost = details.borderPost || payload.borderPost;
+  const postName = String(requestedPost?.name || requestedPost || '').trim();
+  const borderPosts = destination.borderPosts || [];
+  let borderPost;
+  if (postName) {
+    borderPost = borderPosts.find(post => String(post.name || '').toLowerCase() === postName.toLowerCase());
+    if (!borderPost) {
+      return { error: `${postName} is not a border post for ${destination.countryName}.` };
+    }
+    if (!isBorderPostOpen(borderPost)) {
+      return { error: `${borderPost.name} border post is currently closed.` };
+    }
+  } else {
+    borderPost = borderPosts.find(isBorderPostOpen);
+    if (!borderPost) {
+      return { error: `No open border post is available for ${destination.countryName}.` };
+    }
+  }
+
+  return { destination, borderPost, details };
 }
+
+// Booking.crossBorder from a validated selection and the server-side quote.
+// Destination, border post and checklist come from the catalogue; only the
+// shipper's declaration, preferences and checklist ticks come from the request.
+function buildCrossBorderRecord({ destination, borderPost, details = {} }, pricing) {
+  const checklist = details.documentChecklist || details.requiredDocuments || {};
+  const confirmed = new Set(Object.entries(checklist)
+    .filter(([, value]) => value === true || value?.confirmed === true)
+    .map(([key]) => looseKey(key)));
+  const requiredDocumentList = (destination.requiredDocuments || []).map(doc => {
+    const key = documentKey(doc);
+    return {
+      key,
+      name: doc.name,
+      description: doc.description,
+      required: doc.required !== false,
+      uploadRequired: Boolean(doc.uploadRequired),
+      confirmed: confirmed.has(looseKey(key)) || confirmed.has(looseKey(doc.name))
+    };
+  });
+  const requiredDocuments = {};
+  LEGACY_REQUIRED_FLAGS.forEach(flag => {
+    requiredDocuments[flag] = requiredDocumentList.some(doc => doc.required && doc.key === flag);
+  });
+
+  const declaration = details.cargoDeclaration || {};
+  const preferences = details.preferences || {};
+  const declaredValue = Number(declaration.declaredValue ?? declaration.value);
+  const fees = pricing?.breakdown?.crossBorderFees || {};
+
+  return {
+    enabled: true,
+    destinationCountry: destination.countryCode,
+    destinationCountryName: destination.countryName,
+    borderPost: borderPost.name,
+    tradeAgreement: destination.tradeAgreement,
+    requiredDocuments,
+    requiredDocumentList,
+    cargoDeclaration: {
+      hsCode: cleanText(declaration.hsCode, 20),
+      description: cleanText(declaration.description),
+      declaredValue: Number.isFinite(declaredValue) && declaredValue >= 0 ? declaredValue : undefined,
+      countryOfOrigin: cleanText(declaration.countryOfOrigin, 100),
+      intendedUse: cleanText(declaration.intendedUse),
+      dangerousGoods: Boolean(declaration.dangerousGoods),
+      dangerousGoodsClass: cleanText(declaration.dangerousGoodsClass, 50)
+    },
+    preferences: {
+      preferredCrossingTime: cleanText(preferences.preferredCrossingTime, 100),
+      customsBroker: cleanText(preferences.customsBroker, 200),
+      preClearance: Boolean(preferences.preClearance)
+    },
+    yellowCardRequired: details.yellowCardRequired !== false,
+    // Files already uploaded via /uploads; normally they are attached after
+    // creation through POST /cross-border/bookings/:bookingId/documents.
+    documents: Array.isArray(details.documents) ? details.documents
+      .filter(document => document?.url && (document.type || document.name))
+      .map(document => ({
+        type: document.type || documentKey(document),
+        name: cleanText(document.name || document.type, 200),
+        url: String(document.url),
+        status: 'uploaded',
+        uploadedAt: new Date()
+      })) : [],
+    // Server-computed fees and who receives them (see pricingService.calculateCrossBorderFees)
+    pricing: {
+      source: fees.source,
+      borderSurcharge: fees.baseSurcharge || 0,
+      documentationFee: fees.documentationFee || 0,
+      customsClearanceFee: fees.customsClearanceFee || 0,
+      transitPermitFee: fees.transitPermitFee || 0,
+      yellowCardPremium: fees.insurancePremium || 0,
+      total: fees.total || 0,
+      platformReceives: fees.platformTotal || 0,
+      insurerReceives: fees.insurancePremium || 0,
+      currency: pricing?.currency || 'USD'
+    }
+  };
+}
+
+async function recordDestinationUse(destination) {
+  try {
+    await CrossBorderDestination.updateOne({ _id: destination._id }, { $inc: { popularityScore: 1 } });
+  } catch (error) {
+    console.error('Failed to update destination popularity:', error.message);
+  }
+}
+
+exports.documentKey = documentKey;
+exports.resolveCrossBorderSelection = resolveCrossBorderSelection;
+exports.buildCrossBorderRecord = buildCrossBorderRecord;
+exports.recordDestinationUse = recordDestinationUse;
 
 // @desc    Get all available cross-border destinations
 // @route   GET /api/v1/cross-border/destinations
@@ -156,7 +300,10 @@ exports.getRequiredDocuments = async (req, res) => {
       data: {
         countryCode: destination.countryCode,
         countryName: destination.countryName,
-        requiredDocuments: destination.requiredDocuments,
+        requiredDocuments: (destination.requiredDocuments || []).map(doc => ({
+          ...(doc.toObject ? doc.toObject() : doc),
+          key: documentKey(doc)
+        })),
         driverRequirements: destination.driverRequirements
       }
     });
@@ -173,6 +320,8 @@ exports.getRequiredDocuments = async (req, res) => {
 // @desc    Calculate cross-border pricing
 // @route   POST /api/v1/cross-border/calculate-price
 // @access  Public
+// Quotes through pricingService.calculatePricing, the same calculation
+// create-with-payment charges, so the estimate matches what the shipper pays.
 exports.calculatePrice = async (req, res) => {
   try {
     const {
@@ -180,11 +329,18 @@ exports.calculatePrice = async (req, res) => {
       pickupLocation,
       deliveryLocation,
       vehicleType,
-      insuranceRequired
+      insuranceRequired,
+      cargoInsurance,
+      cargoType,
+      cargoValue
     } = req.body;
 
+    if (!countryCode) {
+      return res.status(400).json({ success: false, message: 'Destination country is required' });
+    }
+
     const destination = await CrossBorderDestination.findOne({
-      countryCode: countryCode.toUpperCase(),
+      countryCode: String(countryCode).toUpperCase(),
       isActive: true
     });
 
@@ -195,31 +351,27 @@ exports.calculatePrice = async (req, res) => {
       });
     }
 
-    const pricing = destination.pricing;
-    const base = await calculateBaseFare({ destination, pickupLocation, deliveryLocation, vehicleType });
-
-    // Calculate pricing breakdown
-    const priceBreakdown = {
-      baseTransport: base,
-      crossBorderSurcharge: pricing.crossBorderSurcharge,
-      yellowCardInsurance: insuranceRequired !== false ? pricing.yellowCardInsurance : 0,
-      documentationHandling: pricing.documentationHandling,
-      customsClearanceFee: pricing.customsClearanceFee,
-      transitPermitFee: pricing.transitPermitFee
-    };
-
-    // Calculate subtotal
-    const subtotal = Object.values(priceBreakdown).reduce((sum, val) => sum + val, 0);
-
-    const feePreview = await monetizationService.calculateShipmentFees(subtotal, subtotal, {
-      audience: req.user?.corporateAccount ? 'corporate' : 'all',
-      paymentMethod: req.query.paymentMethod || 'openapi_africa'
+    const distance = await resolveDistance({ destination, pickupLocation, deliveryLocation });
+    const quote = await pricingService.calculatePricing({
+      route: { distance },
+      vehicleType,
+      vehicles: vehicleType ? [{ vehicleType }] : [],
+      cargoDetails: { type: cargoType || '', value: Number(cargoValue || 0) },
+      insurance: { required: Boolean(cargoInsurance) },
+      paymentMethod: req.body.paymentMethod || req.query.paymentMethod || 'digital',
+      corporateAccount: req.user?.corporateAccount,
+      isCrossBorder: true,
+      crossBorder: {
+        enabled: true,
+        destinationCountry: destination.countryCode,
+        // Yellow Card cover is on unless the shipper explicitly opts out
+        yellowCardRequired: insuranceRequired !== false
+      }
     });
-    const platformFeePercentage = feePreview.platformFeeRate;
-    const platformFee = Math.round(feePreview.platformFee);
 
-    // Total
-    const total = subtotal + platformFee;
+    const breakdown = quote.breakdown || {};
+    const fees = breakdown.crossBorderFees || {};
+    const total = quote.totals?.total || 0;
 
     res.status(200).json({
       success: true,
@@ -229,11 +381,25 @@ exports.calculatePrice = async (req, res) => {
           countryName: destination.countryName
         },
         breakdown: {
-          ...priceBreakdown,
-          platformFee,
-          platformFeePercentage: platformFeePercentage * 100
+          baseTransport: breakdown.baseTransportFee || 0,
+          crossBorderSurcharge: fees.baseSurcharge || 0,
+          yellowCardInsurance: fees.insurancePremium || 0,
+          documentationHandling: fees.documentationFee || 0,
+          customsClearanceFee: fees.customsClearanceFee || 0,
+          transitPermitFee: fees.transitPermitFee || 0,
+          cargoInsurance: breakdown.insurance || 0,
+          platformFee: breakdown.platformFee || 0,
+          platformFeePercentage: Math.round((breakdown.platformFeeRate || 0) * 1000) / 10
         },
-        subtotal,
+        // Who receives what: transporter (transport fee less commission), platform
+        // (fees + border/documentation charges), insurer (Yellow Card + cargo cover)
+        payout: {
+          transporter: quote.totals?.transporterTotal || 0,
+          platform: quote.totals?.platformTotal || 0,
+          insurer: quote.totals?.insuranceTotal || 0
+        },
+        distance,
+        subtotal: total - (breakdown.platformFee || 0),
         total,
         currency: 'USD'
       }
@@ -306,186 +472,47 @@ exports.updateBorderStatus = async (req, res) => {
 // @desc    Create cross-border booking
 // @route   POST /api/v1/cross-border/bookings
 // @access  Private
+// Thin adapter over bookingsController.createBookingWithPayment, the single
+// booking-creation path: it maps this endpoint's payload shape and lets that
+// handler validate the destination/border post, price on the server, create
+// the payment and broadcast, exactly as the mobile booking flow does.
 exports.createCrossBorderBooking = async (req, res) => {
-  try {
-    const {
-      destinationCountry,
-      borderPost,
-      pickupLocation,
-      deliveryLocation,
-      cargoDetails,
-      documents,
-      vehicleType,
-      scheduledDate,
-      notes
-    } = req.body;
+  const body = req.body || {};
+  const cargoDetails = body.cargoDetails || {};
+  const crossBorder = body.crossBorder && typeof body.crossBorder === 'object' ? body.crossBorder : {};
+  const coordinatesOf = (location) => location?.coordinates?.coordinates || location?.coordinates || null;
 
-    // Validate destination
-    const destination = await CrossBorderDestination.findOne({
-      countryCode: destinationCountry.toUpperCase(),
-      isActive: true
-    });
-
-    if (!destination) {
-      return res.status(404).json({
-        success: false,
-        message: 'Invalid destination country'
-      });
-    }
-
-    // Calculate pricing
-    const pricing = destination.pricing;
-    const basePrice = await calculateBaseFare({ destination, pickupLocation, deliveryLocation, vehicleType });
-
-    const priceBreakdown = {
-      baseTransport: basePrice,
-      crossBorderSurcharge: pricing.crossBorderSurcharge,
-      yellowCardInsurance: pricing.yellowCardInsurance,
-      documentationHandling: pricing.documentationHandling,
-      customsClearanceFee: pricing.customsClearanceFee,
-      transitPermitFee: pricing.transitPermitFee
-    };
-
-    const subtotal = Object.values(priceBreakdown).reduce((sum, val) => sum + val, 0);
-    const feePreview = await monetizationService.calculateShipmentFees(subtotal, subtotal, {
-      audience: req.user?.corporateAccount ? 'corporate' : 'all',
-      paymentMethod: req.body.paymentMethod || 'openapi_africa'
-    });
-    const platformFee = Math.round(feePreview.platformFee);
-    const total = subtotal + platformFee;
-
-    const bookingData = {
-      bookingReference: generateBookingReference(),
-      user: req.user.id,
-      shipper: req.user.id,
-      corporateAccount: req.user.corporateAccount,
-      status: 'pending_payment',
-      paymentStatus: 'pending',
-      bookingType: 'single',
-      route: {
-        pickup: {
-          address: pickupLocation?.address || pickupLocation || '',
-          city: pickupLocation?.city,
-          date: scheduledDate ? new Date(scheduledDate) : new Date(),
-          coordinates: {
-            type: 'Point',
-            coordinates: pickupLocation?.coordinates?.coordinates || pickupLocation?.coordinates || [0, 0]
-          }
-        },
-        delivery: {
-          address: deliveryLocation?.address || deliveryLocation || '',
-          city: deliveryLocation?.city,
-          coordinates: {
-            type: 'Point',
-            coordinates: deliveryLocation?.coordinates?.coordinates || deliveryLocation?.coordinates || [0, 0]
-          }
-        },
-        distance: destination.distanceFromOrigin?.value || 0,
-        estimatedDuration: `${destination.transitInfo?.averageTransitDays || 2} days`
-      },
-      cargoDetails: {
-        type: cargoDetails?.type || cargoDetails?.description || 'cross_border_cargo',
-        weight: Number(cargoDetails?.weight || 0),
-        value: Number(cargoDetails?.value || cargoDetails?.declaredValue || 0),
-        description: cargoDetails?.description || cargoDetails?.type || 'Cross-border cargo',
-        specialInstructions: notes || cargoDetails?.specialInstructions || ''
-      },
-      vehicleType,
-      pickupDate: scheduledDate ? new Date(scheduledDate) : new Date(),
-      origin: pickupLocation?.city || pickupLocation?.address || '',
-      destination: deliveryLocation?.city || destination.countryName,
-      totalAmount: total,
-      crossBorder: {
-        enabled: true,
-        destinationCountry: destination.countryCode,
-        destinationCountryName: destination.countryName,
-        borderPost: borderPost || destination.borderPosts[0]?.name,
-        requiredDocuments: {
-          commercialInvoice: true,
-          packingList: true,
-          certificateOrigin: true,
-          cargoManifest: true
-        },
-        documents: Array.isArray(documents) ? documents.map(document => ({
-          type: document.type || document.name || 'cross_border_document',
-          name: document.name || document.type || 'Cross-border document',
-          url: document.url,
-          status: document.url ? 'uploaded' : 'pending',
-          uploadedAt: document.url ? new Date() : undefined
-        })) : [],
-        pricing: priceBreakdown,
-        tradeAgreement: destination.tradeAgreement
-      },
-      insurance: {
-        required: true,
-        premium: pricing.yellowCardInsurance,
-        coverage: Number(cargoDetails?.value || cargoDetails?.declaredValue || 0)
-      },
-      pricing: {
-        breakdown: {
-          baseTransportFee: basePrice,
-          crossBorderFees: {
-            baseSurcharge: pricing.crossBorderSurcharge,
-            documentationFee: pricing.documentationHandling,
-            insurancePremium: pricing.yellowCardInsurance,
-            total: pricing.crossBorderSurcharge + pricing.documentationHandling + pricing.yellowCardInsurance
-          },
-          platformFee,
-          insurance: pricing.yellowCardInsurance
-        },
-        totals: {
-          subtotal,
-          total,
-          platformTotal: platformFee,
-          transporterTotal: subtotal,
-          insuranceTotal: pricing.yellowCardInsurance
-        },
-        currency: 'USD'
-      },
-      payment: {
-        method: req.body.paymentMethod || 'digital',
-        status: 'pending'
+  req.body = {
+    ...body,
+    pickupLocation: locationAddress(body.pickupLocation),
+    deliveryLocation: locationAddress(body.deliveryLocation),
+    pickupCoordinates: body.pickupCoordinates || coordinatesOf(body.pickupLocation),
+    deliveryCoordinates: body.deliveryCoordinates || coordinatesOf(body.deliveryLocation),
+    pickupDate: body.pickupDate || body.scheduledDate,
+    cargoType: body.cargoType || cargoDetails.type || cargoDetails.description,
+    weight: body.weight ?? cargoDetails.weight,
+    cargoValue: body.cargoValue ?? cargoDetails.value ?? cargoDetails.declaredValue,
+    specialInstructions: body.specialInstructions || body.notes || cargoDetails.specialInstructions,
+    vehicleRecommendation: body.vehicleRecommendation || (body.vehicleType ? { vehicleType: body.vehicleType } : undefined),
+    isCrossBorder: true,
+    crossBorder: {
+      ...crossBorder,
+      destinationCountry: crossBorder.destinationCountry || body.destinationCountry,
+      borderPost: crossBorder.borderPost || body.borderPost,
+      documents: crossBorder.documents || body.documents,
+      cargoDeclaration: crossBorder.cargoDeclaration || {
+        hsCode: cargoDetails.hsCode,
+        description: cargoDetails.description,
+        declaredValue: cargoDetails.declaredValue ?? cargoDetails.value,
+        countryOfOrigin: cargoDetails.countryOfOrigin,
+        intendedUse: cargoDetails.intendedUse,
+        dangerousGoods: cargoDetails.dangerousGoods
       }
-    };
-
-    const corporateAccount = await assertCorporateCanBook(req.user, total);
-    if (corporateAccount && !bookingData.corporateAccount) {
-      bookingData.corporateAccount = corporateAccount._id;
     }
+  };
 
-    const booking = await Booking.create(bookingData);
-
-    if (corporateAccount && booking.payment?.method === 'corporate') {
-      await reserveCorporateCredit(corporateAccount._id, total);
-    }
-
-    // Update destination popularity
-    destination.popularityScore += 1;
-    await destination.save();
-
-    await recordAudit({
-      actor: req.user,
-      action: 'cross_border.booking_created',
-      entityType: 'Booking',
-      entityId: booking._id,
-      entityRef: booking.bookingReference,
-      after: { status: booking.status, countryCode: destination.countryCode, totalAmount: total },
-      req
-    });
-
-    res.status(201).json({
-      success: true,
-      message: 'Cross-border booking created successfully',
-      data: booking
-    });
-  } catch (error) {
-    console.error('Error creating cross-border booking:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to create booking',
-      error: error.message
-    });
-  }
+  // Required lazily: bookingsController requires this module for the helpers above
+  return require('./bookingsController').createBookingWithPayment(req, res);
 };
 
 // @desc    Get cross-border bookings for current user
@@ -527,27 +554,42 @@ exports.getMyCrossBorderBookings = async (req, res) => {
 exports.uploadBookingDocument = async (req, res) => {
   try {
     const { bookingId } = req.params;
-    const { type, name, url } = req.body;
+    const { name, url } = req.body;
+    const type = String(req.body.type || '').trim();
+    if (!type || !url || typeof url !== 'string') {
+      return res.status(400).json({ success: false, message: 'Document type and uploaded file URL are required.' });
+    }
     const booking = await Booking.findById(bookingId);
 
     if (!booking || !booking.crossBorder?.enabled) {
       return res.status(404).json({ success: false, message: 'Cross-border booking not found' });
     }
 
-    const canAccess = booking.shipper.toString() === req.user.id ||
-      booking.user.toString() === req.user.id ||
+    const canAccess = booking.shipper?.toString() === req.user.id ||
+      booking.user?.toString() === req.user.id ||
       req.user.userType === 'admin';
     if (!canAccess) {
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
-    booking.crossBorder.documents.push({
-      type,
-      name: name || type,
-      url,
-      status: url ? 'uploaded' : 'pending',
-      uploadedAt: new Date()
-    });
+    // A re-upload replaces a pending or rejected copy so it goes back for review
+    const listed = (booking.crossBorder.requiredDocumentList || []).find(doc => doc.key === type);
+    const existing = booking.crossBorder.documents.find(doc => doc.type === type && ['pending', 'rejected'].includes(doc.status));
+    if (existing) {
+      existing.url = url;
+      existing.name = name || existing.name || listed?.name || type;
+      existing.status = 'uploaded';
+      existing.notes = undefined;
+      existing.uploadedAt = new Date();
+    } else {
+      booking.crossBorder.documents.push({
+        type,
+        name: name || listed?.name || type,
+        url,
+        status: 'uploaded',
+        uploadedAt: new Date()
+      });
+    }
     await booking.save();
 
     await recordAudit({
@@ -556,7 +598,7 @@ exports.uploadBookingDocument = async (req, res) => {
       entityType: 'Booking',
       entityId: booking._id,
       entityRef: booking.bookingReference,
-      after: { type, status: url ? 'uploaded' : 'pending' },
+      after: { type, status: 'uploaded', replaced: Boolean(existing) },
       req
     });
 
@@ -581,13 +623,17 @@ exports.getBookingCompliance = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
-    const required = Object.entries(booking.crossBorder.requiredDocuments || {})
-      .filter(([, value]) => value === true)
-      .map(([key]) => key);
+    // Destination checklist captured at booking; older bookings only have the flags
+    const checklist = booking.crossBorder.requiredDocumentList || [];
+    const legacyFlags = booking.crossBorder.requiredDocuments || {};
+    const required = checklist.length
+      ? checklist.filter(doc => doc.required).map(doc => doc.key)
+      : LEGACY_REQUIRED_FLAGS.filter(flag => legacyFlags[flag] === true);
     const documents = booking.crossBorder.documents || [];
     const uploadedTypes = new Set(documents.filter(doc => ['uploaded', 'verified'].includes(doc.status)).map(doc => doc.type));
     const missing = required.filter(type => !uploadedTypes.has(type));
-    const rejected = documents.filter(doc => doc.status === 'rejected');
+    // A rejected copy only blocks while no newer copy of that type is uploaded
+    const rejected = documents.filter(doc => doc.status === 'rejected' && !uploadedTypes.has(doc.type));
     const verifiedCount = documents.filter(doc => doc.status === 'verified').length;
 
     res.json({
@@ -614,8 +660,11 @@ exports.reviewBookingDocument = async (req, res) => {
 
     const { bookingId, documentId } = req.params;
     const { status, notes } = req.body;
+    if (!['verified', 'rejected'].includes(status)) {
+      return res.status(400).json({ success: false, message: 'Review status must be verified or rejected' });
+    }
     const booking = await Booking.findById(bookingId);
-    if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
+    if (!booking || !booking.crossBorder?.enabled) return res.status(404).json({ success: false, message: 'Booking not found' });
 
     const document = booking.crossBorder.documents.id(documentId);
     if (!document) return res.status(404).json({ success: false, message: 'Document not found' });

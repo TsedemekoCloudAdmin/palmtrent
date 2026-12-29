@@ -3,16 +3,31 @@ import React, { useState, useEffect } from 'react';
 import {
   View,
   Text,
+  TextInput,
   TouchableOpacity,
   ScrollView,
   StatusBar,
   StyleSheet,
+  Switch,
   ActivityIndicator,
   Alert
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
+import * as ImagePicker from 'expo-image-picker';
 import apiService from '../services/apiService';
+
+// Same key the backend derives (crossBorderController.documentKey): the
+// document's `key`, else its camel-cased name. Uploads use it as their type.
+const LEGACY_DOCUMENT_KEYS = { certificateOfOrigin: 'certificateOrigin' };
+const documentKey = (doc) => {
+  if (doc?.key) return doc.key;
+  const words = String(doc?.name || '').replace(/[^A-Za-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+  const key = words.map((word, index) => index === 0
+    ? word.toLowerCase()
+    : word.charAt(0).toUpperCase() + word.slice(1).toLowerCase()).join('');
+  return LEGACY_DOCUMENT_KEYS[key] || key;
+};
 
 const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, updateBookingData }) => {
   // Support both navigation patterns
@@ -31,8 +46,22 @@ const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, 
   const [calculatingPrice, setCalculatingPrice] = useState(false);
   const [countries, setCountries] = useState([]);
   const [selectedCountry, setSelectedCountry] = useState(null);
+  const [borderPosts, setBorderPosts] = useState([]);
   const [borderInfo, setBorderInfo] = useState(null);
+  // { [documentKey]: { confirmed, file } } - file is a picked image, uploaded
+  // to the booking once it has been created (BookingReviewScreen)
   const [documents, setDocuments] = useState({});
+  const [declaration, setDeclaration] = useState({
+    hsCode: bookingData?.crossBorderDetails?.cargoDeclaration?.hsCode || '',
+    description: bookingData?.crossBorderDetails?.cargoDeclaration?.description || bookingData?.cargoType || '',
+    countryOfOrigin: bookingData?.crossBorderDetails?.cargoDeclaration?.countryOfOrigin || 'Zimbabwe',
+    intendedUse: bookingData?.crossBorderDetails?.cargoDeclaration?.intendedUse || '',
+    dangerousGoods: Boolean(bookingData?.crossBorderDetails?.cargoDeclaration?.dangerousGoods)
+  });
+  const [preferences, setPreferences] = useState({
+    preferredCrossingTime: bookingData?.crossBorderDetails?.preferences?.preferredCrossingTime || '',
+    customsBroker: bookingData?.crossBorderDetails?.preferences?.customsBroker || ''
+  });
   const [pricing, setPricing] = useState(null);
   const [error, setError] = useState(null);
 
@@ -68,25 +97,35 @@ const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, 
   };
 
   const fetchBorderInfo = async (countryCode) => {
+    setBorderPosts([]);
+    setBorderInfo(null);
     try {
       const response = await apiService.get(`/cross-border/border-posts/${countryCode}`);
 
       if (response.success) {
-        setBorderInfo(response.data.borderPosts[0]); // Get first border post
+        const posts = response.data.borderPosts || [];
+        setBorderPosts(posts);
+        // Default to the first post that is not closed
+        setBorderInfo(posts.find(post => post.currentStatus !== 'closed') || null);
       }
     } catch (err) {
       console.error('Error fetching border info:', err);
     }
   };
 
+  // Estimate from the server's rates and this destination's fees; the final
+  // price is recalculated on the server when the booking is created.
   const calculatePrice = async (countryCode) => {
     try {
       setCalculatingPrice(true);
-      const basePrice = bookingData?.pricing?.basePrice || 800;
 
-      const response = await apiService.post('/cross-border/calculate-price', {
+      const response = await apiService.calculateCrossBorderPrice({
         countryCode,
-        basePrice,
+        pickupLocation: bookingData?.pickupLocation,
+        deliveryLocation: bookingData?.deliveryLocation,
+        vehicleType: bookingData?.vehicleRecommendation?.vehicleType,
+        cargoType: bookingData?.cargoType,
+        cargoValue: bookingData?.cargoValue,
         insuranceRequired: true
       });
 
@@ -101,45 +140,115 @@ const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, 
   };
 
   const initializeDocuments = (country) => {
-    if (country.requiredDocuments) {
-      const docState = {};
-      country.requiredDocuments.forEach(doc => {
-        docState[doc.name.toLowerCase().replace(/\s+/g, '')] = false;
-      });
-      setDocuments(docState);
-    }
+    const docState = {};
+    (country.requiredDocuments || []).forEach(doc => {
+      docState[documentKey(doc)] = { confirmed: false, file: null };
+    });
+    setDocuments(docState);
   };
 
   const toggleDocument = (docKey) => {
     setDocuments(prev => ({
       ...prev,
-      [docKey]: !prev[docKey]
+      [docKey]: { ...prev[docKey], confirmed: !prev[docKey]?.confirmed }
     }));
   };
 
-  const handleContinue = () => {
-    // Validate all required documents are checked
-    if (selectedCountry?.requiredDocuments) {
-      const allChecked = selectedCountry.requiredDocuments
-        .filter(doc => doc.required)
-        .every(doc => documents[doc.name.toLowerCase().replace(/\s+/g, '')]);
-
-      if (!allChecked) {
-        Alert.alert(
-          'Documents Required',
-          'Please confirm all required documents before continuing.',
-          [{ text: 'OK' }]
-        );
+  const attachDocument = async (doc, fromCamera) => {
+    try {
+      const perm = fromCamera
+        ? await ImagePicker.requestCameraPermissionsAsync()
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (perm.status !== 'granted') {
+        Alert.alert('Permission required', 'Please allow access to capture or select the document.');
         return;
       }
+      const result = fromCamera
+        ? await ImagePicker.launchCameraAsync({ quality: 0.7 })
+        : await ImagePicker.launchImageLibraryAsync({ quality: 0.7 });
+      if (result.canceled || !result.assets?.length) return;
+
+      const asset = result.assets[0];
+      const key = documentKey(doc);
+      setDocuments(prev => ({
+        ...prev,
+        [key]: {
+          confirmed: true,
+          file: {
+            uri: asset.uri,
+            fileName: asset.fileName || `${key}-${Date.now()}.jpg`,
+            mimeType: asset.mimeType || 'image/jpeg'
+          }
+        }
+      }));
+    } catch (err) {
+      Alert.alert('Attach failed', err.message || 'Unable to attach the document.');
+    }
+  };
+
+  const chooseDocumentSource = (doc) => {
+    Alert.alert(doc.name, 'Attach this document', [
+      { text: 'Take Photo', onPress: () => attachDocument(doc, true) },
+      { text: 'Choose from Gallery', onPress: () => attachDocument(doc, false) },
+      { text: 'Cancel', style: 'cancel' }
+    ]);
+  };
+
+  const handleContinue = () => {
+    if (!borderInfo) {
+      Alert.alert('Border Post Required', 'Please choose an open border post for this shipment.');
+      return;
     }
 
+    // Each required document must be confirmed (or attached)
+    const requiredDocs = (selectedCountry?.requiredDocuments || []).filter(doc => doc.required !== false);
+    const missing = requiredDocs.filter(doc => !documents[documentKey(doc)]?.confirmed);
+    if (missing.length > 0) {
+      Alert.alert(
+        'Documents Required',
+        `Please confirm or attach: ${missing.map(doc => doc.name).join(', ')}.`,
+        [{ text: 'OK' }]
+      );
+      return;
+    }
+
+    if (!declaration.description.trim()) {
+      Alert.alert('Customs Details Required', 'Please describe the cargo for customs.');
+      return;
+    }
+
+    const documentChecklist = {};
+    Object.entries(documents).forEach(([key, value]) => {
+      documentChecklist[key] = Boolean(value?.confirmed);
+    });
+    const crossBorderDocuments = (selectedCountry?.requiredDocuments || [])
+      .map(doc => ({ type: documentKey(doc), name: doc.name, file: documents[documentKey(doc)]?.file }))
+      .filter(doc => doc.file);
+
     updateBookingData({
-      crossBorder: true,
       isCrossBorder: true,
-      destinationCountry: selectedCountry,
-      borderPost: borderInfo?.name || selectedCountry?.borderPosts?.[0]?.name,
-      requiredDocuments: documents,
+      // Sent as `crossBorder` to /bookings/create-with-payment and validated there
+      crossBorderDetails: {
+        destinationCountry: selectedCountry.countryCode,
+        destinationCountryName: selectedCountry.countryName,
+        borderPost: borderInfo.name,
+        documentChecklist,
+        cargoDeclaration: {
+          hsCode: declaration.hsCode.trim(),
+          description: declaration.description.trim(),
+          declaredValue: parseFloat(bookingData?.cargoValue) || 0,
+          countryOfOrigin: declaration.countryOfOrigin.trim(),
+          intendedUse: declaration.intendedUse.trim(),
+          dangerousGoods: declaration.dangerousGoods
+        },
+        preferences: {
+          preferredCrossingTime: preferences.preferredCrossingTime.trim(),
+          customsBroker: preferences.customsBroker.trim()
+        },
+        yellowCardRequired: true
+      },
+      // Uploaded to the booking right after it is created
+      crossBorderDocuments,
       crossBorderPricing: pricing
     });
     navigateTo('booking-review');
@@ -265,21 +374,101 @@ const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, 
                   <Text style={styles.cardTitle}>Required Documents</Text>
                   <View style={styles.documentsList}>
                     {selectedCountry.requiredDocuments.map((doc, index) => {
-                      const docKey = doc.name.toLowerCase().replace(/\s+/g, '');
+                      const docKey = documentKey(doc);
                       return (
                         <DocumentCheckItem
                           key={index}
                           label={doc.name}
                           description={doc.description}
                           required={doc.required}
-                          checked={documents[docKey] || false}
+                          checked={documents[docKey]?.confirmed || false}
+                          attached={Boolean(documents[docKey]?.file)}
                           onToggle={() => toggleDocument(docKey)}
+                          onAttach={() => chooseDocumentSource(doc)}
                         />
+                      );
+                    })}
+                    <Text style={styles.hintText}>
+                      Tick documents you will hand to the driver, or attach a photo to upload it with the booking.
+                    </Text>
+                  </View>
+                </View>
+              )}
+
+              {/* Border Post Selection */}
+              {borderPosts.length > 1 && (
+                <View style={styles.card}>
+                  <Text style={styles.cardTitle}>Border Post</Text>
+                  <View style={styles.documentsList}>
+                    {borderPosts.map((post) => {
+                      const closed = post.currentStatus === 'closed';
+                      const selected = borderInfo?.name === post.name;
+                      return (
+                        <TouchableOpacity
+                          key={post.name}
+                          style={[styles.documentItem, selected && styles.borderPostSelected, closed && styles.borderPostClosed]}
+                          onPress={() => !closed && setBorderInfo(post)}
+                          disabled={closed}
+                          activeOpacity={0.7}
+                        >
+                          <Text style={styles.documentLabel}>{post.name}</Text>
+                          <Text style={styles.requiredText}>
+                            {closed ? 'Closed' : selected ? 'Selected' : post.currentStatus}
+                          </Text>
+                        </TouchableOpacity>
                       );
                     })}
                   </View>
                 </View>
               )}
+
+              {/* Customs Declaration */}
+              <View style={styles.card}>
+                <Text style={styles.cardTitle}>Customs Details</Text>
+                <DeclarationField
+                  label="Cargo description (for customs) *"
+                  value={declaration.description}
+                  onChangeText={(text) => setDeclaration(prev => ({ ...prev, description: text }))}
+                  placeholder="e.g. Industrial mixing equipment"
+                />
+                <DeclarationField
+                  label="HS code"
+                  value={declaration.hsCode}
+                  onChangeText={(text) => setDeclaration(prev => ({ ...prev, hsCode: text }))}
+                  placeholder="e.g. 84798990"
+                  keyboardType="number-pad"
+                />
+                <DeclarationField
+                  label="Country of origin"
+                  value={declaration.countryOfOrigin}
+                  onChangeText={(text) => setDeclaration(prev => ({ ...prev, countryOfOrigin: text }))}
+                />
+                <DeclarationField
+                  label="Intended use in destination"
+                  value={declaration.intendedUse}
+                  onChangeText={(text) => setDeclaration(prev => ({ ...prev, intendedUse: text }))}
+                  placeholder="e.g. Resale, own use, transit"
+                />
+                <View style={styles.switchRow}>
+                  <Text style={styles.fieldLabel}>Dangerous goods</Text>
+                  <Switch
+                    value={declaration.dangerousGoods}
+                    onValueChange={(value) => setDeclaration(prev => ({ ...prev, dangerousGoods: value }))}
+                    trackColor={{ false: '#767577', true: '#0C2D48' }}
+                  />
+                </View>
+                <DeclarationField
+                  label="Preferred crossing time"
+                  value={preferences.preferredCrossingTime}
+                  onChangeText={(text) => setPreferences(prev => ({ ...prev, preferredCrossingTime: text }))}
+                  placeholder={borderInfo?.bestCrossingTimes || 'e.g. 6AM - 10AM'}
+                />
+                <DeclarationField
+                  label="Customs broker (if using one)"
+                  value={preferences.customsBroker}
+                  onChangeText={(text) => setPreferences(prev => ({ ...prev, customsBroker: text }))}
+                />
+              </View>
 
               {/* Border Information */}
               {borderInfo && (
@@ -351,6 +540,12 @@ const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, 
                         <Text style={styles.priceValue}>${pricing.breakdown.customsClearanceFee}</Text>
                       </View>
                     )}
+                    {pricing.breakdown.transitPermitFee > 0 && (
+                      <View style={styles.priceRow}>
+                        <Text style={styles.priceLabel}>Transit permit</Text>
+                        <Text style={styles.priceValue}>${pricing.breakdown.transitPermitFee}</Text>
+                      </View>
+                    )}
                     <View style={styles.priceRow}>
                       <Text style={styles.priceLabel}>Platform fee ({pricing.breakdown.platformFeePercentage}%)</Text>
                       <Text style={styles.priceValue}>${pricing.breakdown.platformFee}</Text>
@@ -360,6 +555,11 @@ const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, 
                     <Text style={styles.totalLabel}>Total Estimate</Text>
                     <Text style={styles.totalValue}>${pricing.total}</Text>
                   </View>
+                  {pricing.payout && (
+                    <Text style={styles.hintText}>
+                      Driver receives ${pricing.payout.transporter} • Platform ${pricing.payout.platform} • Insurer ${pricing.payout.insurer}
+                    </Text>
+                  )}
                 </View>
               )}
             </>
@@ -426,13 +626,13 @@ const RequirementItem = ({ text, checked }) => (
   </View>
 );
 
-const DocumentCheckItem = ({ label, description, required, checked, onToggle }) => (
-  <TouchableOpacity
-    style={styles.documentItem}
-    onPress={onToggle}
-    activeOpacity={0.7}
-  >
-    <View style={styles.documentContent}>
+const DocumentCheckItem = ({ label, description, required, checked, attached, onToggle, onAttach }) => (
+  <View style={styles.documentItem}>
+    <TouchableOpacity
+      style={styles.documentContent}
+      onPress={onToggle}
+      activeOpacity={0.7}
+    >
       <View style={styles.checkboxContainer}>
         <View style={[
           styles.checkbox,
@@ -444,10 +644,20 @@ const DocumentCheckItem = ({ label, description, required, checked, onToggle }) 
       <View style={styles.documentInfo}>
         <Text style={styles.documentLabel}>{label}</Text>
         {required && <Text style={styles.requiredText}>* Required</Text>}
+        {attached && <Text style={styles.attachedText}>Photo attached</Text>}
       </View>
-    </View>
-    <MaterialIcons name="description" size={20} color="#9ca3af" />
-  </TouchableOpacity>
+    </TouchableOpacity>
+    <TouchableOpacity onPress={onAttach} style={styles.attachButton}>
+      <MaterialIcons name={attached ? 'check-circle' : 'attach-file'} size={20} color={attached ? '#059669' : '#0C2D48'} />
+    </TouchableOpacity>
+  </View>
+);
+
+const DeclarationField = ({ label, ...inputProps }) => (
+  <View style={styles.fieldGroup}>
+    <Text style={styles.fieldLabel}>{label}</Text>
+    <TextInput style={styles.fieldInput} placeholderTextColor="#9ca3af" {...inputProps} />
+  </View>
 );
 
 const styles = StyleSheet.create({
@@ -680,6 +890,49 @@ const styles = StyleSheet.create({
   requiredText: {
     fontSize: 12,
     color: '#dc2626',
+  },
+  attachedText: {
+    fontSize: 12,
+    color: '#059669',
+  },
+  attachButton: {
+    padding: 6,
+  },
+  hintText: {
+    fontSize: 12,
+    color: '#6b7280',
+    marginTop: 8,
+  },
+  borderPostSelected: {
+    borderWidth: 1,
+    borderColor: '#0C2D48',
+  },
+  borderPostClosed: {
+    opacity: 0.5,
+  },
+  fieldGroup: {
+    marginBottom: 12,
+  },
+  fieldLabel: {
+    fontSize: 13,
+    color: '#374151',
+    marginBottom: 4,
+  },
+  fieldInput: {
+    borderWidth: 1,
+    borderColor: '#d1d5db',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    fontSize: 14,
+    color: '#1f2937',
+    backgroundColor: 'white',
+  },
+  switchRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
   },
   borderInfo: {
     gap: 12,

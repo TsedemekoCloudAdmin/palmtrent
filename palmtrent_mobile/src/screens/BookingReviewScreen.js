@@ -89,7 +89,16 @@ const BookingReviewScreen = ({ onNavigate, bookingData = {}, updateBookingData }
         },
         paymentMethod: selectedPaymentMethod,
         bookingType: bookingData.bookingType || 'single',
+        vehicleType: bookingData.vehicleRecommendation?.vehicleType,
         isCrossBorder: bookingData.isCrossBorder || false,
+        // Cross-border fees are priced from the chosen destination on the server
+        crossBorder: bookingData.isCrossBorder && bookingData.crossBorderDetails
+          ? {
+              enabled: true,
+              destinationCountry: bookingData.crossBorderDetails.destinationCountry,
+              yellowCardRequired: bookingData.crossBorderDetails.yellowCardRequired !== false
+            }
+          : undefined,
         urgency: 'standard'
       };
       
@@ -143,6 +152,9 @@ const handleConfirmBooking = async () => {
       pickupDate: bookingData.pickupDate,
       insurance: insuranceEnabled,
       isCrossBorder: bookingData.isCrossBorder || false,
+      // Destination, border post, customs declaration and document checklist;
+      // validated against the destination catalogue on the server
+      crossBorder: bookingData.isCrossBorder ? bookingData.crossBorderDetails : undefined,
       paymentMethod: selectedPaymentMethod,
       routeInfo: bookingData.routeInfo,
       vehicleRecommendation: bookingData.vehicleRecommendation,
@@ -166,6 +178,26 @@ const handleConfirmBooking = async () => {
     const { booking, payment } = createResponse.data;
     console.log("Booking and payment created:", { booking, payment });
 
+    // Upload attached cross-border documents now that the booking exists. A
+    // failed upload does not block payment; the shipper is told which ones.
+    if (bookingData.isCrossBorder && bookingData.crossBorderDocuments?.length) {
+      const failed = [];
+      for (const document of bookingData.crossBorderDocuments) {
+        try {
+          await apiService.uploadCrossBorderDocument(booking._id, document);
+        } catch (uploadError) {
+          console.error(`Cross-border document upload failed (${document.type}):`, uploadError);
+          failed.push(document.name);
+        }
+      }
+      if (failed.length > 0) {
+        Alert.alert(
+          'Some documents were not uploaded',
+          `${failed.join(', ')} could not be uploaded. Please hand them to the driver or contact support to add them.`
+        );
+      }
+    }
+
     // Update booking data
     const nextBookingData = {
       ...bookingData,
@@ -176,7 +208,8 @@ const handleConfirmBooking = async () => {
       bookingId: booking._id,
       paymentReference: payment?.paymentReference,
       agentPayment: payment?.agentPayment || null,
-      amount: pricing?.totals?.total || 0
+      // What the server charged (includes cross-border fees)
+      amount: payment?.amount || booking.totalAmount || pricing?.totals?.total || 0
     };
 
     updateBookingData(nextBookingData);
@@ -212,7 +245,7 @@ const handleConfirmBooking = async () => {
       {/* Header */}
       <View style={styles.header}>
         <TouchableOpacity 
-          onPress={() => onNavigate('create-booking')} 
+          onPress={() => onNavigate(bookingData.isCrossBorder ? 'cross-border-booking' : 'create-booking')} 
           style={styles.backButton}
         >
           <MaterialIcons name="arrow-back" size={24} color="white" />
@@ -294,10 +327,20 @@ const handleConfirmBooking = async () => {
                 <View style={styles.crossBorderRow}>
                   <MaterialIcons name="flag" size={20} color="#7c3aed" />
                   <View style={styles.crossBorderContent}>
-                    <Text style={styles.crossBorderLabel}>International Shipment</Text>
-                    <Text style={styles.crossBorderValue}>
-                      Additional documentation required
+                    <Text style={styles.crossBorderLabel}>
+                      {bookingData.crossBorderDetails?.destinationCountryName || 'International Shipment'}
+                      {bookingData.crossBorderDetails?.borderPost ? ` via ${bookingData.crossBorderDetails.borderPost}` : ''}
                     </Text>
+                    <Text style={styles.crossBorderValue}>
+                      {bookingData.crossBorderDocuments?.length
+                        ? `${bookingData.crossBorderDocuments.length} document(s) will be uploaded with this booking`
+                        : 'Additional documentation required'}
+                    </Text>
+                    {bookingData.crossBorderDetails?.cargoDeclaration?.hsCode ? (
+                      <Text style={styles.crossBorderValue}>
+                        HS code: {bookingData.crossBorderDetails.cargoDeclaration.hsCode}
+                      </Text>
+                    ) : null}
                   </View>
                 </View>
               </View>
@@ -405,7 +448,7 @@ const handleConfirmBooking = async () => {
       <View style={styles.bottomActions}>
         <TouchableOpacity
           style={styles.backButtonBottom}
-          onPress={() => onNavigate('create-booking')}
+          onPress={() => onNavigate(bookingData.isCrossBorder ? 'cross-border-booking' : 'create-booking')}
         >
           <Text style={styles.backButtonText}>Back</Text>
         </TouchableOpacity>

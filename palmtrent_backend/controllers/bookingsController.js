@@ -16,6 +16,11 @@ const { validationResult } = require('express-validator');
 const { recordAudit } = require('../services/auditService');
 const ecocashOpenApiService = require('../services/ecocashOpenApiService');
 const {
+  resolveCrossBorderSelection,
+  buildCrossBorderRecord,
+  recordDestinationUse
+} = require('./crossBorderController');
+const {
   assertBookingTransition,
   assertCorporateCanBook,
   reserveCorporateCredit,
@@ -329,10 +334,16 @@ exports.createBooking = async (req, res) => {
     console.log("Creating booking with data:");
     console.log(JSON.stringify(req.body, null, 2));
 
+    // Cross-border bookings must name an active destination and open border post
+    const crossBorderSelection = await resolveCrossBorderSelection(req.body);
+    if (crossBorderSelection?.error) {
+      return res.status(400).json({ success: false, message: crossBorderSelection.error });
+    }
+
     // Transform frontend data to match backend schema
     const routeCoordinates = await resolveRouteCoordinates(req.body);
-    const pricing = await calculateServerPricing(req.body, req.user, routeCoordinates);
-    const transformedData = transformFrontendToBackend({ ...req.body, pricing }, req.user, routeCoordinates);
+    const pricing = await calculateServerPricing(req.body, req.user, routeCoordinates, crossBorderSelection);
+    const transformedData = transformFrontendToBackend({ ...req.body, pricing, crossBorderSelection }, req.user, routeCoordinates);
 
     console.log("Transformed booking data:");
     console.log(JSON.stringify(transformedData, null, 2));
@@ -348,6 +359,7 @@ exports.createBooking = async (req, res) => {
     if (corporateAccount && transformedData.payment?.method === 'corporate') {
       await reserveCorporateCredit(corporateAccount._id, bookingAmount);
     }
+    if (crossBorderSelection) await recordDestinationUse(crossBorderSelection.destination);
 
     await recordAudit({
       actor: req.user,
@@ -427,12 +439,14 @@ async function resolveRouteCoordinates(frontendData) {
 }
 
 // NEW: Transform frontend data to backend schema structure
+// `crossBorderSelection` is set by the server (resolveCrossBorderSelection), never
+// taken from the client; callers always overwrite it alongside `pricing`.
 function transformFrontendToBackend(frontendData, user, routeCoordinates = null) {
   const userId = user.id || user._id;
   const {
     cargoType, weight, weightUnit, cargoValue, specialInstructions, images,
     pickupLocation, deliveryLocation, pickupDate, pickupTimeWindow, deliveryDate,
-    routeInfo, vehicleRecommendation, isCrossBorder,
+    routeInfo, vehicleRecommendation, crossBorderSelection,
     paymentMethod, pricing, insurance, bookingType, vehicles = []
   } = frontendData;
   const insuranceSelection = typeof insurance === 'object' && insurance !== null
@@ -508,10 +522,11 @@ function transformFrontendToBackend(frontendData, user, routeCoordinates = null)
       policyNumber: insuranceSelection.productCode || ''
     },
     
-    // Cross-border structure
-    crossBorder: {
-      enabled: !!isCrossBorder
-    },
+    // Cross-border structure: destination, border post, declaration, checklist
+    // and fee split, validated against CrossBorderDestination
+    crossBorder: crossBorderSelection
+      ? buildCrossBorderRecord(crossBorderSelection, pricing)
+      : { enabled: false },
     
     // Payment structure
     payment: {
@@ -752,10 +767,16 @@ exports.createBookingWithPayment = async (req, res) => {
 
     console.log("Creating booking with payment:", req.body);
 
+    // Cross-border bookings must name an active destination and open border post
+    const crossBorderSelection = await resolveCrossBorderSelection(req.body);
+    if (crossBorderSelection?.error) {
+      return res.status(400).json({ success: false, message: crossBorderSelection.error });
+    }
+
     // Transform frontend data
     const routeCoordinates = await resolveRouteCoordinates(req.body);
-    const pricing = await calculateServerPricing(req.body, req.user, routeCoordinates);
-    const transformedData = transformFrontendToBackend({ ...req.body, pricing }, req.user, routeCoordinates);
+    const pricing = await calculateServerPricing(req.body, req.user, routeCoordinates, crossBorderSelection);
+    const transformedData = transformFrontendToBackend({ ...req.body, pricing, crossBorderSelection }, req.user, routeCoordinates);
 
     // Create booking
     const bookingAmount = transformedData.totalAmount || 0;
@@ -769,6 +790,7 @@ exports.createBookingWithPayment = async (req, res) => {
     if (corporateAccount && transformedData.payment?.method === 'corporate') {
       await reserveCorporateCredit(corporateAccount._id, bookingAmount);
     }
+    if (crossBorderSelection) await recordDestinationUse(crossBorderSelection.destination);
 
     // Create payment if payment method is provided
     let payment = null;
@@ -1210,7 +1232,8 @@ async function applyCorporatePaymentTerms(bookingData, user) {
 // Price a booking on the server from its create payload. Mirrors the quote the
 // client requested from /calculate-pricing, but the distance always comes from
 // the server so a client cannot lower the price by editing its own quote.
-async function calculateServerPricing(frontendData, user, routeCoordinates) {
+// Cross-border fees are priced from the validated destination (crossBorderSelection).
+async function calculateServerPricing(frontendData, user, routeCoordinates, crossBorderSelection = null) {
   const [pickupLng, pickupLat] = routeCoordinates?.pickup?.coordinates || [];
   const [deliveryLng, deliveryLat] = routeCoordinates?.delivery?.coordinates || [];
   const insurance = frontendData.insurance;
@@ -1226,7 +1249,15 @@ async function calculateServerPricing(frontendData, user, routeCoordinates) {
     insurance: { required: typeof insurance === 'object' && insurance !== null ? !!insurance.required : !!insurance },
     paymentMethod: frontendData.paymentMethod,
     bookingType: frontendData.bookingType || 'single',
-    isCrossBorder: frontendData.isCrossBorder || false,
+    isCrossBorder: Boolean(crossBorderSelection),
+    crossBorder: crossBorderSelection
+      ? {
+          enabled: true,
+          destinationCountry: crossBorderSelection.destination.countryCode,
+          borderPost: crossBorderSelection.borderPost.name,
+          yellowCardRequired: crossBorderSelection.details?.yellowCardRequired !== false
+        }
+      : undefined,
     urgency: frontendData.urgency || 'standard'
   });
   await applyCorporatePaymentTerms(bookingData, user);
