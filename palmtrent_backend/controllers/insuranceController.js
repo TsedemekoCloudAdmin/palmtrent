@@ -2,6 +2,64 @@ const Booking = require('../models/Booking');
 const InsurancePolicy = require('../models/InsurancePolicy');
 const InsuranceProvider = require('../models/InsuranceProvider');
 const { recordAudit } = require('../services/auditService');
+const monetizationService = require('../services/monetizationService');
+
+// Fallbacks when a provider has no rate set (insurance doc: 8-10% new, 5% renewals)
+const DEFAULT_COMMISSION_RATES = { new: 0.10, renewal: 0.05 };
+
+function commissionRateFor(provider, type) {
+  const configured = type === 'renewal' ? provider?.renewalCommissionRate : provider?.commissionRate;
+  const rate = Number(configured);
+  return configured !== undefined && configured !== null && Number.isFinite(rate) && rate >= 0 && rate <= 1
+    ? rate
+    : DEFAULT_COMMISSION_RATES[type];
+}
+
+// Books Palmtrent's referral commission on the premium (Palmtrent collects the
+// premium with the booking and remits the net to the insurer). Idempotent per
+// policy; failures are logged so they never block issuing cover.
+async function recordReferralCommission(policy, provider, type) {
+  try {
+    const rate = commissionRateFor(provider, type);
+    const amount = Math.round(Number(policy.premium || 0) * rate * 100) / 100;
+    if (!(amount > 0)) return null;
+
+    const entry = await monetizationService.recordLedgerEntryOnce(
+      { category: 'commission', 'metadata.type': 'insurance_referral', 'metadata.policy': policy._id },
+      {
+        sourceType: 'booking',
+        sourceId: policy.booking,
+        user: policy.holder,
+        direction: 'credit',
+        category: 'commission',
+        amount,
+        currency: 'USD',
+        status: 'posted',
+        metadata: {
+          type: 'insurance_referral',
+          commissionType: type,
+          policy: policy._id,
+          policyNumber: policy.policyNumber,
+          renewalOf: policy.renewalOf,
+          provider: provider?._id,
+          providerCode: provider?.code,
+          premium: Number(policy.premium || 0),
+          rate
+        }
+      }
+    );
+
+    policy.commission = { type, rate, amount, ledgerEntry: entry?._id, recordedAt: new Date() };
+    await policy.save();
+    return entry;
+  } catch (error) {
+    console.error('Insurance referral commission not recorded:', error.message);
+    return null;
+  }
+}
+
+exports.recordReferralCommission = recordReferralCommission;
+exports.commissionRateFor = commissionRateFor;
 
 exports.issuePolicy = async (req, res) => {
   try {
@@ -61,6 +119,8 @@ exports.issuePolicy = async (req, res) => {
     };
     await booking.save();
 
+    await recordReferralCommission(policy, provider, 'new');
+
     await recordAudit({
       actor: req.user,
       action: 'insurance.policy_issued',
@@ -98,11 +158,15 @@ exports.renewPolicy = async (req, res) => {
       expiresAt,
       renewalOf: current._id,
       issuedBy: req.user.id,
-      issuedAt: new Date()
+      issuedAt: new Date(),
+      commission: undefined
     });
 
     current.status = 'renewed';
     await current.save();
+
+    const provider = current.provider ? await InsuranceProvider.findById(current.provider) : null;
+    await recordReferralCommission(renewal, provider, 'renewal');
 
     res.status(201).json({ success: true, message: 'Policy renewed', data: renewal });
   } catch (error) {
@@ -117,5 +181,60 @@ exports.getMyPolicies = async (req, res) => {
     res.json({ success: true, data: policies });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to fetch policies', error: error.message });
+  }
+};
+
+// Admin: commission rates and the claims channel Palmtrent submits packages to.
+// The general provider editor (routes/admin.js) leaves these fields untouched.
+exports.updateProviderClaimSettings = async (req, res) => {
+  try {
+    const provider = await InsuranceProvider.findById(req.params.id);
+    if (!provider) return res.status(404).json({ success: false, message: 'Insurance provider not found' });
+
+    const { commissionRate, renewalCommissionRate, claimsSubmission } = req.body;
+    for (const [field, value] of [['commissionRate', commissionRate], ['renewalCommissionRate', renewalCommissionRate]]) {
+      if (value === undefined || value === '') continue;
+      const rate = Number(value);
+      if (!Number.isFinite(rate) || rate < 0 || rate > 1) {
+        return res.status(400).json({ success: false, message: `${field} must be a fraction between 0 and 1 (e.g. 0.10 for 10%)` });
+      }
+      provider[field] = rate;
+    }
+
+    if (claimsSubmission) {
+      const method = claimsSubmission.method || provider.claimsSubmission?.method || 'email';
+      if (!['email', 'api'].includes(method)) {
+        return res.status(400).json({ success: false, message: 'Claims submission method must be email or api' });
+      }
+      const ccEmails = Array.isArray(claimsSubmission.ccEmails)
+        ? claimsSubmission.ccEmails
+        : String(claimsSubmission.ccEmails || '').split(',');
+      provider.claimsSubmission = {
+        method,
+        email: String(claimsSubmission.email || '').trim(),
+        ccEmails: ccEmails.map(email => String(email).trim()).filter(Boolean),
+        apiEndpoint: String(claimsSubmission.apiEndpoint || '').trim()
+      };
+    }
+
+    await provider.save();
+
+    await recordAudit({
+      actor: req.user,
+      action: 'insurance.provider_claim_settings_updated',
+      entityType: 'InsuranceProvider',
+      entityId: provider._id,
+      entityRef: provider.code,
+      after: {
+        commissionRate: provider.commissionRate,
+        renewalCommissionRate: provider.renewalCommissionRate,
+        claimsSubmission: provider.claimsSubmission
+      },
+      req
+    });
+
+    res.json({ success: true, message: 'Insurer settings updated', data: provider });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Failed to update insurer settings', error: error.message });
   }
 };

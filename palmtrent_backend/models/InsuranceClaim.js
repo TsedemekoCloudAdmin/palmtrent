@@ -21,6 +21,11 @@ const insuranceClaimSchema = new mongoose.Schema({
       type: mongoose.Schema.Types.ObjectId,
       ref: 'InsuranceProvider'
     },
+    policyId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'InsurancePolicy'
+    },
+    policyNumber: String,
     providerCode: String,
     providerName: String,
     productCode: String,
@@ -96,7 +101,7 @@ const insuranceClaimSchema = new mongoose.Schema({
   documents: [{
     type: {
       type: String,
-      enum: ['photo_damage', 'photo_cargo', 'delivery_receipt', 'police_report', 'invoice', 'waybill', 'other']
+      enum: ['photo_damage', 'photo_cargo', 'delivery_receipt', 'police_report', 'invoice', 'waybill', 'driver_statement', 'other']
     },
     name: String,
     url: String,
@@ -107,7 +112,13 @@ const insuranceClaimSchema = new mongoose.Schema({
   }],
   status: {
     type: String,
-    enum: ['draft', 'submitted', 'under_review', 'additional_info_required', 'approved', 'partially_approved', 'rejected', 'paid', 'closed', 'withdrawn'],
+    // approved/partially_approved are Palmtrent dispute rulings. Insurance claims
+    // move submitted -> under_review -> approved_for_submission ->
+    // submitted_to_insurer -> insurer_* -> paid (by the insurer).
+    enum: [
+      'draft', 'submitted', 'under_review', 'additional_info_required', 'approved', 'partially_approved', 'rejected', 'paid', 'closed', 'withdrawn',
+      'approved_for_submission', 'submitted_to_insurer', 'insurer_approved', 'insurer_partially_approved', 'insurer_rejected'
+    ],
     default: 'draft'
   },
   statusHistory: [{
@@ -154,6 +165,73 @@ const insuranceClaimSchema = new mongoose.Schema({
     },
     appealDeadline: Date
   },
+  // Palmtrent's review before the claim goes to the insurer
+  review: {
+    decision: {
+      type: String,
+      enum: ['approved_for_submission', 'info_requested', 'rejected']
+    },
+    notes: String,
+    infoRequested: String,
+    reviewedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User'
+    },
+    reviewedAt: Date
+  },
+  // Insurer hand-off: package deliveries, the insurer's decision and payment
+  insurer: {
+    provider: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'InsuranceProvider'
+    },
+    providerCode: String,
+    providerName: String,
+    claimReference: String,
+    submittedAt: Date,
+    lastSubmissionStatus: String,
+    submissions: [{
+      method: { type: String, enum: ['email', 'api', 'none'] },
+      recipient: String,
+      status: { type: String, enum: ['sent', 'failed', 'not_supported'] },
+      messageId: String,
+      error: String,
+      fallbackFrom: String,
+      resend: Boolean,
+      packageVersion: Number,
+      sentAt: Date,
+      sentBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User'
+      }
+    }],
+    // Snapshot of the last package sent (or attempted)
+    package: mongoose.Schema.Types.Mixed,
+    decision: {
+      outcome: { type: String, enum: ['approved', 'partially_approved', 'rejected'] },
+      approvedAmount: Number,
+      reason: String,
+      notes: String,
+      decidedAt: Date,
+      recordedAt: Date,
+      recordedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User'
+      }
+    },
+    payment: {
+      amount: Number,
+      currency: String,
+      reference: String,
+      method: String,
+      paidAt: Date,
+      recordedAt: Date,
+      recordedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User'
+      }
+    }
+  },
   appeal: {
     filed: { type: Boolean, default: false },
     filedAt: Date,
@@ -194,6 +272,8 @@ const insuranceClaimSchema = new mongoose.Schema({
     assessmentCompletedAt: Date,
     decisionMadeAt: Date,
     paymentProcessedAt: Date,
+    submittedToInsurerAt: Date,
+    insurerDecisionAt: Date,
     closedAt: Date
   },
   sla: {
@@ -202,7 +282,9 @@ const insuranceClaimSchema = new mongoose.Schema({
     paymentDue: Date,
     acknowledgementMet: Boolean,
     decisionMet: Boolean,
-    paymentMet: Boolean
+    paymentMet: Boolean,
+    insurerDecisionDue: Date,
+    insurerDecisionMet: Boolean
   },
   metadata: mongoose.Schema.Types.Mixed
 }, {
@@ -285,7 +367,8 @@ insuranceClaimSchema.statics.getRequiringAction = function() {
     $or: [
       { status: 'submitted', 'sla.acknowledgementDue': { $lt: now } },
       { status: 'under_review', 'sla.decisionDue': { $lt: now } },
-      { status: 'approved', 'sla.paymentDue': { $lt: now } }
+      { status: 'approved', 'sla.paymentDue': { $lt: now } },
+      { status: 'submitted_to_insurer', 'sla.insurerDecisionDue': { $lt: now } }
     ]
   });
 };
@@ -321,6 +404,7 @@ insuranceClaimSchema.index({ 'claimant.user': 1 });
 insuranceClaimSchema.index({ 'respondent.user': 1 });
 insuranceClaimSchema.index({ status: 1 });
 insuranceClaimSchema.index({ 'policy.providerId': 1 });
+insuranceClaimSchema.index({ 'insurer.provider': 1, status: 1 });
 insuranceClaimSchema.index({ createdAt: -1 });
 insuranceClaimSchema.index({ 'incident.location': '2dsphere' });
 

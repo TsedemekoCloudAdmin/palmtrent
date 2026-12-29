@@ -6,6 +6,16 @@ const { assertBookingTransition } = require('../services/flowControlService');
 const escrowService = require('../services/escrowService');
 const notificationService = require('../services/notificationService');
 const { finalizeUploadedFiles } = require('../services/uploadFinalizationService');
+const insurerClaimService = require('../services/insurerClaimService');
+
+// Statuses after which a case no longer holds escrow or blocks a new claim
+const CLOSED_CLAIM_STATUSES = ['closed', 'withdrawn', 'rejected', 'paid', 'insurer_rejected'];
+
+// Platform disputes share the InsuranceClaim model but are settled by
+// Palmtrent; everything else is an insurance claim decided by the insurer.
+function isInsuranceClaim(claim) {
+  return claim?.metadata?.caseType !== 'platform_dispute';
+}
 
 function mapDisputeCategoryToIncident(category) {
   const map = {
@@ -298,10 +308,12 @@ exports.createClaim = async (req, res) => {
       });
     }
 
-    // Check if claim already exists
+    // Check if claim already exists (platform disputes and withdrawn claims don't count)
     const existingClaim = await InsuranceClaim.findOne({
       booking: bookingId,
-      'claimant.user': userId
+      'claimant.user': userId,
+      'metadata.caseType': { $ne: 'platform_dispute' },
+      status: { $ne: 'withdrawn' }
     });
 
     if (existingClaim) {
@@ -312,16 +324,23 @@ exports.createClaim = async (req, res) => {
       });
     }
 
+    // Link the issued policy and its insurer so the claim can be sent to them
+    const issuedPolicy = await insurerClaimService.resolvePolicy({ booking: booking._id }, booking);
+    const provider = await insurerClaimService.resolveProvider({}, booking, issuedPolicy);
+
     // Create claim
     const claim = new InsuranceClaim({
       booking: bookingId,
       policy: {
-        providerCode: booking.insurance.provider || 'ZIMNAT',
-        providerName: booking.insurance.providerName || 'Zimnat Lion Insurance',
-        coverageType: booking.insurance.coverageType || 'standard',
+        policyId: issuedPolicy?._id,
+        policyNumber: issuedPolicy?.policyNumber || booking.insurance.policyNumber,
+        providerId: provider?._id,
+        providerCode: provider?.code || booking.insurance.provider || 'ZIMNAT',
+        providerName: provider?.displayName || booking.insurance.providerName || 'Zimnat Lion Insurance',
+        coverageType: issuedPolicy?.coverageType || booking.insurance.coverageType || 'standard',
         coveragePercentage: booking.insurance.coveragePercentage || 85,
-        premium: booking.insurance.premium,
-        excess: booking.insurance.excess || 0
+        premium: issuedPolicy?.premium ?? booking.insurance.premium,
+        excess: issuedPolicy?.excess ?? booking.insurance.excess ?? 0
       },
       claimant: {
         user: userId,
@@ -345,7 +364,8 @@ exports.createClaim = async (req, res) => {
         claimedValue,
         itemsAffected: itemsAffected || []
       },
-      status: 'draft'
+      status: 'draft',
+      metadata: { caseType: 'insurance_claim' }
     });
 
     // Check if reported within 24 hours
@@ -405,6 +425,8 @@ exports.uploadDocument = async (req, res) => {
       url: documentUrl,
       uploadedAt: new Date()
     });
+
+    if (isClaimant) markAdditionalInfoReceived(claim);
 
     await claim.save();
 
@@ -479,6 +501,13 @@ exports.submitClaim = async (req, res) => {
 
     await claim.save();
 
+    await notifyClaimUsers(
+      [claim.claimant?.user],
+      claim,
+      'Insurance claim received',
+      `Claim ${claim.claimReference} was submitted. Palmtrent will review it and send it to your insurer.`
+    );
+
     res.json({
       success: true,
       data: {
@@ -529,7 +558,7 @@ exports.getClaim = async (req, res) => {
 
     res.json({
       success: true,
-      data: claim
+      data: isAdmin ? claim : toPartyView(claim)
     });
 
   } catch (error) {
@@ -566,7 +595,7 @@ exports.getMyClaims = async (req, res) => {
     res.json({
       success: true,
       data: {
-        claims,
+        claims: claims.map(toPartyView),
         pagination: {
           page: parseInt(page),
           limit: parseInt(limit),
@@ -619,6 +648,8 @@ exports.addCommunication = async (req, res) => {
       sentAt: new Date()
     });
 
+    if (isClaimant && !isAdmin) markAdditionalInfoReceived(claim);
+
     await claim.save();
 
     res.json({
@@ -657,7 +688,7 @@ exports.withdrawClaim = async (req, res) => {
       });
     }
 
-    if (['approved', 'paid', 'closed'].includes(claim.status)) {
+    if (['approved', 'paid', 'closed', 'insurer_approved', 'insurer_partially_approved', 'insurer_rejected', 'rejected', 'withdrawn'].includes(claim.status)) {
       return res.status(400).json({
         success: false,
         message: 'Cannot withdraw claim in current status'
@@ -665,6 +696,10 @@ exports.withdrawClaim = async (req, res) => {
     }
 
     claim.status = 'withdrawn';
+    if (isInsuranceClaim(claim)) {
+      claim.timeline.closedAt = new Date();
+      await releaseInsuranceEscrowHold(claim, `Insurance claim ${claim.claimReference} withdrawn by claimant`);
+    }
     await claim.save();
 
     res.json({
@@ -838,6 +873,386 @@ async function applyClaimStatusUpdate(claim, body, req, options = {}) {
 
 exports.applyClaimStatusUpdate = applyClaimStatusUpdate;
 
+// ============ Insurance claim workflow ============
+// Palmtrent reviews, then submits the claim package to the insurer, who
+// decides and pays. Admins record the insurer's decision and payment.
+
+const REVIEW_ACTIONS = {
+  start: { from: ['submitted', 'additional_info_required'], to: 'under_review' },
+  request_info: { from: ['submitted', 'under_review', 'approved_for_submission'], to: 'additional_info_required' },
+  reject: { from: ['submitted', 'under_review', 'additional_info_required', 'approved_for_submission'], to: 'rejected' },
+  approve: { from: ['submitted', 'under_review'], to: 'approved_for_submission' }
+};
+const INSURER_SUBMISSION_STATUSES = ['approved_for_submission', 'submitted_to_insurer'];
+const INSURER_DECISIONS = {
+  approved: 'insurer_approved',
+  partially_approved: 'insurer_partially_approved',
+  rejected: 'insurer_rejected'
+};
+
+function assertInsuranceTransition(claim, allowed, action) {
+  // Nested paths always exist on documents; plain objects may lack them
+  for (const path of ['timeline', 'sla', 'insurer', 'settlement']) {
+    if (!claim[path]) claim[path] = {};
+  }
+  if (!isInsuranceClaim(claim)) {
+    throw httpError(400, 'Platform disputes are settled from the Disputes desk, not the insurer workflow');
+  }
+  if (!allowed.includes(claim.status)) {
+    throw httpError(409, `Cannot ${action} a claim that is ${String(claim.status).replace(/_/g, ' ')}`);
+  }
+}
+
+// Claimant replies to a request for more information put the claim back in review.
+function markAdditionalInfoReceived(claim) {
+  if (!isInsuranceClaim(claim) || claim.status !== 'additional_info_required') return;
+  claim.status = 'under_review';
+  claim.timeline.additionalInfoReceivedAt = new Date();
+}
+
+// Hides the insurer package (evidence links, counterparty details) and
+// delivery logs from claim parties; admins see the full record.
+function toPartyView(claim) {
+  const data = typeof claim?.toObject === 'function' ? claim.toObject() : { ...claim };
+  if (data.insurer) {
+    const { package: ignoredPackage, submissions, ...insurer } = data.insurer;
+    data.insurer = {
+      ...insurer,
+      submissionCount: (submissions || []).filter(entry => entry.status === 'sent').length
+    };
+  }
+  return data;
+}
+
+// Lifts the claim's escrow hold back into the normal release flow: the
+// insurer pays the shipper, so the transporter's escrow is not refunded.
+// If a platform dispute (or another claim) on the booking still holds the
+// escrow, it stays disputed for the Disputes desk to settle. Never throws.
+async function releaseInsuranceEscrowHold(claim, resolution) {
+  const record = (escrowRelease) => {
+    claim.metadata = { ...(claim.metadata || {}), escrowRelease: { ...escrowRelease, recordedAt: new Date() } };
+  };
+
+  try {
+    if (claim.metadata?.escrowHold?.status !== 'held') {
+      record({ status: 'not_applicable', reason: 'No escrow hold was placed for this claim' });
+      return;
+    }
+
+    const bookingId = claim.booking?._id || claim.booking;
+    const blockingCase = await InsuranceClaim.findOne({
+      booking: bookingId,
+      _id: { $ne: claim._id },
+      status: { $nin: [...CLOSED_CLAIM_STATUSES, 'draft'] },
+      $or: [{ 'metadata.caseType': 'platform_dispute' }, { 'metadata.escrowHold.status': 'held' }]
+    });
+    if (blockingCase) {
+      record({
+        status: 'deferred',
+        reason: blockingCase.metadata?.caseType === 'platform_dispute'
+          ? 'A platform dispute on this booking still holds the escrow'
+          : 'Another open claim on this booking still holds the escrow',
+        blockingClaim: blockingCase._id,
+        blockingClaimReference: blockingCase.claimReference
+      });
+      return;
+    }
+
+    const escrow = await escrowService.getEscrowByBooking(bookingId);
+    if (!escrow || escrow.status !== 'disputed') {
+      record({ status: 'not_applicable', escrowStatus: escrow?.status, reason: 'Escrow is no longer on hold' });
+      return;
+    }
+
+    const released = await escrowService.resolveDispute(escrow._id, resolution, 'transporter');
+    record({
+      status: 'released_to_normal_flow',
+      escrow: released._id,
+      escrowReference: released.escrowReference,
+      escrowStatus: released.status,
+      // Without delivery confirmation the scheduled release won't pick it up;
+      // an admin releases it manually once the job is settled.
+      awaitingDeliveryConfirmation: !released.releaseConditions?.deliveryConfirmed,
+      resolution
+    });
+  } catch (error) {
+    console.error('Insurance claim escrow release failed:', error.message);
+    record({ status: 'failed', error: error.message });
+  }
+}
+
+async function finishInsuranceStep(claim, req, { before, auditAction, notes, title, body, recipients }) {
+  await claim.save();
+
+  await recordAudit({
+    actor: req.user,
+    action: auditAction,
+    entityType: 'InsuranceClaim',
+    entityId: claim._id,
+    entityRef: claim.claimReference,
+    before,
+    after: { status: claim.status, insurer: { decision: claim.insurer?.decision, payment: claim.insurer?.payment } },
+    metadata: { notes, escrowRelease: claim.metadata?.escrowRelease },
+    req
+  });
+
+  if (title) {
+    await notifyClaimUsers(recipients || [claim.claimant?.user], claim, title, body);
+  }
+  return claim;
+}
+
+async function submitInsuranceClaimToInsurer(claim, req, { notes } = {}) {
+  assertInsuranceTransition(claim, INSURER_SUBMISSION_STATUSES, 'send to the insurer');
+  const before = { status: claim.status };
+  const firstDelivery = claim.status === 'approved_for_submission';
+
+  const submission = await insurerClaimService.submitToInsurer(claim, {
+    actorId: req.user.id || req.user._id,
+    resend: !firstDelivery
+  });
+
+  const delivered = submission.status === 'sent';
+  if (delivered && firstDelivery) {
+    claim.status = 'submitted_to_insurer';
+    claim.timeline.submittedToInsurerAt = submission.sentAt;
+  }
+
+  await finishInsuranceStep(claim, req, {
+    before,
+    auditAction: firstDelivery ? 'claim.insurer_submitted' : 'claim.insurer_resubmitted',
+    notes,
+    ...(delivered && firstDelivery ? {
+      title: 'Claim sent to your insurer',
+      body: `Palmtrent sent claim ${claim.claimReference} to ${claim.insurer?.providerName || 'your insurer'}. The insurer will review it and contact you about payment.`
+    } : {})
+  });
+
+  return { claim, submission };
+}
+
+async function reviewInsuranceClaim(claim, body, req) {
+  const { action, notes, reason, infoRequested } = body;
+  const step = REVIEW_ACTIONS[action];
+  if (!step) throw httpError(400, 'action must be one of start, request_info, reject or approve');
+  assertInsuranceTransition(claim, step.from, action.replace(/_/g, ' '));
+  if (action === 'reject' && !String(reason || '').trim()) throw httpError(400, 'A rejection reason is required');
+  if (action === 'request_info' && !String(infoRequested || notes || '').trim()) {
+    throw httpError(400, 'Describe the information the claimant must provide');
+  }
+
+  const actorId = req.user.id || req.user._id;
+  const now = new Date();
+  const before = { status: claim.status };
+  claim.status = step.to;
+
+  if (!claim.timeline.reviewStartedAt) {
+    claim.timeline.reviewStartedAt = now;
+    claim.timeline.acknowledgedAt = now;
+    if (claim.sla?.acknowledgementDue) claim.sla.acknowledgementMet = now <= claim.sla.acknowledgementDue;
+  }
+  if (action !== 'start') {
+    claim.review = {
+      decision: { approve: 'approved_for_submission', request_info: 'info_requested', reject: 'rejected' }[action],
+      notes,
+      infoRequested: action === 'request_info' ? infoRequested || notes : undefined,
+      reviewedBy: actorId,
+      reviewedAt: now
+    };
+  }
+  if (action === 'request_info') {
+    claim.timeline.additionalInfoRequestedAt = now;
+    claim.communication.push({ from: 'platform', message: `More information needed: ${infoRequested || notes}`, sentAt: now });
+  }
+  if (action === 'reject') {
+    claim.rejection = { reason, rejectedAt: now, rejectedBy: actorId, appealDeadline: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000) };
+    claim.timeline.decisionMadeAt = now;
+    claim.timeline.closedAt = now;
+    await releaseInsuranceEscrowHold(claim, `Insurance claim ${claim.claimReference} rejected by Palmtrent review: ${reason}`);
+  }
+
+  const messages = {
+    start: ['Claim under review', `Palmtrent is reviewing claim ${claim.claimReference}.`],
+    request_info: ['More information needed', `Claim ${claim.claimReference}: ${infoRequested || notes}. Reply or upload documents in the app.`],
+    reject: ['Claim not submitted', `Claim ${claim.claimReference} was not submitted to the insurer. Reason: ${reason}`],
+    approve: ['Claim approved for submission', `Claim ${claim.claimReference} passed Palmtrent review and is being sent to your insurer.`]
+  };
+  const [title, message] = messages[action];
+  await finishInsuranceStep(claim, req, { before, auditAction: `claim.review_${action}`, notes, title, body: message });
+
+  if (action === 'approve') {
+    return submitInsuranceClaimToInsurer(claim, req, { notes });
+  }
+  return { claim };
+}
+
+async function recordInsurerDecision(claim, body, req) {
+  const { outcome, approvedAmount, reason, notes, insurerReference, decidedAt } = body;
+  const status = INSURER_DECISIONS[outcome];
+  if (!status) throw httpError(400, 'outcome must be approved, partially_approved or rejected');
+  assertInsuranceTransition(claim, ['submitted_to_insurer'], 'record an insurer decision on');
+
+  const amount = Number(approvedAmount);
+  if (outcome !== 'rejected' && !(amount > 0)) throw httpError(400, 'The insurer-approved amount must be greater than zero');
+  if (outcome === 'rejected' && !String(reason || '').trim()) throw httpError(400, 'Record the insurer\'s rejection reason');
+  const decisionDate = decidedAt ? new Date(decidedAt) : new Date();
+  if (Number.isNaN(decisionDate.getTime())) throw httpError(400, 'decidedAt is not a valid date');
+
+  const now = new Date();
+  const before = { status: claim.status };
+  claim.status = status;
+  if (insurerReference) claim.insurer.claimReference = String(insurerReference).trim();
+  claim.insurer.decision = {
+    outcome,
+    approvedAmount: outcome === 'rejected' ? 0 : amount,
+    reason,
+    notes,
+    decidedAt: decisionDate,
+    recordedAt: now,
+    recordedBy: req.user.id || req.user._id
+  };
+  claim.timeline.insurerDecisionAt = decisionDate;
+  claim.timeline.decisionMadeAt = decisionDate;
+  if (claim.sla?.insurerDecisionDue) claim.sla.insurerDecisionMet = decisionDate <= claim.sla.insurerDecisionDue;
+  if (outcome !== 'rejected') {
+    claim.settlement.approvedAmount = amount;
+  } else {
+    claim.timeline.closedAt = now;
+    await releaseInsuranceEscrowHold(claim, `Insurer rejected claim ${claim.claimReference}: ${reason}`);
+  }
+
+  const insurerName = claim.insurer?.providerName || 'Your insurer';
+  const message = outcome === 'rejected'
+    ? `${insurerName} rejected claim ${claim.claimReference}. Reason: ${reason}`
+    : `${insurerName} ${outcome === 'approved' ? 'approved' : 'partially approved'} claim ${claim.claimReference} for USD ${amount.toFixed(2)}. Payment comes directly from the insurer.`;
+  await finishInsuranceStep(claim, req, {
+    before,
+    auditAction: 'claim.insurer_decision_recorded',
+    notes,
+    title: outcome === 'rejected' ? 'Insurer rejected your claim' : 'Insurer approved your claim',
+    body: message
+  });
+  return { claim };
+}
+
+async function recordInsurerPayment(claim, body, req) {
+  const { amount, reference, paidAt, method, currency, notes } = body;
+  assertInsuranceTransition(claim, ['insurer_approved', 'insurer_partially_approved'], 'record an insurer payment on');
+
+  const paidAmount = Number(amount);
+  if (!(paidAmount > 0)) throw httpError(400, 'The amount paid by the insurer must be greater than zero');
+  if (!String(reference || '').trim()) throw httpError(400, 'The insurer payment reference is required');
+  const paymentDate = paidAt ? new Date(paidAt) : new Date();
+  if (Number.isNaN(paymentDate.getTime())) throw httpError(400, 'paidAt is not a valid date');
+
+  const now = new Date();
+  const before = { status: claim.status };
+  claim.status = 'paid';
+  claim.insurer.payment = {
+    amount: paidAmount,
+    currency: currency || 'USD',
+    reference: String(reference).trim(),
+    method,
+    paidAt: paymentDate,
+    recordedAt: now,
+    recordedBy: req.user.id || req.user._id
+  };
+  claim.settlement.netPayment = paidAmount;
+  claim.settlement.paymentMethod = method || 'insurer';
+  claim.settlement.paymentReference = String(reference).trim();
+  claim.settlement.paidAt = paymentDate;
+  claim.timeline.paymentProcessedAt = paymentDate;
+  claim.timeline.closedAt = now;
+  if (claim.sla?.paymentDue) claim.sla.paymentMet = paymentDate <= claim.sla.paymentDue;
+
+  await releaseInsuranceEscrowHold(claim, `Insurer paid claim ${claim.claimReference} (ref ${String(reference).trim()}); escrow returned to normal release`);
+
+  await finishInsuranceStep(claim, req, {
+    before,
+    auditAction: 'claim.insurer_payment_recorded',
+    notes,
+    title: 'Insurance claim paid',
+    body: `${claim.insurer?.providerName || 'Your insurer'} paid USD ${paidAmount.toFixed(2)} on claim ${claim.claimReference} (ref ${String(reference).trim()}). This claim is now closed.`,
+    recipients: [claim.claimant?.user, claim.respondent?.user]
+  });
+  return { claim };
+}
+
+exports.reviewInsuranceClaim = reviewInsuranceClaim;
+exports.submitInsuranceClaimToInsurer = submitInsuranceClaimToInsurer;
+exports.recordInsurerDecision = recordInsurerDecision;
+exports.recordInsurerPayment = recordInsurerPayment;
+exports.releaseInsuranceEscrowHold = releaseInsuranceEscrowHold;
+
+function insuranceAdminHandler(work, failureMessage) {
+  return async (req, res) => {
+    try {
+      if (req.user.userType !== 'admin') {
+        return res.status(403).json({ success: false, message: 'Admin access required' });
+      }
+      const claim = await InsuranceClaim.findById(req.params.claimId);
+      if (!claim) {
+        return res.status(404).json({ success: false, message: 'Claim not found' });
+      }
+
+      const result = await work(claim, req.body || {}, req);
+      const submission = result.submission;
+      res.json({
+        success: true,
+        data: result.claim,
+        submission,
+        message: submission && submission.status !== 'sent'
+          ? `Claim saved, but delivery to the insurer failed: ${submission.error || submission.status}`
+          : `Claim is now ${String(result.claim.status).replace(/_/g, ' ')}`
+      });
+    } catch (error) {
+      console.error(`${failureMessage}:`, error);
+      res.status(error.statusCode || 500).json({
+        success: false,
+        message: error.statusCode ? error.message : failureMessage
+      });
+    }
+  };
+}
+
+// Admin: Palmtrent review (start, request_info, reject, approve -> send)
+exports.adminReviewClaim = insuranceAdminHandler(reviewInsuranceClaim, 'Failed to review claim');
+// Admin: send (or re-send) the claim package to the insurer
+exports.adminSubmitToInsurer = insuranceAdminHandler(
+  (claim, body, req) => submitInsuranceClaimToInsurer(claim, req, body),
+  'Failed to send claim to insurer'
+);
+// Admin: record the insurer's decision / payment as reported by the insurer
+exports.adminRecordInsurerDecision = insuranceAdminHandler(recordInsurerDecision, 'Failed to record insurer decision');
+exports.adminRecordInsurerPayment = insuranceAdminHandler(recordInsurerPayment, 'Failed to record insurer payment');
+
+// Admin: preview the package that would be sent to the insurer
+exports.adminGetClaimPackage = async (req, res) => {
+  try {
+    if (req.user.userType !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Admin access required' });
+    }
+    const claim = await InsuranceClaim.findById(req.params.claimId);
+    if (!claim) {
+      return res.status(404).json({ success: false, message: 'Claim not found' });
+    }
+    if (!isInsuranceClaim(claim)) {
+      return res.status(400).json({ success: false, message: 'Platform disputes are not sent to insurers' });
+    }
+    const { claimPackage, sources } = await insurerClaimService.buildClaimPackage(claim);
+    res.json({
+      success: true,
+      data: {
+        package: claimPackage,
+        channel: sources.provider ? insurerClaimService.claimsChannel(sources.provider) : null
+      }
+    });
+  } catch (error) {
+    console.error('Error building claim package:', error);
+    res.status(500).json({ success: false, message: 'Failed to build claim package' });
+  }
+};
+
 // Admin: Update claim status
 exports.adminUpdateStatus = async (req, res) => {
   try {
@@ -860,12 +1275,30 @@ exports.adminUpdateStatus = async (req, res) => {
       });
     }
 
-    await applyClaimStatusUpdate(claim, req.body, req);
+    // Insurance claims are decided and paid by the insurer: only the review
+    // steps map onto this generic endpoint; Palmtrent rulings don't apply.
+    if (isInsuranceClaim(claim)) {
+      const action = { under_review: 'start', additional_info_required: 'request_info', rejected: 'reject' }[status];
+      if (!action) {
+        return res.status(400).json({
+          success: false,
+          message: 'Insurance claims are decided by the insurer. Use the review and insurer endpoints instead.'
+        });
+      }
+      await reviewInsuranceClaim(claim, {
+        action,
+        notes: req.body.notes,
+        reason: req.body.rejection?.reason || req.body.reason,
+        infoRequested: req.body.infoRequested || req.body.notes
+      }, req);
+    } else {
+      await applyClaimStatusUpdate(claim, req.body, req);
+    }
 
     res.json({
       success: true,
       data: claim,
-      message: `Claim status updated to ${status}`
+      message: `Claim status updated to ${claim.status}`
     });
 
   } catch (error) {
@@ -887,13 +1320,16 @@ exports.adminGetClaims = async (req, res) => {
       });
     }
 
-    const { status, page = 1, limit = 20 } = req.query;
+    const { status, caseType, page = 1, limit = 20 } = req.query;
 
     const query = {};
-    if (status) query.status = status;
+    if (status) query.status = { $in: String(status).split(',') };
+    if (caseType === 'platform_dispute') query['metadata.caseType'] = 'platform_dispute';
+    if (caseType === 'insurance_claim') query['metadata.caseType'] = { $ne: 'platform_dispute' };
 
     const claims = await InsuranceClaim.find(query)
-      .populate('booking', 'bookingReference')
+      .select('-insurer.package')
+      .populate('booking', 'bookingReference status')
       .populate('claimant.user', 'name email')
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)

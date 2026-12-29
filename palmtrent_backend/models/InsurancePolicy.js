@@ -41,7 +41,18 @@ const insurancePolicySchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User'
   },
-  issuedAt: Date
+  issuedAt: Date,
+  // Palmtrent's referral commission on this policy's premium
+  commission: {
+    type: { type: String, enum: ['new', 'renewal'] },
+    rate: Number,
+    amount: Number,
+    ledgerEntry: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'PlatformLedger'
+    },
+    recordedAt: Date
+  }
 }, {
   timestamps: true
 });

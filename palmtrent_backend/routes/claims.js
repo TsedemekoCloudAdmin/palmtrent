@@ -15,7 +15,12 @@ const {
   addCommunication,
   withdrawClaim,
   adminUpdateStatus,
-  adminGetClaims
+  adminGetClaims,
+  adminReviewClaim,
+  adminSubmitToInsurer,
+  adminRecordInsurerDecision,
+  adminRecordInsurerPayment,
+  adminGetClaimPackage
 } = require('../controllers/claimsController');
 const { protect } = require('../middleware/auth');
 
@@ -50,6 +55,14 @@ router.post('/booking/:bookingId', createClaim);
 // Admin routes must be registered before /:claimId
 router.get('/admin/all', adminGetClaims);
 router.put('/admin/:claimId/status', adminUpdateStatus);
+
+// Insurance claims: Palmtrent review, then the insurer decides and pays.
+// Insurers have no webhook yet; admins record what the insurer reports.
+router.get('/admin/:claimId/package', adminGetClaimPackage);
+router.post('/admin/:claimId/review', adminReviewClaim);
+router.post('/admin/:claimId/insurer/submit', adminSubmitToInsurer);
+router.post('/admin/:claimId/insurer/decision', adminRecordInsurerDecision);
+router.post('/admin/:claimId/insurer/payment', adminRecordInsurerPayment);
 
 router.get('/:claimId', getClaim);
 router.post('/:claimId/documents', uploadDocument);

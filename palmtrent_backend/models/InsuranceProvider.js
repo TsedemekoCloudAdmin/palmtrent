@@ -81,9 +81,30 @@ const insuranceProviderSchema = new mongoose.Schema({
     apiKey: String,
     webhookUrl: String
   },
+  // Where Palmtrent sends approved claim packages. email falls back to
+  // contactInfo.claimsEmail; 'api' uses insurerClaimService.deliverByApi.
+  claimsSubmission: {
+    method: {
+      type: String,
+      enum: ['email', 'api'],
+      default: 'email'
+    },
+    email: String,
+    ccEmails: [String],
+    apiEndpoint: String
+  },
+  // Referral commission on premiums: 8-10% on new policies, 5% on renewals
   commissionRate: {
     type: Number,
-    default: 0.15
+    min: 0,
+    max: 1,
+    default: 0.10
+  },
+  renewalCommissionRate: {
+    type: Number,
+    min: 0,
+    max: 1,
+    default: 0.05
   },
   priority: {
     type: Number,
