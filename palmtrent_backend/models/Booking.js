@@ -396,8 +396,9 @@ const bookingSchema = new mongoose.Schema({
     type: Date
   },
 
-  // Cash-job commission remittance. For cash bookings the transporter must remit
-  // Palmtrent's commission before the job is assigned to them.
+  // Cash-job commission remittance. The transporter collects the fare in cash and
+  // owes Palmtrent's commission once the job is delivered; past dueAt they are
+  // blocked from new jobs until it is paid (see cashCommissionService).
   commission: {
     required: { type: Boolean, default: false },
     amount: { type: Number, default: 0 },
@@ -406,6 +407,8 @@ const bookingSchema = new mongoose.Schema({
       enum: ['not_required', 'pending', 'paid'],
       default: 'not_required'
     },
+    owedAt: Date,
+    dueAt: Date,
     paidAt: Date,
     paymentReference: String
   },

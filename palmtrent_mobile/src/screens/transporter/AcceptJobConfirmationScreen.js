@@ -38,7 +38,6 @@ const AcceptJobConfirmationScreen = ({ navigation, route }) => {
   }, [job, jobId]);
 
   const [commission, setCommission] = useState(null);
-  const [remitting, setRemitting] = useState(false);
 
   useEffect(() => {
     if (jobData) {
@@ -58,27 +57,8 @@ const AcceptJobConfirmationScreen = ({ navigation, route }) => {
     }
   };
 
-  const commissionRequired = commission?.required && commission?.status !== 'paid';
-
-  const handleRemitCommission = async () => {
-    try {
-      setRemitting(true);
-      const id = jobData?._id || jobData?.id || jobId;
-      const response = await apiService.payBookingCommission(id, 'cash_agent');
-      if (!response.success) throw new Error(response.message || 'Could not start commission payment');
-      navigation.navigate('MobileMoneyPayment', {
-        bookingId: id,
-        paymentReference: response.data?.paymentReference,
-        amount: response.data?.amount,
-        paymentMethod: response.data?.paymentMethod || 'cash_agent',
-        paymentContext: 'commission'
-      });
-    } catch (error) {
-      Alert.alert('Commission payment', error.message || 'Could not start the commission payment.');
-    } finally {
-      setRemitting(false);
-    }
-  };
+  // Cash jobs: the transporter collects the fare and remits the commission after delivery
+  const isCashJob = commission?.required && commission?.status !== 'paid';
 
   const fetchJobDetails = async () => {
     try {
@@ -204,18 +184,6 @@ const AcceptJobConfirmationScreen = ({ navigation, route }) => {
       Alert.alert('Trailer Rental Required', 'Complete approval and payment for the linked trailer rental before accepting this job.');
       return;
     }
-    if (commissionRequired) {
-      Alert.alert(
-        'Commission Required',
-        'Remit Palmtrent\'s commission before accepting this cash job.',
-        [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Remit Commission', onPress: handleRemitCommission }
-        ]
-      );
-      return;
-    }
-
     setAccepting(true);
     try {
       const id = jobData?._id || jobData?.id || jobId;
@@ -502,28 +470,20 @@ const AcceptJobConfirmationScreen = ({ navigation, route }) => {
           </View>
         </View>
 
-        {/* Cash commission requirement */}
-        {commissionRequired && (
+        {/* Cash job: commission is remitted after delivery */}
+        {isCashJob && (
           <View style={styles.section}>
             <View style={styles.commissionCard}>
               <MaterialIcons name="account-balance-wallet" size={22} color="#92400e" />
               <View style={{ flex: 1 }}>
-                <Text style={styles.commissionTitle}>Commission required</Text>
+                <Text style={styles.commissionTitle}>Cash job</Text>
                 <Text style={styles.commissionText}>
-                  This is a cash job. Remit Palmtrent's commission
-                  {commission?.amount ? ` ($${Number(commission.amount).toFixed(2)})` : ''} before it can be assigned to you.
+                  You collect the fare in cash. After delivery, remit Palmtrent's commission
+                  {commission?.amount ? ` (about ${Number(commission.amount).toFixed(2)})` : ''}. Unpaid commission
+                  past the deadline blocks you from new jobs until it is paid.
                 </Text>
               </View>
             </View>
-            <TouchableOpacity
-              style={styles.commissionButton}
-              onPress={handleRemitCommission}
-              disabled={remitting}
-            >
-              {remitting
-                ? <ActivityIndicator size="small" color="white" />
-                : <Text style={styles.commissionButtonText}>Remit Commission</Text>}
-            </TouchableOpacity>
           </View>
         )}
 
@@ -532,7 +492,7 @@ const AcceptJobConfirmationScreen = ({ navigation, route }) => {
           <TouchableOpacity
             style={[
               styles.confirmButton,
-              (!allChecked || accepting || rentalBlocksAcceptance || commissionRequired) && styles.confirmButtonDisabled
+              (!allChecked || accepting || rentalBlocksAcceptance) && styles.confirmButtonDisabled
             ]}
             onPress={handleAcceptJob}
             disabled={!allChecked || accepting || rentalBlocksAcceptance}

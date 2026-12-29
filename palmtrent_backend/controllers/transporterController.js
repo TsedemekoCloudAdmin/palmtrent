@@ -23,6 +23,11 @@ const {
   isPaymentConfirmed
 } = require('../services/flowControlService');
 const { claimBookingForTransporter } = require('../services/jobClaimService');
+const {
+  isCashCollectionBooking,
+  broadcastablePaymentQuery,
+  recordCommissionOwed
+} = require('../services/cashCommissionService');
 
 const ACTIVE_SHIPMENT_STATUSES = ['assigned', 'en_route_pickup', 'picked_up', 'in_transit', 'arrived_delivery'];
 
@@ -298,9 +303,11 @@ exports.getAvailableJobs = async (req, res) => {
 
     const query = {
       status: 'finding_transporter',
-      paymentStatus: { $in: ['confirmed', 'escrowed'] },
       transporter: { $exists: false },
-      ...matchingService.excludeUserOwnedBookingsQuery(req.user._id)
+      $and: [
+        broadcastablePaymentQuery(),
+        ...matchingService.excludeUserOwnedBookingsQuery(req.user._id).$and
+      ]
     };
 
     if (vehicleType) {
@@ -510,22 +517,9 @@ exports.acceptJob = async (req, res) => {
       });
     }
 
-    // Cash jobs: transporter must remit Palmtrent's commission before assignment.
-    const CASH_METHODS = ['cash', 'cash_agent', 'cash_on_pickup', 'cash_on_delivery'];
-    const isCashJob = CASH_METHODS.includes(booking?.payment?.method || booking?.paymentMethod);
-    if (isCashJob) {
-      if (booking.commission?.status !== 'paid') {
-        return res.status(402).json({
-          success: false,
-          code: 'COMMISSION_REQUIRED',
-          message: 'Remit Palmtrent\'s commission before accepting this cash job.',
-          data: {
-            amount: booking.commission?.amount ||
-              Number(booking.pricing?.feeAllocation?.platform?.amount || booking.pricing?.breakdown?.platformFee || 0)
-          }
-        });
-      }
-    } else if (!isPaymentConfirmed(booking)) {
+    // Cash-collection jobs are paid to the driver, and the commission is owed after
+    // delivery; every other job needs its payment confirmed first.
+    if (!isCashCollectionBooking(booking) && !isPaymentConfirmed(booking)) {
       return res.status(400).json({
         success: false,
         message: 'Payment must be confirmed before this job can be accepted'
@@ -1357,6 +1351,24 @@ exports.confirmDelivery = async (req, res) => {
       }
     }
 
+    // Cash jobs: the commission falls due now that the job is delivered
+    if (booking) {
+      try {
+        const owed = await recordCommissionOwed(booking, transporterId);
+        if (owed) {
+          await notificationService.notify(
+            transporterId,
+            'commission_due',
+            'Commission due',
+            `Pay USD ${owed.amount.toFixed(2)} commission for ${booking.bookingReference} by ${owed.dueAt.toLocaleString()} to keep receiving jobs.`,
+            { bookingId: String(booking._id), amount: owed.amount, dueAt: owed.dueAt }
+          );
+        }
+      } catch (commissionError) {
+        console.error('Cash commission recording error:', commissionError);
+      }
+    }
+
     let podDocument = null;
     try {
       if (booking) {
@@ -1402,6 +1414,7 @@ exports.confirmDelivery = async (req, res) => {
       success: true,
       data: {
         status: shipment.status,
+        bookingId: booking?._id,
         podReference: podDocument?.podReference,
         podDocumentReady: Boolean(podDocument?.pdfUrl)
       },

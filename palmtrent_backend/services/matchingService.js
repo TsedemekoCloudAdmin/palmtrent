@@ -8,6 +8,10 @@ const Booking = require('../models/Booking');
 const Shipment = require('../models/Shipment');
 const { assertBookingReadyForMatching, getVehicleComplianceIssues } = require('./flowControlService');
 const { recordAudit } = require('./auditService');
+const {
+  broadcastablePaymentQuery,
+  findTransportersWithOverdueCommission
+} = require('./cashCommissionService');
 
 const ACTIVE_SHIPMENT_STATUSES = [
   'assigned',
@@ -131,6 +135,12 @@ async function findEligibleTransporters(booking) {
         { 'verification.status': { $in: ['approved', 'verified'] } }
       ]
     };
+
+    // Transporters with overdue cash commission get no new jobs until they pay
+    const blockedTransporters = await findTransportersWithOverdueCommission();
+    if (blockedTransporters.length) {
+      transporterQuery._id = { $nin: blockedTransporters };
+    }
 
     // Find all verified transporters
     const transporters = await User.find(transporterQuery)
@@ -462,8 +472,10 @@ async function getAvailableJobsForTransporter(transporterId) {
     // Find bookings in 'finding_transporter' status
     const availableBookings = await Booking.find({
       status: 'finding_transporter',
-      paymentStatus: { $in: ['confirmed', 'escrowed'] },
-      ...excludeUserOwnedBookingsQuery(transporter._id)
+      $and: [
+        broadcastablePaymentQuery(),
+        ...excludeUserOwnedBookingsQuery(transporter._id).$and
+      ]
     })
     .populate('shipper', 'fullName phone rating companyName')
     .sort({ createdAt: -1 })

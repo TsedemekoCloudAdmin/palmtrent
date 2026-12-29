@@ -126,6 +126,12 @@ const pricingConfigSchema = new mongoose.Schema({
     endMonth: { type: Number, default: 1 }          // January
   },
   
+  // Cash on pickup/delivery: hours after delivery the transporter has to remit
+  // the commission before they are blocked from new jobs
+  cashCommission: {
+    graceHours: { type: Number, default: 48, min: 0 }
+  },
+
   // Return load discount (when driver has return load guaranteed)
   returnLoadDiscount: {
     type: Number,

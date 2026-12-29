@@ -81,6 +81,7 @@ export const DeliveryChecklistScreen = ({ navigation, route, onNavigate }) => {
               text: 'OK',
               onPress: () => navigateTo('DeliveryCompleted', {
                 job,
+                bookingId: response.data?.bookingId,
                 shipmentId: currentShipmentId
               })
             }

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -6,10 +6,13 @@ import {
   ScrollView,
   StyleSheet,
   StatusBar,
+  ActivityIndicator,
+  Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import useAuth from '../../hook/useAuth';
+import apiService from '../../services/apiService';
 
 const formatClock = (value) => {
   if (!value) return '—';
@@ -28,6 +31,39 @@ export const DeliveryCompletedScreen = ({ navigation, route, onNavigate }) => {
   const pickupTime = formatClock(job?.timeline?.pickedUpAt || job?.schedule?.actualPickupTime);
   const deliveryTime = formatClock(job?.timeline?.deliveredAt || job?.schedule?.actualDeliveryTime);
   const distanceKm = job?.route?.distance;
+  const bookingId = route.params?.bookingId || job?.booking?._id || job?.booking || job?.bookingId || job?._id;
+
+  // Cash jobs: the commission is owed now that the job is delivered
+  const [commission, setCommission] = useState(null);
+  const [remitting, setRemitting] = useState(false);
+
+  useEffect(() => {
+    if (!bookingId) return;
+    apiService.getBookingCommission(bookingId)
+      .then(response => setCommission(response.data || null))
+      .catch(() => {});
+  }, [bookingId]);
+
+  const commissionDue = commission?.required && commission?.status !== 'paid';
+
+  const handleRemitCommission = async () => {
+    try {
+      setRemitting(true);
+      const response = await apiService.payBookingCommission(bookingId, 'cash_agent');
+      if (!response.success) throw new Error(response.message || 'Could not start commission payment');
+      navigation.navigate('MobileMoneyPayment', {
+        bookingId,
+        paymentReference: response.data?.paymentReference,
+        amount: response.data?.amount,
+        paymentMethod: response.data?.paymentMethod || 'cash_agent',
+        paymentContext: 'commission'
+      });
+    } catch (error) {
+      Alert.alert('Commission payment', error.message || 'Could not start the commission payment.');
+    } finally {
+      setRemitting(false);
+    }
+  };
 
   const navigateTo = (screen, params = {}) => {
     if (onNavigate && typeof onNavigate === 'function') {
@@ -109,6 +145,26 @@ export const DeliveryCompletedScreen = ({ navigation, route, onNavigate }) => {
               )}
             </View>
           </View>
+
+          {commissionDue && (
+            <View style={styles.commissionCard}>
+              <View style={styles.commissionHeader}>
+                <MaterialIcons name="account-balance-wallet" size={22} color="#92400e" />
+                <Text style={styles.commissionTitle}>Commission due</Text>
+              </View>
+              <Text style={styles.commissionText}>
+                You collected this fare in cash. Remit Palmtrent's commission
+                {commission?.amount ? ` of ${Number(commission.amount).toFixed(2)}` : ''}
+                {commission?.dueAt ? ` by ${new Date(commission.dueAt).toLocaleString()}` : ''}.
+                Until it is paid after that, you cannot accept new jobs.
+              </Text>
+              <TouchableOpacity style={styles.commissionButton} onPress={handleRemitCommission} disabled={remitting}>
+                {remitting
+                  ? <ActivityIndicator size="small" color="white" />
+                  : <Text style={styles.commissionButtonText}>Pay Commission</Text>}
+              </TouchableOpacity>
+            </View>
+          )}
 
           <View style={styles.actionsContainer}>
             <TouchableOpacity
@@ -242,6 +298,28 @@ const styles = StyleSheet.create({
     marginBottom: 32,
     maxWidth: 300,
   },
+  commissionCard: {
+    width: '100%',
+    maxWidth: 400,
+    backgroundColor: '#fffbeb',
+    borderWidth: 1,
+    borderColor: '#fde68a',
+    borderRadius: 12,
+    padding: 16,
+    marginBottom: 24,
+    gap: 10,
+  },
+  commissionHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  commissionTitle: { fontSize: 16, fontWeight: '700', color: '#92400e' },
+  commissionText: { fontSize: 13, color: '#92400e', lineHeight: 19 },
+  commissionButton: {
+    backgroundColor: '#F37021',
+    paddingVertical: 14,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  commissionButtonText: { color: 'white', fontSize: 15, fontWeight: '700' },
   summaryCard: {
     width: '100%',
     maxWidth: 400,

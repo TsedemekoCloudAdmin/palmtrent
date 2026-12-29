@@ -208,6 +208,13 @@ async function assertTransporterEligible(transporterId) {
   const transporter = await require('../models/User').findById(transporterId);
   const issues = getUserVerificationIssues(transporter, 'transporter');
   issues.push(...await getSubscriptionEligibilityIssues(transporterId, 'transporter'));
+
+  // Unpaid cash commission past its grace period blocks new jobs until it is paid
+  const overdue = await require('./cashCommissionService').getOverdueCommissions(transporterId);
+  if (overdue.length) {
+    const owed = overdue.reduce((sum, booking) => sum + Number(booking.commission?.amount || 0), 0);
+    issues.push(`USD ${owed.toFixed(2)} commission is overdue on ${overdue.map(b => b.bookingReference).join(', ')}; pay it to accept new jobs`);
+  }
   if (issues.length) throw createEligibilityError(`Transporter is not eligible: ${issues.join('; ')}`);
   return transporter;
 }
@@ -237,7 +244,8 @@ async function assertDriverAssignable(driverId, ownerId) {
 }
 
 async function assertBookingReadyForMatching(booking) {
-  if (!isPaymentConfirmed(booking)) {
+  const isCashCollection = require('./cashCommissionService').isCashCollectionBooking(booking);
+  if (!isPaymentConfirmed(booking) && !isCashCollection) {
     throw new Error('Payment must be confirmed before matching or broadcasting');
   }
   if (!['payment_confirmed', 'pending', 'finding_transporter'].includes(booking.status)) {

@@ -1,6 +1,11 @@
 const { randomUUID } = require('crypto');
 const pricingService = require('../services/pricingService');
-const monetizationService = require('../services/monetizationService');
+const {
+  CASH_COLLECTION_METHODS,
+  isCashCollectionBooking,
+  commissionDueFor,
+  broadcastCashBooking
+} = require('../services/cashCommissionService');
 const distanceService = require('../services/distanceService');
 const PricingConfig = require('../models/PricingConfig');
 const Booking = require('../models/Booking');
@@ -108,26 +113,6 @@ exports.getBookingById = async (req, res) => {
   }
 };
 
-// Cash payment methods where the customer pays the transporter directly and the
-// platform commission must be remitted by the transporter before job assignment.
-const CASH_METHODS = ['cash', 'cash_agent', 'cash_on_pickup', 'cash_on_delivery'];
-
-const isCashBooking = (booking) => CASH_METHODS.includes(booking?.payment?.method || booking?.paymentMethod);
-
-const commissionAmountFor = (booking) => Number(
-  booking?.pricing?.feeAllocation?.platform?.amount ||
-  booking?.pricing?.breakdown?.platformFee ||
-  booking?.pricing?.totals?.platformTotal ||
-  booking?.pricing?.breakdown?.transporterCommission ||
-  0
-);
-
-// Commission a specific transporter owes, after their plan's commission discount.
-const commissionDueFor = async (booking, transporterId) => {
-  const rate = await monetizationService.getSubscriptionCommissionDiscount(transporterId);
-  const discount = monetizationService.commissionDiscountAmount(booking, rate);
-  return Math.max(0, Math.round((commissionAmountFor(booking) - discount) * 100) / 100);
-};
 
 // Business documents (Purchase Order, Delivery Note, Goods Received Voucher, etc.)
 // attached to a booking for compliance and audit purposes.
@@ -142,11 +127,11 @@ const userOwnsBooking = (booking, user) => {
     user.userType === 'admin';
 };
 
-// Commission remittance for cash jobs. A transporter calls this to remit
-// Palmtrent's commission before accepting a cash booking. Creates a dedicated
-// commission Payment (separate from the customer's cash payment) and marks the
-// booking's commission as pending. When that payment is confirmed the commission
-// flips to 'paid' (see paymentService.finalizeConfirmedCommissionPayment).
+// Commission remittance for cash jobs. The transporter collects the fare in cash
+// and remits Palmtrent's commission once the job is done (see
+// cashCommissionService). Creates a dedicated commission Payment; when it is
+// confirmed the commission flips to 'paid' and any job block lifts
+// (see paymentService.finalizeConfirmedCommissionPayment).
 exports.payBookingCommission = async (req, res) => {
   try {
     const Payment = require('../models/Payment');
@@ -160,14 +145,17 @@ exports.payBookingCommission = async (req, res) => {
     if (!booking) {
       return res.status(404).json({ success: false, message: 'Booking not found' });
     }
-    if (!isCashBooking(booking)) {
+    if (!isCashCollectionBooking(booking)) {
       return res.status(400).json({ success: false, message: 'Commission remittance only applies to cash bookings.' });
+    }
+    if (booking.transporter && String(booking.transporter) !== String(req.user._id || req.user.id)) {
+      return res.status(403).json({ success: false, message: 'Only the assigned transporter remits commission for this job.' });
     }
     if (booking.commission?.status === 'paid') {
       return res.status(400).json({ success: false, message: 'Commission has already been paid for this booking.' });
     }
 
-    const amount = await commissionDueFor(booking, req.user._id || req.user.id);
+    const amount = booking.commission?.amount || await commissionDueFor(booking, req.user._id || req.user.id);
     if (!(amount > 0)) {
       return res.status(400).json({ success: false, message: 'Commission amount could not be determined for this booking.' });
     }
@@ -176,13 +164,14 @@ exports.payBookingCommission = async (req, res) => {
       booking: booking._id,
       amount,
       currency: booking.pricing?.currency || 'USD',
-      method: CASH_METHODS.includes(paymentMethod) ? paymentMethod : 'cash_agent',
+      method: ['cash_agent', ...CASH_COLLECTION_METHODS].includes(paymentMethod) ? paymentMethod : 'cash_agent',
       status: 'pending',
       customer: { phone: req.user.phone, email: req.user.email },
       metadata: { purpose: 'commission', transporter: String(req.user.id || req.user._id) }
     });
 
     booking.commission = {
+      ...(booking.commission?.toObject ? booking.commission.toObject() : booking.commission || {}),
       required: true,
       amount,
       status: 'pending',
@@ -192,7 +181,7 @@ exports.payBookingCommission = async (req, res) => {
 
     res.status(201).json({
       success: true,
-      message: 'Commission payment created. Complete it to have the job confirmed.',
+      message: 'Commission payment created. Complete it to clear what you owe.',
       data: {
         paymentReference: payment.paymentReference,
         amount,
@@ -213,13 +202,14 @@ exports.getBookingCommission = async (req, res) => {
     if (!booking) {
       return res.status(404).json({ success: false, message: 'Booking not found' });
     }
-    const required = isCashBooking(booking);
+    const required = isCashCollectionBooking(booking);
     res.json({
       success: true,
       data: {
         required,
         amount: booking.commission?.amount || await commissionDueFor(booking, req.user._id || req.user.id),
         status: booking.commission?.status || (required ? 'pending' : 'not_required'),
+        dueAt: booking.commission?.dueAt || null,
         paymentReference: booking.commission?.paymentReference || null
       }
     });
@@ -809,6 +799,13 @@ exports.createBookingWithPayment = async (req, res) => {
       }
     }
 
+    // Cash on pickup/delivery has nothing to wait for: go straight to transporters
+    try {
+      await broadcastCashBooking(booking);
+    } catch (broadcastError) {
+      console.error('Cash booking broadcast error:', broadcastError);
+    }
+
     const response = {
       success: true,
       message: 'Booking created successfully',
@@ -1145,7 +1142,7 @@ exports.updatePricingConfig = async (req, res) => {
       });
     }
     
-    const updates = req.body;
+    const { _id, __v, createdAt, updatedAt, configName, active, ...updates } = req.body;
     updates.lastUpdated = new Date();
     updates.updatedBy = req.user.id;
     
@@ -1181,16 +1178,8 @@ exports.updatePricingConfig = async (req, res) => {
 // Get current pricing configuration (for admin dashboard)
 exports.getPricingConfig = async (req, res) => {
   try {
-    const PricingConfig = require('../models/PricingConfig');
-    
-    const config = await PricingConfig.findOne({ active: true });
-    
-    if (!config) {
-      return res.status(404).json({
-        success: false,
-        message: 'No active pricing configuration found'
-      });
-    }
+    // Creates the default configuration on first use, as pricing does
+    const config = await pricingService.getActivePricingConfig();
     
     res.status(200).json({
       success: true,
