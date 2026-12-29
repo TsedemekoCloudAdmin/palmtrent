@@ -212,22 +212,8 @@ const CreateBookingScreen = ({ onNavigate, bookingData = {}, updateBookingData }
       }
     } catch (error) {
       console.error('Failed to calculate pricing:', error);
-      // Fallback pricing
-      setCalculatedPricing({
-        breakdown: {
-          baseTransportFee: 400,
-          platformFee: 48,
-          platformFeeRate: 0.12,
-          insurance: formData.insurance ? 45 : 0,
-          insuranceRate: 0.0045,
-          specialCargoFee: 0,
-          crossBorderFees: { total: 0 }
-        },
-        totals: {
-          subtotal: formData.insurance ? 493 : 448,
-          total: formData.insurance ? 493 : 448
-        }
-      });
+      // No made-up estimate: the price always comes from the platform's rates
+      setCalculatedPricing(null);
     }
   };
 

@@ -781,6 +781,13 @@ export const adminAPI = {
 
   getPreferences: () => apiFetch('/admin/preferences'),
 
+  getPricingConfig: () => apiFetch('/bookings/pricing-config'),
+
+  updatePricingConfig: (data) => apiFetch('/bookings/update-pricing-config', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  }),
+
   updatePreferences: (data) => apiFetch('/admin/preferences', {
     method: 'PUT',
     body: JSON.stringify(data),

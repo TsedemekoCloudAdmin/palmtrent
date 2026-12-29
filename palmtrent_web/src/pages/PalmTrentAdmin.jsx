@@ -4702,6 +4702,167 @@ const SupportView = () => {
 };
 
 // ============ Settings View ============
+// Pricing inputs not covered by Monetization > Commission Rules. Rates are stored
+// as fractions and shown as percentages.
+const PRICING_SECTIONS = [
+  {
+    title: 'Fares',
+    note: 'Base transport fee per km by vehicle class, and the minimum fare for any trip.',
+    fields: [
+      ['baseRates.bakkie', 'Bakkie (USD/km)', 'usd'],
+      ['baseRates.3ton', '3 ton (USD/km)', 'usd'],
+      ['baseRates.7ton', '7 ton (USD/km)', 'usd'],
+      ['baseRates.10ton', '10 ton (USD/km)', 'usd'],
+      ['baseRates.20ton', '20 ton (USD/km)', 'usd'],
+      ['baseRates.truck_tractor', 'Truck tractor (USD/km)', 'usd'],
+      ['minimumTransportFee', 'Minimum fare (USD)', 'usd']
+    ]
+  },
+  {
+    title: 'Credit terms',
+    note: 'Added on top of the platform fee for invoice (corporate) bookings.',
+    fields: [
+      ['platformFees.corporateNet30.surcharge', 'Net 30 surcharge (%)', 'percent'],
+      ['platformFees.corporateNet60.surcharge', 'Net 60 surcharge (%)', 'percent'],
+      ['platformFees.corporateNet90.surcharge', 'Net 90 surcharge (%)', 'percent']
+    ]
+  },
+  {
+    title: 'Cash jobs',
+    note: 'After a cash job is delivered, the transporter has this long to remit the commission before they are blocked from new jobs.',
+    fields: [['cashCommission.graceHours', 'Commission grace period (hours)', 'number']]
+  },
+  {
+    title: 'Insurance',
+    fields: [
+      ['insurance.baseRate', 'Cargo insurance rate (% of value)', 'percent'],
+      ['insurance.crossBorderRate', 'Cross-border insurance rate (%)', 'percent'],
+      ['insurance.minimumPremium', 'Minimum premium (USD)', 'usd']
+    ]
+  },
+  {
+    title: 'Cross-border',
+    fields: [
+      ['crossBorder.baseSurcharge', 'Border surcharge (USD)', 'usd'],
+      ['crossBorder.documentationFee', 'Documentation fee (USD)', 'usd'],
+      ['crossBorder.insurancePremium', 'Yellow Card premium (USD)', 'usd'],
+      ['crossBorder.platformFeeIncrease', 'Extra platform fee (%)', 'percent']
+    ]
+  },
+  {
+    title: 'Adjustments',
+    fields: [
+      ['fuelSurcharge.rate', 'Fuel surcharge (%)', 'percent'],
+      ['urgency.sameDay', 'Same-day premium (%)', 'percent'],
+      ['urgency.nextDay', 'Next-day premium (%)', 'percent'],
+      ['urgency.express', 'Express premium (%)', 'percent'],
+      ['volumeDiscounts.threeToFour', '3-4 vehicles discount (%)', 'percent'],
+      ['volumeDiscounts.fiveToNine', '5-9 vehicles discount (%)', 'percent'],
+      ['volumeDiscounts.tenPlus', '10+ vehicles discount (%)', 'percent'],
+      ['returnLoadDiscount', 'Return load discount (%)', 'percent']
+    ]
+  }
+];
+
+const getPath = (object, path) => path.split('.').reduce((value, key) => value?.[key], object);
+
+const setPath = (object, path, value) => {
+  const keys = path.split('.');
+  const copy = { ...object };
+  let cursor = copy;
+  keys.slice(0, -1).forEach(key => {
+    cursor[key] = { ...(cursor[key] || {}) };
+    cursor = cursor[key];
+  });
+  cursor[keys[keys.length - 1]] = value;
+  return copy;
+};
+
+const PricingSettings = () => {
+  const [config, setConfig] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState('');
+
+  const loadConfig = useCallback(async () => {
+    try {
+      const response = await adminAPI.getPricingConfig();
+      setConfig(response.data || {});
+    } catch (error) {
+      setMessage(error.message || 'Unable to load pricing settings');
+    }
+  }, []);
+
+  useEffect(() => { loadConfig(); }, [loadConfig]);
+
+  const displayValue = (path, kind) => {
+    const value = getPath(config, path);
+    if (value === undefined || value === null || value === '') return '';
+    return kind === 'percent' ? Math.round(Number(value) * 10000) / 100 : value;
+  };
+
+  const updateField = (path, kind, raw) => {
+    const number = raw === '' ? '' : Number(raw);
+    const stored = kind === 'percent' && number !== '' ? number / 100 : number;
+    setConfig(current => setPath(current, path, stored));
+  };
+
+  const save = async () => {
+    try {
+      setSaving(true);
+      setMessage('');
+      // Whole top-level sections are sent so the server keeps sibling values
+      const sections = [...new Set(PRICING_SECTIONS.flatMap(section => section.fields.map(([path]) => path.split('.')[0])))];
+      const payload = Object.fromEntries(sections.map(key => [key, config[key]]));
+      const response = await adminAPI.updatePricingConfig(payload);
+      setConfig(response.data || config);
+      setMessage(response.message || 'Pricing settings saved');
+    } catch (error) {
+      setMessage(error.message || 'Unable to save pricing settings');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (!config) {
+    return <div className="settings-section"><p>{message || 'Loading pricing settings...'}</p></div>;
+  }
+
+  return (
+    <>
+      <div className="settings-section">
+        <p>
+          Platform fees per payment method and the transporter commission are set in
+          Monetization &gt; Commission Rules. Changes here apply to new quotes and bookings.
+        </p>
+        {message && <p>{message}</p>}
+      </div>
+      {PRICING_SECTIONS.map(section => (
+        <div className="settings-section" key={section.title}>
+          <h3>{section.title}</h3>
+          {section.note && <p>{section.note}</p>}
+          <div className="settings-grid">
+            {section.fields.map(([path, label, kind]) => (
+              <div className="setting-item" key={path}>
+                <label>{label}</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={displayValue(path, kind)}
+                  onChange={event => updateField(path, kind, event.target.value)}
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+      <button className="btn-primary" onClick={save} disabled={saving}>
+        {saving ? 'Saving...' : 'Save Pricing'}
+      </button>
+    </>
+  );
+};
+
 const SettingsView = () => {
   const [activeSettingsTab, setActiveSettingsTab] = useState('preferences');
   const [integrations, setIntegrations] = useState([]);
@@ -4750,16 +4911,6 @@ const SettingsView = () => {
     } catch (error) {
       setIntegrationMessage(error.message || 'Unable to load admin preferences');
     }
-  };
-
-  const updatePlatformPreference = (field, value) => {
-    setPreferences(current => ({
-      ...current,
-      platformSettings: {
-        ...current.platformSettings,
-        [field]: value
-      }
-    }));
   };
 
   const updateNotificationPreference = (field, value) => {
@@ -4953,6 +5104,7 @@ const SettingsView = () => {
           <div className="settings-tabs">
             {[
               { id: 'preferences', label: 'Preferences' },
+              { id: 'pricing', label: 'Pricing' },
               { id: 'setup', label: 'Production Setup' },
               { id: 'integrations', label: 'Integration Keys' }
             ].map(tab => (
@@ -4968,40 +5120,6 @@ const SettingsView = () => {
 
           {activeSettingsTab === 'preferences' && (
             <>
-          <div className="settings-section">
-            <h3>Platform Settings</h3>
-            <div className="settings-grid">
-              <div className="setting-item">
-                <label>Platform Commission (%)</label>
-                <input
-                  type="number"
-                  min="0"
-                  max="100"
-                  value={preferences.platformSettings.platformCommissionRate}
-                  onChange={event => updatePlatformPreference('platformCommissionRate', event.target.value)}
-                />
-              </div>
-              <div className="setting-item">
-                <label>Minimum Booking Amount ($)</label>
-                <input
-                  type="number"
-                  min="0"
-                  value={preferences.platformSettings.minimumBookingAmount}
-                  onChange={event => updatePlatformPreference('minimumBookingAmount', event.target.value)}
-                />
-              </div>
-              <div className="setting-item">
-                <label>Auto-cancel Timeout (hours)</label>
-                <input
-                  type="number"
-                  min="1"
-                  value={preferences.platformSettings.autoCancelTimeoutHours}
-                  onChange={event => updatePlatformPreference('autoCancelTimeoutHours', event.target.value)}
-                />
-              </div>
-            </div>
-          </div>
-
           <div className="settings-section">
             <h3>Notifications</h3>
             <div className="settings-toggle-list">
@@ -5037,6 +5155,8 @@ const SettingsView = () => {
           </button>
             </>
           )}
+
+          {activeSettingsTab === 'pricing' && <PricingSettings />}
 
           {activeSettingsTab === 'setup' && (
           <div className="settings-section">

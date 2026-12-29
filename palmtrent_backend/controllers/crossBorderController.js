@@ -3,6 +3,28 @@ const Booking = require('../models/Booking');
 const { recordAudit } = require('../services/auditService');
 const { assertCorporateCanBook, reserveCorporateCredit } = require('../services/flowControlService');
 const monetizationService = require('../services/monetizationService');
+const pricingService = require('../services/pricingService');
+const distanceService = require('../services/distanceService');
+
+const locationAddress = (location) => location?.address || (typeof location === 'string' ? location : '');
+
+// Base fare from the platform's per-km rates: road distance when both ends are
+// known, otherwise the destination's approximate distance from Zimbabwe.
+async function calculateBaseFare({ destination, pickupLocation, deliveryLocation, vehicleType }) {
+  let distance = Number(destination.distanceFromOrigin?.value || 0);
+  const pickup = locationAddress(pickupLocation);
+  const delivery = locationAddress(deliveryLocation);
+  if (pickup && delivery) {
+    try {
+      const route = await distanceService.calculateDistance({ address: pickup }, { address: delivery });
+      if (route?.distance) distance = route.distance;
+    } catch (error) {
+      console.error('Cross-border distance lookup failed:', error.message);
+    }
+  }
+  const config = await pricingService.getActivePricingConfig();
+  return Math.round(pricingService.calculateBaseTransportFee({ route: { distance }, vehicleType }, config));
+}
 
 function generateBookingReference() {
   const timestamp = Date.now().toString(36);
@@ -155,9 +177,9 @@ exports.calculatePrice = async (req, res) => {
   try {
     const {
       countryCode,
-      basePrice,
-      cargoWeight,
-      cargoType,
+      pickupLocation,
+      deliveryLocation,
+      vehicleType,
       insuranceRequired
     } = req.body;
 
@@ -174,7 +196,7 @@ exports.calculatePrice = async (req, res) => {
     }
 
     const pricing = destination.pricing;
-    const base = basePrice || 800; // Default base price
+    const base = await calculateBaseFare({ destination, pickupLocation, deliveryLocation, vehicleType });
 
     // Calculate pricing breakdown
     const priceBreakdown = {
@@ -313,7 +335,7 @@ exports.createCrossBorderBooking = async (req, res) => {
 
     // Calculate pricing
     const pricing = destination.pricing;
-    const basePrice = 800; // This would typically come from route calculation
+    const basePrice = await calculateBaseFare({ destination, pickupLocation, deliveryLocation, vehicleType });
 
     const priceBreakdown = {
       baseTransport: basePrice,
