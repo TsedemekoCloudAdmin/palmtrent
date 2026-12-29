@@ -436,6 +436,14 @@ exports.addVehicleDocument = async (req, res) => {
     if (!docType || !url) {
       return res.status(400).json({ success: false, message: 'Document type and file URL are required.' });
     }
+    // Without an expiry date the compliance checks and expiry alerts never fire
+    const expiry = expiryDate ? new Date(expiryDate) : null;
+    if (!expiry || Number.isNaN(expiry.getTime())) {
+      return res.status(400).json({ success: false, message: 'A valid document expiry date is required.' });
+    }
+    if (expiry <= new Date()) {
+      return res.status(400).json({ success: false, message: 'This document has already expired. Upload a current one.' });
+    }
 
     const vehicle = await Vehicle.findById(req.params.id);
     if (!vehicle) {
@@ -446,7 +454,6 @@ exports.addVehicleDocument = async (req, res) => {
     }
 
     vehicle.documents = vehicle.documents || {};
-    const expiry = expiryDate ? new Date(expiryDate) : undefined;
 
     if (docType === 'license') {
       vehicle.documents.license = { number, expiryDate: expiry, document: url };

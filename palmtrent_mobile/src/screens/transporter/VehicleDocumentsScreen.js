@@ -8,8 +8,12 @@ import {
   StatusBar,
   Alert,
   ActivityIndicator,
-  Linking
+  Linking,
+  Modal,
+  TextInput,
+  Platform
 } from 'react-native';
+import DateTimePicker from '@react-native-community/datetimepicker';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import * as ImagePicker from 'expo-image-picker';
@@ -26,6 +30,11 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
   const [vehicle, setVehicle] = useState(null);
   const [loading, setLoading] = useState(true);
   const [uploadingType, setUploadingType] = useState(null);
+  // Number and expiry are captured before the photo so expired documents block the vehicle
+  const [pendingDoc, setPendingDoc] = useState(null);
+  const [docNumber, setDocNumber] = useState('');
+  const [expiryDate, setExpiryDate] = useState(null);
+  const [showDatePicker, setShowDatePicker] = useState(false);
 
   const loadVehicle = useCallback(async () => {
     if (!vehicleId) { setLoading(false); return; }
@@ -50,7 +59,7 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
     return null;
   };
 
-  const pickAndUpload = async (docType, fromCamera) => {
+  const pickAndUpload = async (docType, fromCamera, details) => {
     try {
       const perm = fromCamera
         ? await ImagePicker.requestCameraPermissionsAsync()
@@ -71,7 +80,12 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
       const url = uploadRes.data?.url || uploadRes.data?.path;
       if (!url) throw new Error('Upload did not return a file URL.');
 
-      await apiService.addVehicleDocument(vehicleId, { docType: docType.id, url });
+      await apiService.addVehicleDocument(vehicleId, {
+        docType: docType.id,
+        url,
+        number: details.number || undefined,
+        expiryDate: details.expiryDate.toISOString()
+      });
       await loadVehicle();
       Alert.alert('Uploaded', `${docType.label} attached. Your vehicle will be reviewed for verification.`);
     } catch (error) {
@@ -82,12 +96,25 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
   };
 
   const chooseSource = (docType) => {
-    Alert.alert(docType.label, 'Add this document', [
-      { text: 'Take Photo', onPress: () => pickAndUpload(docType, true) },
-      { text: 'Choose from Gallery', onPress: () => pickAndUpload(docType, false) },
-      { text: 'Cancel', style: 'cancel' }
-    ]);
+    setDocNumber('');
+    setExpiryDate(null);
+    setShowDatePicker(false);
+    setPendingDoc(docType);
   };
+
+  const uploadPending = (fromCamera) => {
+    const docType = pendingDoc;
+    const details = { number: docNumber.trim(), expiryDate };
+    setPendingDoc(null);
+    pickAndUpload(docType, fromCamera, details);
+  };
+
+  const onExpiryChange = (event, date) => {
+    if (Platform.OS === 'android') setShowDatePicker(false);
+    if (event?.type !== 'dismissed' && date) setExpiryDate(date);
+  };
+
+  const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
 
   const renderExisting = (docType) => {
     const existing = existingDoc(docType.id);
@@ -164,6 +191,54 @@ const VehicleDocumentsScreen = ({ navigation, route }) => {
           </View>
         )}
       </ScrollView>
+
+      <Modal visible={Boolean(pendingDoc)} transparent animationType="slide" onRequestClose={() => setPendingDoc(null)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.cardTitle}>{pendingDoc?.label}</Text>
+            <Text style={styles.cardHint}>Enter the details printed on the document.</Text>
+
+            <Text style={styles.fieldLabel}>Document number</Text>
+            <TextInput
+              style={styles.input}
+              value={docNumber}
+              onChangeText={setDocNumber}
+              placeholder="e.g. AB123456"
+              autoCapitalize="characters"
+            />
+
+            <Text style={styles.fieldLabel}>Expiry date *</Text>
+            <TouchableOpacity style={styles.input} onPress={() => setShowDatePicker(true)}>
+              <Text style={expiryDate ? styles.inputText : styles.placeholderText}>
+                {expiryDate ? expiryDate.toLocaleDateString() : 'Select expiry date'}
+              </Text>
+            </TouchableOpacity>
+            {showDatePicker && (
+              <DateTimePicker
+                value={expiryDate || tomorrow}
+                mode="date"
+                minimumDate={tomorrow}
+                display={Platform.OS === 'ios' ? 'spinner' : 'default'}
+                onChange={onExpiryChange}
+              />
+            )}
+
+            <View style={styles.modalActions}>
+              <TouchableOpacity style={[styles.uploadButton, styles.modalAction, !expiryDate && styles.disabled]} disabled={!expiryDate} onPress={() => uploadPending(true)}>
+                <MaterialIcons name="photo-camera" size={18} color="#0C2D48" />
+                <Text style={styles.uploadButtonText}>Take Photo</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={[styles.uploadButton, styles.modalAction, !expiryDate && styles.disabled]} disabled={!expiryDate} onPress={() => uploadPending(false)}>
+                <MaterialIcons name="photo-library" size={18} color="#0C2D48" />
+                <Text style={styles.uploadButtonText}>Gallery</Text>
+              </TouchableOpacity>
+            </View>
+            <TouchableOpacity onPress={() => setPendingDoc(null)}>
+              <Text style={styles.cancelText}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 };
@@ -217,6 +292,16 @@ const styles = StyleSheet.create({
   uploadButtonText: { color: '#0C2D48', fontWeight: '600', fontSize: 14 },
   loadingRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 12 },
   loadingText: { color: '#6b7280', fontSize: 13 },
+  modalBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.4)', justifyContent: 'flex-end' },
+  modalCard: { backgroundColor: 'white', borderTopLeftRadius: 16, borderTopRightRadius: 16, padding: 20, gap: 10 },
+  fieldLabel: { fontSize: 13, fontWeight: '600', color: '#374151', marginTop: 4 },
+  input: { borderWidth: 1, borderColor: '#d1d5db', borderRadius: 8, paddingHorizontal: 12, paddingVertical: 12, fontSize: 14, color: '#111827' },
+  inputText: { fontSize: 14, color: '#111827' },
+  placeholderText: { fontSize: 14, color: '#9ca3af' },
+  modalActions: { flexDirection: 'row', gap: 12, marginTop: 8 },
+  modalAction: { flex: 1 },
+  disabled: { opacity: 0.4 },
+  cancelText: { textAlign: 'center', color: '#6b7280', paddingVertical: 8, fontSize: 14 },
 });
 
 export default VehicleDocumentsScreen;

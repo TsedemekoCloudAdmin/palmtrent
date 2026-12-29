@@ -561,7 +561,8 @@ const bookingSchema = new mongoose.Schema({
       }
     },
     documents: [{
-      type: String,
+      // Wrapped so Mongoose reads this as a field, not as an array of strings
+      type: { type: String },
       name: String,
       url: String,
       status: {
@@ -569,6 +570,7 @@ const bookingSchema = new mongoose.Schema({
         enum: ['pending', 'uploaded', 'verified', 'rejected'],
         default: 'pending'
       },
+      notes: String,
       uploadedAt: Date,
       verifiedAt: Date
     }],
