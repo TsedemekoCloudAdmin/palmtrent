@@ -1,149 +1,78 @@
-# Palmtrent Implementation Plan
-## Critical Gaps + WhatsApp Business Integration
+# Palmtrent Implementation Status
 
----
+Last reviewed 2026-12-29 against the requirement documents in `palmtrent_mobile/*.pdf`.
+The original Phase 1/2 plan (history, verification, vehicle photos, disputes, corporate
+API, WhatsApp service) is built; this file now tracks what is left.
 
-## PHASE 1: CRITICAL MOBILE APP GAPS (Priority: HIGH)
+## Done in the 2026-12-29 review
 
-### 1.1 History Screen Implementation
-**Current Status:** 10% - Skeleton only
-**Files to modify:**
-- `palmtrent_mobile/src/screens/shipper/HistoryScreen.js`
+- Maps moved from Mapbox to Google Maps Platform (server key + WebView browser key).
+- Pricing: credit-term surcharges (Net 30/60/90), transporter joining fees, plan
+  commission discounts applied at assignment and on cash-job remittance.
+- Security: server-side booking pricing, payment confirmation only from the gateway,
+  locked-down `updateBooking`, server-priced insurance policies, corporate invoices
+  settled by Palmtrent admins only, SOS context limited to booking parties.
+- Reliability: atomic job acceptance, overdue payment expiry job, dispute desk wired to
+  the claims that the app files, split rulings release the transporter's share.
+- WhatsApp: track list replies, real earnings, template fallback outside the 24h window.
+- Cross-border document storage fixed; vehicle documents require an expiry date.
 
-**Implementation:**
-- Fetch booking history from `/api/v1/bookings/my-bookings`
-- Display completed, cancelled, and in-progress bookings
-- Filter by date range, status
-- Tap to view booking details
-- Pull-to-refresh functionality
+## Operator setup still required
 
-### 1.2 Transporter Verification Screen
-**Current Status:** 10% - No verification workflow
-**Files to modify:**
-- `palmtrent_mobile/src/screens/TransporterVerificationScreen.js`
+- Real Google Maps browser key in `palmtrent_mobile/app.json` (`googleMapsApiKey` is a
+  placeholder) and `GOOGLE_MAPS_API_KEY` on the server.
+- Register the WhatsApp templates listed in `palmtrent_backend/.env.example`.
+- `technology stack.pdf` is a copy of `disputes.pdf`; the real stack document is missing.
 
-**Implementation:**
-- Multi-step verification form
-- Document upload (ID, license, vehicle registration)
-- Photo capture for selfie verification
-- Progress indicator
-- Backend submission to `/api/v1/transporter/verify`
+## Needs a product decision
 
-### 1.3 Vehicle Photos Upload
-**Current Status:** 0% - No implementation
-**Files to modify:**
-- `palmtrent_mobile/src/screens/transporter/AddVehicleScreen.js`
-- `palmtrent_backend/controllers/vehicleController.js`
+- Cash jobs: commission before accepting (current) or before completing delivery (doc)?
+  Should `cash_agent` (shipper pays Palmtrent) require transporter remittance at all?
+- Transporters pay a 15% commission on top of the shipper's platform fee; the
+  how-it-works doc implies only the shipper fee.
+- Which rates are the source of truth where model defaults, seeds and docs disagree
+  (digital 12% vs 8.5%, agent 12% vs 9%, cross-border +2%, documentation fee $25-35 vs $20-30).
+- Yellow Card: charged per booking to the shipper (current) or bought monthly by the transporter?
+- Claims: decided by Palmtrent admins (current) or forwarded to the insurer?
+- Disputes: mediation/arbitration in-app or offline; $50 appeal fee; 7-day appeal window.
 
-**Implementation:**
-- Multiple photo upload (front, back, sides, interior)
-- Image compression before upload
-- Progress indicator
-- Photo preview and reorder
-- Backend image storage integration
+## Known gaps (not yet built)
 
-### 1.4 Disputes Submission
-**Current Status:** 50% - UI exists, no API connection
-**Files to modify:**
-- `palmtrent_mobile/src/screens/shipper/DisputeScreen.js`
-- `palmtrent_backend/controllers/claimsController.js`
+Cross-border
+- Mobile cross-border bookings post to `/bookings/create-with-payment` with only
+  `isCrossBorder`; destination, border post, documents and per-destination pricing are dropped.
+- Cross-border surcharge, documentation fee and Yellow Card premium are paid to the
+  transporter instead of the platform/insurer; base fare is fixed at $800.
+- No HS code / origin / dangerous-goods fields, cargo-specific documents, driver
+  passport or cross-border experience checks, Phase 2 countries.
 
-**Implementation:**
-- Connect form to `/api/v1/claims` endpoint
-- Evidence upload (photos, documents)
-- Dispute type selection
-- Resolution tracking
+Booking flow (how it works)
+- Offers do not cascade after 30 minutes; no 2-hour "no transporter found" notice
+  (needs a scheduler faster than the hourly maintenance cron).
+- Cash on pickup/delivery bookings have no route to broadcast.
+- Corporate month-end invoicing, reminders, late fees and suspension.
+- Driver trust levels and penalties for unpaid commission; COD eligibility rules.
+- SMS in the booking flow, pickup reminders, counter offers, blind 48h ratings,
+  early escrow release on shipper approval, route/geofence alerts.
 
-### 1.5 Corporate Account API Integration
-**Current Status:** 70% UI, 0% API
-**Files to modify:**
-- `palmtrent_mobile/src/screens/shipper/CorporateAccountSetupScreen.js`
-- `palmtrent_backend/controllers/corporateController.js` (new)
+Verification and safety
+- Missing uploads: Blue Book, insurance certificate, vehicle photos, proof of address,
+  references, police clearance; license class not enforced; no shipper ID checks.
+- Driver licence expiry alerts; admin verification decisions are not notified.
+- Pre-trip checklist is not sent to or enforced by the server; incident, fatigue and
+  speed reporting have no client.
+- Job acceptance does not require a compliant vehicle when none is selected.
 
-**Implementation:**
-- Submit company details to backend
-- Document upload (company registration, tax certificate)
-- Account approval workflow
-- Multi-user management
+Insurance
+- Provider commission (8-10%, renewals 5%) is not recorded in the ledger.
+- Rates differ from the doc (0.45% vs 1.5% domestic); no mobile quote comparison,
+  annual transporter policies or certificates.
 
----
+Disputes and WhatsApp
+- Severity triage, case assignment, "My disputes" screen, appeals.
+- WhatsApp shipper flow: bookings list, insurance upsell, payment method choice;
+  transporter offers and checklists; support tickets; Shona/Ndebele.
 
-## PHASE 2: WHATSAPP BUSINESS INTEGRATION
-
-### 2.1 Backend WhatsApp Service
-**New Files:**
-- `palmtrent_backend/services/whatsappService.js`
-- `palmtrent_backend/controllers/whatsappController.js`
-- `palmtrent_backend/routes/whatsapp.js`
-
-**Features:**
-- WhatsApp Cloud API integration
-- Message templates management
-- Session state management
-- Webhook handling
-
-### 2.2 Conversational Booking Flow (Shippers)
-**Flow:**
-1. User initiates with "Book" or "Transport"
-2. Bot asks: What type of cargo?
-3. User selects from interactive list
-4. Bot asks: Pickup location?
-5. User shares location or types address
-6. Bot asks: Delivery location?
-7. Bot calculates and shows price
-8. User confirms
-9. Payment link sent
-10. Booking confirmed
-
-### 2.3 Job Notifications (Transporters)
-**Features:**
-- New job alerts with quick reply buttons (Accept/Decline)
-- Job details with cargo info, route, payment
-- Accept confirmation with pickup instructions
-- Status update prompts
-
-### 2.4 Tracking Updates
-**Trigger Points:**
-- Booking confirmed
-- Transporter assigned
-- Pickup started
-- In transit
-- Delivery completed
-- Payment released
-
-### 2.5 Rich Media Support
-- Location sharing for pickup/delivery
-- Photo uploads for cargo/delivery proof
-- Document sharing for POD
-- Interactive buttons and lists
-
----
-
-## IMPLEMENTATION ORDER
-
-### Week 1: Critical Mobile Gaps
-1. History Screen (Full implementation)
-2. Vehicle Photos Upload
-3. Disputes API Connection
-4. Transporter Verification Flow
-
-### Week 2: Backend Prep + Corporate
-5. Corporate Account API
-6. WhatsApp Service Foundation
-7. Message Templates
-
-### Week 3: WhatsApp Features
-8. Webhook Handlers
-9. Conversational Booking
-10. Tracking Notifications
-
-### Week 4: Polish
-11. Job Notifications for Transporters
-12. Rich Media Support
-13. Testing & Refinement
-
----
-
-## STARTING IMPLEMENTATION NOW
-
-Beginning with Phase 1 Critical Gaps...
+Channels
+- USSD has no implementation.
+- Booking templates for repeat routes (business accounts).
