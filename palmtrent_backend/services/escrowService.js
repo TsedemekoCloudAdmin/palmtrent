@@ -255,31 +255,65 @@ class EscrowService {
       throw new Error('Disputed escrow not found');
     }
 
-    escrow.dispute.resolution = resolution;
-    escrow.dispute.resolvedAt = new Date();
-
-    switch (resolvedInFavorOf) {
-      case 'shipper':
-        escrow.dispute.status = 'resolved_shipper';
-        // Full refund to shipper
-        return this.processRefund(escrowId, escrow.amount, 'Dispute resolved in favor of shipper');
-
-      case 'transporter':
-        escrow.dispute.status = 'resolved_transporter';
-        escrow.releaseConditions.noActiveDispute = true;
-        escrow.status = 'pending_release';
-        break;
-
-      case 'split':
-        escrow.dispute.status = 'resolved_split';
-        // Partial refund based on split percentage
-        const refundAmount = escrow.amount * (splitPercentage / 100);
-        await this.processPartialRefund(escrowId, refundAmount, 'Dispute resolved with split');
-        break;
+    const disputeStatuses = {
+      shipper: 'resolved_shipper',
+      transporter: 'resolved_transporter',
+      split: 'resolved_split'
+    };
+    if (!disputeStatuses[resolvedInFavorOf]) {
+      throw new Error('Dispute must be resolved in favor of shipper, transporter or split');
     }
 
+    const shipperPercentage = Number(splitPercentage);
+    if (resolvedInFavorOf === 'split' && !(shipperPercentage > 0 && shipperPercentage < 100)) {
+      throw new Error('Split resolutions require a splitPercentage between 0 and 100');
+    }
+
+    escrow.dispute.resolution = resolution;
+    escrow.dispute.resolvedAt = new Date();
+    escrow.dispute.status = disputeStatuses[resolvedInFavorOf];
+    escrow.releaseConditions.noActiveDispute = true;
+
+    if (resolvedInFavorOf === 'transporter') {
+      escrow.status = 'pending_release';
+      await escrow.save();
+      return escrow;
+    }
+
+    // Persist the decision first: the refund helpers re-fetch the escrow.
     await escrow.save();
-    return escrow;
+
+    if (resolvedInFavorOf === 'shipper') {
+      return this.processRefund(escrowId, escrow.amount, 'Dispute resolved in favor of shipper');
+    }
+
+    const refundAmount = Math.round(escrow.amount * shipperPercentage) / 100;
+    const refunded = await this.processPartialRefund(escrowId, refundAmount, 'Dispute resolved with split');
+    return this.releaseSplitRemainder(refunded);
+  }
+
+  /**
+   * Release the transporter's share of a split decision. The admin ruling
+   * settles the job, so the remainder is released now instead of waiting on
+   * delivery confirmation; if that fails the scheduled release picks it up.
+   */
+  async releaseSplitRemainder(escrow) {
+    const now = new Date();
+    escrow.status = 'pending_release';
+    escrow.releaseConditions.deliveryConfirmed = true;
+    escrow.releaseConditions.noActiveDispute = true;
+    if (!escrow.gracePeriodEndsAt || escrow.gracePeriodEndsAt > now) {
+      escrow.gracePeriodEndsAt = now;
+      escrow.releaseScheduledAt = now;
+    }
+    await escrow.save();
+
+    try {
+      return await this.releaseFunds(escrow._id);
+    } catch (error) {
+      console.error('Split dispute release deferred:', error.message);
+      return escrow;
+    }
   }
 
   /**
@@ -344,7 +378,7 @@ class EscrowService {
     };
 
     // Recalculate transporter payout
-    escrow.transporterPayout = escrow.amount - escrow.platformFee - refundAmount;
+    escrow.transporterPayout = Math.max(0, escrow.amount - escrow.platformFee - refundAmount);
 
     await escrow.save();
 

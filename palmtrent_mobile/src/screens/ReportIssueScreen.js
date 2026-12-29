@@ -32,6 +32,11 @@ const ReportIssueScreen = ({ navigation, route }) => {
   ];
 
   const handleSubmit = async () => {
+    if (!bookingId) {
+      Alert.alert('Error', 'This issue is not linked to a booking. Please contact support.');
+      return;
+    }
+
     if (!selectedCategory) {
       Alert.alert('Error', 'Please select an issue category');
       return;
@@ -66,7 +71,7 @@ const ReportIssueScreen = ({ navigation, route }) => {
       }
     } catch (error) {
       console.error('Error reporting issue:', error);
-      Alert.alert('Error', 'Failed to submit issue. Please try again.');
+      Alert.alert('Error', error.message || 'Failed to submit issue. Please try again.');
     } finally {
       setLoading(false);
     }

@@ -13,6 +13,7 @@ const { recordAudit } = require('../services/auditService');
 const paymentService = require('../services/paymentService');
 const rentalPaymentService = require('../services/rentalPaymentService');
 const rentalOperationsService = require('../services/rentalOperationsService');
+const { applyClaimStatusUpdate } = require('./claimsController');
 const {
   listIntegrationSettings,
   updateIntegrationSetting,
@@ -198,9 +199,9 @@ exports.getDashboardStats = async (req, res) => {
     // Claims statistics
     const pendingClaims = await InsuranceClaim.countDocuments({ status: 'pending' });
     const totalClaims = await InsuranceClaim.countDocuments();
-    const unattendedDisputes = await Booking.countDocuments({
-      hasDispute: true,
-      'dispute.status': { $in: ['open', 'investigating'] }
+    const unattendedDisputes = await InsuranceClaim.countDocuments({
+      'metadata.caseType': 'platform_dispute',
+      status: { $in: [...DISPUTE_STATUS_GROUPS.open, ...DISPUTE_STATUS_GROUPS.investigating] }
     });
 
     // Calculate growth percentages
@@ -831,6 +832,58 @@ exports.getBookings = async (req, res) => {
   }
 };
 
+// Platform disputes are InsuranceClaim records (metadata.caseType
+// 'platform_dispute') filed through /claims. The Disputes desk groups claim
+// statuses into open / investigating / resolved / closed.
+const DISPUTE_STATUS_GROUPS = {
+  open: ['submitted'],
+  investigating: ['under_review', 'additional_info_required'],
+  resolved: ['approved', 'partially_approved', 'rejected', 'paid'],
+  closed: ['closed', 'withdrawn']
+};
+
+function getDisputeDeskStatus(claimStatus) {
+  return Object.keys(DISPUTE_STATUS_GROUPS)
+    .find(group => DISPUTE_STATUS_GROUPS[group].includes(claimStatus)) || 'open';
+}
+
+function serializeDispute(claim) {
+  const booking = claim.booking && claim.booking._id ? claim.booking : null;
+  const deskStatus = getDisputeDeskStatus(claim.status);
+  const overdue = deskStatus === 'open' && claim.sla?.acknowledgementDue && new Date(claim.sla.acknowledgementDue) < new Date();
+  const escrowResolution = claim.metadata?.escrowResolution;
+
+  return {
+    _id: claim._id,
+    claimReference: claim.claimReference,
+    bookingId: booking?._id || claim.booking,
+    bookingReference: booking?.bookingReference,
+    bookingStatus: booking?.status,
+    complainant: {
+      user: claim.claimant?.user,
+      name: claim.claimant?.name,
+      role: claim.claimant?.role
+    },
+    respondent: {
+      user: claim.respondent?.user,
+      name: claim.respondent?.name,
+      role: claim.respondent?.role
+    },
+    category: claim.metadata?.category || claim.incident?.type,
+    status: deskStatus,
+    claimStatus: claim.status,
+    priority: overdue ? 'high' : 'medium',
+    amount: Number(claim.cargo?.claimedValue || 0),
+    description: claim.incident?.description || '',
+    desiredOutcome: claim.metadata?.desiredOutcome,
+    resolution: escrowResolution?.resolution || claim.rejection?.reason,
+    resolvedInFavorOf: escrowResolution?.resolvedInFavorOf,
+    escrowStatus: escrowResolution?.status || claim.metadata?.escrowHold?.status,
+    documents: claim.documents || [],
+    createdAt: claim.createdAt
+  };
+}
+
 // @desc    Get all disputes
 // @route   GET /api/v1/admin/disputes
 // @access  Private/Admin
@@ -838,26 +891,25 @@ exports.getDisputes = async (req, res) => {
   try {
     const { status, page = 1, limit = 20 } = req.query;
 
-    let query = { hasDispute: true };
+    const query = { 'metadata.caseType': 'platform_dispute' };
 
     if (status && status !== 'all') {
-      query['dispute.status'] = status;
+      query.status = { $in: DISPUTE_STATUS_GROUPS[status] || [status] };
     }
 
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
-    const bookings = await Booking.find(query)
-      .populate('shipper', 'fullName name email phone')
-      .populate('transporter', 'fullName name email phone')
-      .sort('-dispute.createdAt')
+    const claims = await InsuranceClaim.find(query)
+      .populate('booking', 'bookingReference status')
+      .sort({ createdAt: -1 })
       .skip(skip)
       .limit(parseInt(limit));
 
-    const total = await Booking.countDocuments(query);
+    const total = await InsuranceClaim.countDocuments(query);
 
     res.status(200).json({
       success: true,
-      data: bookings,
+      data: claims.map(serializeDispute),
       pagination: {
         page: parseInt(page),
         limit: parseInt(limit),
@@ -874,40 +926,68 @@ exports.getDisputes = async (req, res) => {
 // @desc    Resolve dispute
 // @route   POST /api/v1/admin/disputes/:id/resolve
 // @access  Private/Admin
+// Body: { resolution, outcome: favor_complainant | favor_respondent | partial,
+//         splitPercentage (shipper refund %, partial only), notes }
 exports.resolveDispute = async (req, res) => {
   try {
-    const { resolution, notes, refundAmount } = req.body;
+    const { outcome, splitPercentage, notes } = req.body;
+    const resolution = String(req.body.resolution || '').trim();
 
-    const booking = await Booking.findById(req.params.id);
+    const claim = await InsuranceClaim.findOne({
+      _id: req.params.id,
+      'metadata.caseType': 'platform_dispute'
+    });
 
-    if (!booking) {
-      return res.status(404).json({ success: false, message: 'Booking not found' });
+    if (!claim) {
+      return res.status(404).json({ success: false, message: 'Dispute not found' });
     }
 
-    if (!booking.hasDispute) {
-      return res.status(400).json({ success: false, message: 'No dispute found for this booking' });
+    if (['resolved', 'closed'].includes(getDisputeDeskStatus(claim.status))) {
+      return res.status(400).json({ success: false, message: 'This dispute has already been resolved' });
     }
 
-    booking.dispute = {
-      ...booking.dispute,
-      status: 'resolved',
-      resolution,
-      resolvedAt: new Date(),
-      resolvedBy: req.user._id,
-      notes,
-      refundAmount
+    if (!resolution) {
+      return res.status(400).json({ success: false, message: 'Resolution details are required' });
+    }
+
+    const claimantRole = claim.claimant?.role;
+    const respondentRole = claim.respondent?.role || (claimantRole === 'shipper' ? 'transporter' : 'shipper');
+    const decisions = {
+      favor_complainant: { status: 'approved', resolvedInFavorOf: claimantRole },
+      favor_respondent: { status: 'rejected', resolvedInFavorOf: respondentRole },
+      partial: { status: 'partially_approved', resolvedInFavorOf: 'split' }
     };
+    const decision = decisions[outcome];
 
-    await booking.save();
+    if (!decision) {
+      return res.status(400).json({
+        success: false,
+        message: 'outcome must be favor_complainant, favor_respondent or partial'
+      });
+    }
+
+    await applyClaimStatusUpdate(claim, {
+      status: decision.status,
+      notes: notes || resolution,
+      rejection: decision.status === 'rejected' ? { reason: resolution } : undefined,
+      escrowResolution: {
+        resolution,
+        resolvedInFavorOf: decision.resolvedInFavorOf,
+        splitPercentage
+      }
+    }, req, { escrowOptional: true, auditAction: 'dispute.resolved' });
 
     res.status(200).json({
       success: true,
       message: 'Dispute resolved successfully',
-      data: booking
+      data: serializeDispute(claim)
     });
   } catch (error) {
     console.error('Resolve dispute error:', error);
-    res.status(500).json({ success: false, message: 'Error resolving dispute' });
+    res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.statusCode ? error.message : 'Error resolving dispute'
+    });
   }
 };
 

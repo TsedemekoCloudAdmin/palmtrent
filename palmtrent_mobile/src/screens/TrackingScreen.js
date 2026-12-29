@@ -617,7 +617,12 @@ const TrackingScreen = ({ navigation, onNavigate, route }) => {
   };
 
   const handleReportIssue = () => {
-    navigateTo('ReportIssue', { jobId: jobDetails.id });
+    // The dispute API needs the booking _id; jobDetails.id is the display reference.
+    navigateTo('ReportIssue', {
+      bookingId: jobDetails.isRental
+        ? undefined
+        : jobDetails.bookingId || jobDetails.rawData?.booking?._id || jobDetails.rawData?.booking || jobDetails.rawData?._id
+    });
   };
 
   const handleViewFullMap = () => {

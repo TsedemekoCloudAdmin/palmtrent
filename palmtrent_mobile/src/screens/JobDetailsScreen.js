@@ -604,7 +604,7 @@ const JobDetailsScreenInner = ({ navigation, route }) => {
               {['delivered', 'completed'].includes(displayData.status) && (
                 <TouchableOpacity
                   style={styles.reportButton}
-                  onPress={() => navigateTo('Dispute', { bookingId: bookingId || jobData._id })}
+                  onPress={() => navigateTo('Dispute', { bookingId: chatBookingId })}
                 >
                   <MaterialIcons name="report-problem" size={20} color="#6b7280" />
                   <Text style={styles.reportButtonText}>Report an Issue</Text>

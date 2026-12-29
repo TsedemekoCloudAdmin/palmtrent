@@ -2535,20 +2535,23 @@ const DisputesView = ({ onDisputesChanged }) => {
   const loadDisputes = useCallback(async () => {
     try {
       const response = await adminAPI.getDisputes(filterStatus === 'all' ? {} : { status: filterStatus });
-      setDisputes((response.data || []).map(booking => ({
-        id: booking.dispute?._id || booking._id,
-        bookingId: booking._id,
-        bookingRef: booking.bookingReference || booking.bookingId || booking._id,
-        complainant: booking.dispute?.raisedBy?.fullName || booking.shipper?.fullName || booking.shipper?.name || 'N/A',
-        complainantType: booking.dispute?.raisedByRole || 'shipper',
-        respondent: booking.transporter?.fullName || booking.transporter?.name || 'N/A',
-        type: booking.dispute?.type || booking.dispute?.reason || 'dispute',
-        status: booking.dispute?.status || 'open',
-        priority: booking.dispute?.priority || 'medium',
-        amount: Number(booking.dispute?.claimAmount || booking.dispute?.refundAmount || 0),
-        description: booking.dispute?.description || booking.dispute?.notes || '',
-        resolution: booking.dispute?.resolution,
-        createdAt: booking.dispute?.createdAt || booking.updatedAt
+      // Each row is a platform dispute claim serialized by the admin API.
+      setDisputes((response.data || []).map(dispute => ({
+        id: dispute._id,
+        claimRef: dispute.claimReference,
+        bookingId: dispute.bookingId,
+        bookingRef: dispute.bookingReference || dispute.claimReference || dispute.bookingId,
+        complainant: dispute.complainant?.name || 'N/A',
+        complainantType: dispute.complainant?.role || 'shipper',
+        respondent: dispute.respondent?.name || 'N/A',
+        type: dispute.category || 'dispute',
+        status: dispute.status || 'open',
+        priority: dispute.priority || 'medium',
+        amount: Number(dispute.amount || 0),
+        description: dispute.description || '',
+        resolution: dispute.resolution,
+        escrowStatus: dispute.escrowStatus,
+        createdAt: dispute.createdAt
       })));
       onDisputesChanged?.();
     } catch (error) {
@@ -2604,12 +2607,20 @@ const DisputesView = ({ onDisputesChanged }) => {
       favor_respondent: 'Ruled in favour of respondent',
       partial: 'Partial resolution'
     }[resolutionOutcome];
-    const fullResolution = outcomeLabel ? `${outcomeLabel}: ${resolution}` : resolution;
+    if (!outcomeLabel) {
+      setDisputeMessage('Choose an outcome so the held escrow can be settled.');
+      return;
+    }
+    const splitPercentage = Number(refundAmount);
+    if (resolutionOutcome === 'partial' && !(splitPercentage > 0 && splitPercentage < 100)) {
+      setDisputeMessage('Enter the shipper refund percentage (between 0 and 100) for a partial resolution.');
+      return;
+    }
     try {
-      await adminAPI.resolveDispute(dispute.bookingId || dispute.id, {
-        resolution: fullResolution,
-        status: 'resolved',
-        refundAmount: Number(refundAmount) || 0
+      await adminAPI.resolveDispute(dispute.id, {
+        resolution: `${outcomeLabel}: ${resolution}`,
+        outcome: resolutionOutcome,
+        splitPercentage: resolutionOutcome === 'partial' ? splitPercentage : undefined
       });
       setShowDisputeModal(false);
       setSelectedDispute(null);
@@ -2630,7 +2641,7 @@ const DisputesView = ({ onDisputesChanged }) => {
         <div className="topbar-content">
           <div className="topbar-left">
             <h1 className="page-title">Disputes</h1>
-            <p className="page-subtitle">{filteredDisputes.filter(d => d.status !== 'resolved').length} open disputes</p>
+            <p className="page-subtitle">{filteredDisputes.filter(d => !['resolved', 'closed'].includes(d.status)).length} open disputes</p>
           </div>
           <div className="topbar-right">
             <select value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)} className="filter-select">
@@ -2638,6 +2649,7 @@ const DisputesView = ({ onDisputesChanged }) => {
               <option value="open">Open</option>
               <option value="investigating">Investigating</option>
               <option value="resolved">Resolved</option>
+              <option value="closed">Closed</option>
             </select>
           </div>
         </div>
@@ -2718,7 +2730,7 @@ const DisputesView = ({ onDisputesChanged }) => {
                 <button className="btn-secondary" onClick={() => handleViewDispute(dispute)}>
                   View Details
                 </button>
-                {dispute.status !== 'resolved' && (
+                {!['resolved', 'closed'].includes(dispute.status) && (
                   <>
                     <button className="btn-secondary" onClick={() => window.location.href = `mailto:?subject=Dispute ${dispute.id}&body=Booking ${dispute.bookingRef}`}>
                       <MessageSquare className="icon" /> Contact Parties
@@ -2764,7 +2776,7 @@ const DisputesView = ({ onDisputesChanged }) => {
                 </div>
               </div>
 
-              {selectedDispute.status !== 'resolved' && (
+              {!['resolved', 'closed'].includes(selectedDispute.status) && (
                 <div className="resolution-form">
                   <h3>Resolution</h3>
                   <textarea placeholder="Enter resolution details..." rows={4} value={resolutionText} onChange={e => setResolutionText(e.target.value)}></textarea>
@@ -2782,16 +2794,18 @@ const DisputesView = ({ onDisputesChanged }) => {
                       Partial resolution
                     </label>
                   </div>
-                  <div className="refund-input">
-                    <label>Refund Amount (if applicable):</label>
-                    <input type="number" min="0" step="0.01" placeholder="0.00" value={refundAmount} onChange={e => setRefundAmount(e.target.value)} />
-                  </div>
+                  {resolutionOutcome === 'partial' && (
+                    <div className="refund-input">
+                      <label>Shipper refund (% of escrow, remainder released to transporter):</label>
+                      <input type="number" min="1" max="99" step="1" placeholder="50" value={refundAmount} onChange={e => setRefundAmount(e.target.value)} />
+                    </div>
+                  )}
                 </div>
               )}
 
               <div className="modal-actions">
                 <button className="btn-secondary" onClick={() => setShowDisputeModal(false)}>Cancel</button>
-                {selectedDispute.status !== 'resolved' && (
+                {!['resolved', 'closed'].includes(selectedDispute.status) && (
                   <button className="btn-primary" onClick={() => handleResolveDispute(selectedDispute)}>Submit Resolution</button>
                 )}
               </div>

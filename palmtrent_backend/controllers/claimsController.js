@@ -4,6 +4,7 @@ const Booking = require('../models/Booking');
 const { recordAudit } = require('../services/auditService');
 const { assertBookingTransition } = require('../services/flowControlService');
 const escrowService = require('../services/escrowService');
+const notificationService = require('../services/notificationService');
 const { finalizeUploadedFiles } = require('../services/uploadFinalizationService');
 
 function mapDisputeCategoryToIncident(category) {
@@ -43,6 +44,26 @@ function getBookingCounterparty(booking, userId) {
     phone: counterparty.phone,
     role: claimantIsTransporter ? 'shipper' : 'transporter'
   };
+}
+
+// Disputes filed after completion leave the booking 'completed' (earnings,
+// ratings and reports key off it); the claim and escrow hold carry the dispute.
+function getDisputeBookingStatus(currentStatus) {
+  if (currentStatus === 'completed') return currentStatus;
+  assertBookingTransition(currentStatus, 'disputed');
+  return 'disputed';
+}
+
+// Notification failures are logged and never fail the dispute request.
+async function notifyClaimUsers(userIds, claim, title, body) {
+  const recipients = [...new Set(userIds.filter(Boolean).map(id => (id._id || id).toString()))];
+  await Promise.all(recipients.map(userId =>
+    notificationService.notify(userId, 'claim_update', title, body, {
+      claimId: claim._id?.toString(),
+      claimReference: claim.claimReference,
+      bookingId: (claim.booking?._id || claim.booking)?.toString()
+    }).catch(error => console.error('Dispute notification failed:', error.message))
+  ));
 }
 
 async function holdEscrowForClaim(booking, claim, userId, reason, description) {
@@ -126,6 +147,16 @@ exports.createDispute = async (req, res) => {
       });
     }
 
+    let nextBookingStatus;
+    try {
+      nextBookingStatus = getDisputeBookingStatus(booking.status);
+    } catch (error) {
+      return res.status(400).json({
+        success: false,
+        message: `A dispute cannot be filed while the booking is ${booking.status}`
+      });
+    }
+
     const isTransporter = booking.transporter?._id?.toString() === userId;
     const finalizedFiles = await finalizeUploadedFiles(req.files || [], 'claims');
     const uploadedDocuments = finalizedFiles.map(file => ({
@@ -180,9 +211,10 @@ exports.createDispute = async (req, res) => {
     await holdEscrowForClaim(booking, claim, userId, disputeCategory, description);
     await claim.save();
 
-    assertBookingTransition(booking.status, 'disputed');
-    booking.status = 'disputed';
-    await booking.save();
+    if (booking.status !== nextBookingStatus) {
+      booking.status = nextBookingStatus;
+      await booking.save();
+    }
 
     await recordAudit({
       actor: req.user,
@@ -193,6 +225,13 @@ exports.createDispute = async (req, res) => {
       after: { status: claim.status, booking: booking._id, bookingStatus: booking.status, category: disputeCategory },
       req
     });
+
+    await notifyClaimUsers(
+      [claim.respondent?.user],
+      claim,
+      'Dispute filed',
+      `A dispute (${claim.claimReference}) was filed on booking ${booking.bookingReference || booking._id}. Open the app to respond.`
+    );
 
     res.status(201).json({
       success: true,
@@ -642,11 +681,168 @@ exports.withdrawClaim = async (req, res) => {
   }
 };
 
+function httpError(statusCode, message) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+// Shared by the claims admin endpoint and the admin Disputes desk. Applies a
+// status change (and optional escrow settlement), saves, audits and notifies.
+// Set options.escrowOptional to skip settlement when no escrow is on hold.
+async function applyClaimStatusUpdate(claim, body, req, options = {}) {
+  const { status, notes, assessment, settlement, rejection, escrowResolution } = body;
+  const actorId = req.user.id || req.user._id;
+  const before = { status: claim.status, settlement: claim.settlement };
+
+  if (escrowResolution) {
+    const { resolution, resolvedInFavorOf, splitPercentage } = escrowResolution;
+    if (!resolution || !['shipper', 'transporter', 'split'].includes(resolvedInFavorOf)) {
+      throw httpError(400, 'Escrow resolution requires resolution and resolvedInFavorOf');
+    }
+    const shipperPercentage = Number(splitPercentage);
+    if (resolvedInFavorOf === 'split' && !(shipperPercentage > 0 && shipperPercentage < 100)) {
+      throw httpError(400, 'Split resolutions require a splitPercentage between 0 and 100');
+    }
+  }
+
+  // Update status
+  claim.status = status;
+
+  // Update timeline
+  if (status === 'under_review') {
+    claim.timeline.reviewStartedAt = new Date();
+    claim.timeline.acknowledgedAt = new Date();
+    claim.sla.acknowledgementMet = new Date() <= claim.sla.acknowledgementDue;
+  }
+
+  if (status === 'additional_info_required') {
+    claim.timeline.additionalInfoRequestedAt = new Date();
+  }
+
+  if (assessment) {
+    claim.assessment = {
+      ...assessment,
+      assessor: actorId,
+      assessedAt: new Date()
+    };
+    claim.timeline.assessmentCompletedAt = new Date();
+  }
+
+  if (status === 'approved' || status === 'partially_approved') {
+    claim.calculateSettlement();
+    claim.timeline.decisionMadeAt = new Date();
+    claim.sla.decisionMet = new Date() <= claim.sla.decisionDue;
+  }
+
+  if (settlement) {
+    claim.settlement = {
+      ...claim.settlement,
+      ...settlement,
+      paidBy: actorId
+    };
+    if (settlement.paidAt) {
+      claim.timeline.paymentProcessedAt = new Date();
+      claim.sla.paymentMet = new Date() <= claim.sla.paymentDue;
+    }
+  }
+
+  if (status === 'rejected' && rejection) {
+    claim.rejection = {
+      ...rejection,
+      rejectedAt: new Date(),
+      rejectedBy: actorId,
+      appealDeadline: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
+    };
+    claim.timeline.decisionMadeAt = new Date();
+  }
+
+  if (status === 'closed') {
+    claim.timeline.closedAt = new Date();
+  }
+
+  if (escrowResolution) {
+    const { resolution, resolvedInFavorOf, splitPercentage } = escrowResolution;
+    const escrow = await escrowService.getEscrowByBooking(claim.booking?._id || claim.booking);
+    if (!escrow || escrow.status !== 'disputed') {
+      if (!options.escrowOptional) {
+        throw httpError(400, 'No disputed escrow is available for this claim');
+      }
+      claim.metadata = {
+        ...(claim.metadata || {}),
+        escrowResolution: {
+          status: 'not_applicable',
+          escrowStatus: escrow?.status,
+          resolvedInFavorOf,
+          resolution,
+          resolvedAt: new Date()
+        }
+      };
+    } else {
+      const resolvedEscrow = await escrowService.resolveDispute(
+        escrow._id,
+        resolution,
+        resolvedInFavorOf,
+        splitPercentage
+      );
+      claim.metadata = {
+        ...(claim.metadata || {}),
+        escrowResolution: {
+          status: resolvedEscrow.status,
+          escrow: resolvedEscrow._id,
+          escrowReference: resolvedEscrow.escrowReference,
+          resolvedInFavorOf,
+          splitPercentage: resolvedInFavorOf === 'split' ? Number(splitPercentage) : undefined,
+          resolution,
+          resolvedAt: new Date()
+        }
+      };
+    }
+  }
+
+  // Add status change note
+  if (notes) {
+    const lastHistory = claim.statusHistory[claim.statusHistory.length - 1];
+    if (lastHistory) {
+      lastHistory.notes = notes;
+      lastHistory.changedBy = actorId;
+    }
+  }
+
+  await claim.save();
+
+  await recordAudit({
+    actor: req.user,
+    action: options.auditAction || 'claim.status_updated',
+    entityType: 'InsuranceClaim',
+    entityId: claim._id,
+    entityRef: claim.claimReference,
+    before,
+    after: { status: claim.status, settlement: claim.settlement },
+    metadata: { notes },
+    req
+  });
+
+  if (before.status !== claim.status || escrowResolution) {
+    const outcome = claim.metadata?.escrowResolution?.resolution;
+    await notifyClaimUsers(
+      [claim.claimant?.user, claim.respondent?.user],
+      claim,
+      'Dispute update',
+      `Case ${claim.claimReference} is now ${String(claim.status).replace(/_/g, ' ')}.${escrowResolution && outcome ? ` Decision: ${outcome}` : ''}`
+    );
+  }
+
+  return claim;
+}
+
+exports.applyClaimStatusUpdate = applyClaimStatusUpdate;
+
 // Admin: Update claim status
 exports.adminUpdateStatus = async (req, res) => {
   try {
     const { claimId } = req.params;
-    const { status, notes, assessment, settlement, rejection, escrowResolution } = req.body;
+    const { status } = req.body;
 
     if (req.user.userType !== 'admin') {
       return res.status(403).json({
@@ -664,121 +860,7 @@ exports.adminUpdateStatus = async (req, res) => {
       });
     }
 
-    const before = { status: claim.status, settlement: claim.settlement };
-
-    // Update status
-    claim.status = status;
-
-    // Update timeline
-    if (status === 'under_review') {
-      claim.timeline.reviewStartedAt = new Date();
-      claim.timeline.acknowledgedAt = new Date();
-      claim.sla.acknowledgementMet = new Date() <= claim.sla.acknowledgementDue;
-    }
-
-    if (status === 'additional_info_required') {
-      claim.timeline.additionalInfoRequestedAt = new Date();
-    }
-
-    if (assessment) {
-      claim.assessment = {
-        ...assessment,
-        assessor: req.user.id,
-        assessedAt: new Date()
-      };
-      claim.timeline.assessmentCompletedAt = new Date();
-    }
-
-    if (status === 'approved' || status === 'partially_approved') {
-      claim.calculateSettlement();
-      claim.timeline.decisionMadeAt = new Date();
-      claim.sla.decisionMet = new Date() <= claim.sla.decisionDue;
-    }
-
-    if (settlement) {
-      claim.settlement = {
-        ...claim.settlement,
-        ...settlement,
-        paidBy: req.user.id
-      };
-      if (settlement.paidAt) {
-        claim.timeline.paymentProcessedAt = new Date();
-        claim.sla.paymentMet = new Date() <= claim.sla.paymentDue;
-      }
-    }
-
-    if (status === 'rejected' && rejection) {
-      claim.rejection = {
-        ...rejection,
-        rejectedAt: new Date(),
-        rejectedBy: req.user.id,
-        appealDeadline: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
-      };
-      claim.timeline.decisionMadeAt = new Date();
-    }
-
-    if (status === 'closed') {
-      claim.timeline.closedAt = new Date();
-    }
-
-    if (escrowResolution) {
-      const { resolution, resolvedInFavorOf, splitPercentage } = escrowResolution;
-      if (!resolution || !['shipper', 'transporter', 'split'].includes(resolvedInFavorOf)) {
-        return res.status(400).json({
-          success: false,
-          message: 'Escrow resolution requires resolution and resolvedInFavorOf'
-        });
-      }
-
-      const escrow = await escrowService.getEscrowByBooking(claim.booking);
-      if (!escrow || escrow.status !== 'disputed') {
-        return res.status(400).json({
-          success: false,
-          message: 'No disputed escrow is available for this claim'
-        });
-      }
-
-      const resolvedEscrow = await escrowService.resolveDispute(
-        escrow._id,
-        resolution,
-        resolvedInFavorOf,
-        splitPercentage
-      );
-      claim.metadata = {
-        ...(claim.metadata || {}),
-        escrowResolution: {
-          status: resolvedEscrow.status,
-          escrow: resolvedEscrow._id,
-          escrowReference: resolvedEscrow.escrowReference,
-          resolvedInFavorOf,
-          resolution,
-          resolvedAt: new Date()
-        }
-      };
-    }
-
-    // Add status change note
-    if (notes) {
-      const lastHistory = claim.statusHistory[claim.statusHistory.length - 1];
-      if (lastHistory) {
-        lastHistory.notes = notes;
-        lastHistory.changedBy = req.user.id;
-      }
-    }
-
-    await claim.save();
-
-    await recordAudit({
-      actor: req.user,
-      action: 'claim.status_updated',
-      entityType: 'InsuranceClaim',
-      entityId: claim._id,
-      entityRef: claim.claimReference,
-      before,
-      after: { status: claim.status, settlement: claim.settlement },
-      metadata: { notes },
-      req
-    });
+    await applyClaimStatusUpdate(claim, req.body, req);
 
     res.json({
       success: true,
@@ -788,9 +870,9 @@ exports.adminUpdateStatus = async (req, res) => {
 
   } catch (error) {
     console.error('Error updating claim status:', error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
-      message: 'Failed to update claim status'
+      message: error.statusCode ? error.message : 'Failed to update claim status'
     });
   }
 };
