@@ -21,6 +21,11 @@ const whatsappSessionSchema = new mongoose.Schema({
   lastActivity: {
     type: Date,
     default: Date.now
+  },
+  // Time of the customer's last inbound message. Free-form messages are only
+  // allowed within 24h of this; outside it we must send approved templates.
+  lastInboundAt: {
+    type: Date
   }
 }, {
   timestamps: true

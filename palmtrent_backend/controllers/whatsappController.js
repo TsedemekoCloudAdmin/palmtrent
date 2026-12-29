@@ -74,6 +74,9 @@ exports.handleWebhook = async (req, res) => {
     // Mark message as read
     await whatsappService.markAsRead(message.messageId);
 
+    // Opens/extends the 24h window in which free-form replies are allowed
+    await whatsappService.recordInboundMessage(message.from, message.timestamp);
+
     // Load (or create) the session from persistent storage
     const session = await whatsappService.loadSession(message.from);
 
@@ -306,6 +309,11 @@ async function finishModify(from, session) {
 // Handle list replies
 async function handleListReply(from, listReply, session, user) {
   const itemId = listReply.id;
+
+  // Booking picked from the tracking list (startTrackingFlow)
+  if (itemId.startsWith('track_')) {
+    return handleTrackingSelection(from, itemId.replace('track_', ''), user);
+  }
 
   // Modify-a-single-field selection — re-ask just that field, then go to summary.
   if (itemId.startsWith('modify_')) {
@@ -857,6 +865,31 @@ async function startTrackingFlow(from, session, user) {
   );
 }
 
+// Only the booking's own parties may pick it from the tracking list.
+function isBookingParty(booking, user) {
+  if (!booking || !user?._id) return false;
+  const userId = String(user._id);
+  const isParty = [booking.shipper, booking.transporter, booking.user]
+    .some(party => party && String(party._id || party) === userId);
+  if (isParty) return true;
+  return Boolean(user.corporateAccount && booking.corporateAccount &&
+    String(booking.corporateAccount._id || booking.corporateAccount) === String(user.corporateAccount._id || user.corporateAccount));
+}
+
+// Handle a booking selected from the tracking list
+async function handleTrackingSelection(from, bookingId, user) {
+  const booking = /^[a-f\d]{24}$/i.test(bookingId)
+    ? await Booking.findById(bookingId).populate('transporter', 'fullName phone')
+    : null;
+
+  if (!booking || !isBookingParty(booking, user)) {
+    return whatsappService.sendTextMessage(from,
+      'We could not find that booking on your account.\n\nPlease enter your booking number, or send "menu" to go back.');
+  }
+
+  return sendTrackingStatus(from, booking);
+}
+
 // Handle tracking input
 async function handleTrackingInput(from, text, session, user) {
   const bookingNumber = text.toUpperCase().trim();
@@ -874,6 +907,11 @@ async function handleTrackingInput(from, text, session, user) {
       `Booking *${bookingNumber}* not found.\n\nPlease check the booking number and try again, or send "menu" to go back.`);
   }
 
+  return sendTrackingStatus(from, booking);
+}
+
+// Send the booking status summary (shared by typed and list-selected tracking)
+async function sendTrackingStatus(from, booking) {
   whatsappService.clearSession(from);
 
   const statusEmoji = {
@@ -1017,7 +1055,7 @@ async function sendJobDetails(from, bookingId) {
 
     const cargo = booking.cargoDetails || booking.cargo || {};
     const pickupDate = booking.route.pickup.date || booking.route.pickup.scheduledDate;
-    const total = booking.pricing?.totals?.total || booking.pricing?.total || booking.totalAmount || 0;
+    const earnings = Number(whatsappService.getTransporterEarnings(booking) || 0);
 
     const message = `📋 *Job Details*
 
@@ -1034,7 +1072,7 @@ ${booking.route.delivery.address}
 ${booking.route.delivery.deadline ? `⏰ Deadline: ${new Date(booking.route.delivery.deadline).toLocaleString()}` : ''}
 
 📏 *Distance:* ~${booking.route.distance || 'TBD'} km
-💰 *Your Earnings:* $${(total * 0.85).toFixed(2)}
+💰 *Your Earnings:* $${earnings.toFixed(2)}
 
 👤 *Shipper:* ${booking.shipper?.fullName || 'N/A'}
 ⭐ *Rating:* ${booking.shipper?.rating || 'New'}

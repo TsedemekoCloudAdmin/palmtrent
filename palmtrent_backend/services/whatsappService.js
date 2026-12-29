@@ -5,6 +5,21 @@ const axios = require('axios');
 const crypto = require('crypto');
 const { getIntegrationConfig } = require('./integrationSettingsService');
 
+// Meta only accepts free-form (text/interactive) messages within 24 hours of the
+// customer's last inbound message. Business-initiated notifications outside that
+// window must use a pre-approved template. Names can be overridden per environment;
+// body parameters are positional ({{1}}, {{2}}, ...) in the order passed below.
+const CUSTOMER_SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
+const PROACTIVE_TEMPLATES = {
+  bookingConfirmation: { env: 'WHATSAPP_TEMPLATE_BOOKING_CONFIRMATION', name: 'palmtrent_booking_confirmed' },
+  newJobAlert: { env: 'WHATSAPP_TEMPLATE_NEW_JOB_ALERT', name: 'palmtrent_new_job_alert' },
+  transporterAssigned: { env: 'WHATSAPP_TEMPLATE_TRANSPORTER_ASSIGNED', name: 'palmtrent_transporter_assigned' },
+  pickupStarted: { env: 'WHATSAPP_TEMPLATE_PICKUP_STARTED', name: 'palmtrent_pickup_started' },
+  deliveryCompleted: { env: 'WHATSAPP_TEMPLATE_DELIVERY_COMPLETED', name: 'palmtrent_delivery_completed' },
+  paymentReleased: { env: 'WHATSAPP_TEMPLATE_PAYMENT_RELEASED', name: 'palmtrent_payment_released' },
+  sosAlert: { env: 'WHATSAPP_TEMPLATE_SOS_ALERT', name: 'palmtrent_sos_alert' }
+};
+
 class WhatsAppService {
   constructor() {
     this.baseUrl = 'https://graph.facebook.com/v18.0';
@@ -18,6 +33,9 @@ class WhatsAppService {
 
     // Session timeout (30 minutes)
     this.sessionTimeout = 30 * 60 * 1000;
+
+    // Last inbound message time per phone (warm cache of WhatsappSession.lastInboundAt)
+    this.lastInboundAt = new Map();
   }
 
   async refreshConfig() {
@@ -125,12 +143,16 @@ class WhatsAppService {
     return session;
   }
 
-  // Clear session
+  // Clear session. Resets the conversation rather than deleting the document so the
+  // last-inbound timestamp (24h customer-service window) survives.
   clearSession(phoneNumber) {
     this.sessions.delete(phoneNumber);
     try {
       const WhatsappSession = require('../models/WhatsappSession');
-      WhatsappSession.deleteOne({ phoneNumber }).catch(() => {});
+      WhatsappSession.updateOne(
+        { phoneNumber },
+        { $set: { state: 'IDLE', context: {}, lastActivity: new Date() } }
+      ).catch(() => {});
     } catch (error) {
       // best-effort
     }
@@ -303,6 +325,87 @@ class WhatsAppService {
       console.error('WhatsApp send template error:', error.response?.data || error.message);
       return { success: false, error: error.message };
     }
+  }
+
+  // ============ 24-HOUR CUSTOMER-SERVICE WINDOW ============
+
+  // Record that the customer messaged us; opens/extends the 24h free-form window.
+  async recordInboundMessage(phoneNumber, at = new Date()) {
+    if (!phoneNumber) return;
+    const key = this.formatPhoneNumber(String(phoneNumber));
+    const timestamp = at instanceof Date && !Number.isNaN(at.getTime()) ? at : new Date();
+    this.lastInboundAt.set(key, timestamp.getTime());
+    try {
+      const WhatsappSession = require('../models/WhatsappSession');
+      await WhatsappSession.updateOne(
+        { phoneNumber: key },
+        { $set: { lastInboundAt: timestamp } },
+        { upsert: true }
+      );
+    } catch (error) {
+      console.error('WhatsApp inbound timestamp persist error:', error.message);
+    }
+  }
+
+  async isWithinCustomerServiceWindow(phoneNumber) {
+    if (!phoneNumber) return false;
+    const key = this.formatPhoneNumber(String(phoneNumber));
+    const cached = this.lastInboundAt.get(key);
+    if (cached && Date.now() - cached < CUSTOMER_SERVICE_WINDOW_MS) return true;
+
+    // Cache miss or stale: another instance may have recorded a newer message.
+    try {
+      const WhatsappSession = require('../models/WhatsappSession');
+      const doc = await WhatsappSession.findOne({ phoneNumber: key }, 'lastInboundAt');
+      const lastInbound = doc?.lastInboundAt ? new Date(doc.lastInboundAt).getTime() : null;
+      if (!lastInbound) return false;
+      this.lastInboundAt.set(key, lastInbound);
+      return Date.now() - lastInbound < CUSTOMER_SERVICE_WINDOW_MS;
+    } catch (error) {
+      console.error('WhatsApp inbound timestamp load error:', error.message);
+      return false;
+    }
+  }
+
+  getTemplateName(templateKey) {
+    const template = PROACTIVE_TEMPLATES[templateKey];
+    return (template && process.env[template.env]) || template?.name;
+  }
+
+  // Template text params may not be empty or contain newlines/tabs.
+  buildTemplateComponents(bodyParams = [], quickReplyPayloads = []) {
+    const components = [];
+    if (bodyParams.length) {
+      components.push({
+        type: 'body',
+        parameters: bodyParams.map(param => ({
+          type: 'text',
+          text: String(param ?? '').replace(/\s+/g, ' ').trim() || '-'
+        }))
+      });
+    }
+    quickReplyPayloads.forEach((payload, index) => {
+      components.push({
+        type: 'button',
+        sub_type: 'quick_reply',
+        index: String(index),
+        parameters: [{ type: 'payload', payload }]
+      });
+    });
+    return components;
+  }
+
+  // Send free-form inside the 24h window, otherwise fall back to the approved template.
+  async sendBusinessInitiated(to, templateKey, bodyParams, sendFreeForm, quickReplyPayloads = []) {
+    if (await this.isWithinCustomerServiceWindow(to)) {
+      return sendFreeForm();
+    }
+    return this.sendTemplateMessage(
+      to,
+      this.getTemplateName(templateKey),
+      process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'en',
+      this.buildTemplateComponents(bodyParams, quickReplyPayloads)
+    );
   }
 
   // Send image message
@@ -503,6 +606,13 @@ class WhatsAppService {
         case 'text':
           parsed.text = message.text.body;
           break;
+        case 'button':
+          // Quick-reply tap on a template message
+          parsed.buttonReply = {
+            id: message.button?.payload || message.button?.text || '',
+            title: message.button?.text
+          };
+          break;
         case 'interactive':
           if (message.interactive.type === 'button_reply') {
             parsed.buttonReply = {
@@ -562,10 +672,19 @@ class WhatsAppService {
     return booking.pricing?.totals?.total || booking.pricing?.total || booking.totalAmount || 0;
   }
 
+  // Actual transporter payout as priced on the booking (same basis escrow pays out on).
   getTransporterEarnings(booking) {
-    return booking.pricing?.feeAllocation?.transporter?.amount ||
-      booking.pricing?.totals?.transporterTotal ||
-      this.getBookingTotal(booking) * 0.85;
+    const pricing = booking.pricing || {};
+    const payout = Number(
+      pricing.feeAllocation?.transporter?.amount ||
+      pricing.totals?.transporterTotal ||
+      pricing.breakdown?.transporterEarnings ||
+      0
+    );
+    if (payout > 0) return payout;
+    // Legacy/partial pricing: total less whatever platform fee was recorded.
+    const platformFee = Number(pricing.totals?.platformTotal || pricing.breakdown?.platformFee || pricing.platformFee || 0);
+    return Math.max(0, this.getBookingTotal(booking) - platformFee);
   }
 
   getPickupDate(booking) {
@@ -591,11 +710,17 @@ Your booking is now being matched with available transporters. We'll notify you 
 
 Track your shipment anytime by visiting our app.`;
 
-    return this.sendTextMessage(to, message);
+    return this.sendBusinessInitiated(to, 'bookingConfirmation', [
+      booking.bookingNumber,
+      booking.route.pickup.address,
+      booking.route.delivery.address,
+      `$${booking.pricing.total.toFixed(2)}`
+    ], () => this.sendTextMessage(to, message));
   }
 
   // Send new job alert to transporter
   async sendNewJobAlert(to, booking) {
+    const earnings = Number(this.getTransporterEarnings(booking) || 0);
     const cargo = this.getCargoDetails(booking);
     const total = this.getBookingTotal(booking);
     const pickupDate = this.getPickupDate(booking);
@@ -609,7 +734,7 @@ Track your shipment anytime by visiting our app.`;
 📍 *Pickup:* ${booking.route.pickup.address}
 📍 *Delivery:* ${booking.route.delivery.address}
 📦 *Cargo:* ${booking.cargo.type} (${booking.cargo.weight} kg)
-💰 *Earnings:* $${(booking.pricing.total * 0.85).toFixed(2)}
+💰 *Earnings:* $${earnings.toFixed(2)}
 📅 *Pickup Date:* ${new Date(booking.route.pickup.scheduledDate).toLocaleDateString()}
 
 Are you interested in this job?`;
@@ -620,7 +745,13 @@ Are you interested in this job?`;
       { id: `details_${booking._id}`, title: 'View Details' }
     ];
 
-    return this.sendButtonsMessage(to, bodyText, buttons);
+    return this.sendBusinessInitiated(to, 'newJobAlert', [
+      booking.route.pickup.address,
+      booking.route.delivery.address,
+      `${booking.cargo.type} (${booking.cargo.weight} kg)`,
+      `$${earnings.toFixed(2)}`,
+      new Date(booking.route.pickup.scheduledDate).toLocaleDateString()
+    ], () => this.sendButtonsMessage(to, bodyText, buttons), buttons.map(button => button.id));
   }
 
   // Send transporter assigned notification to shipper
@@ -643,7 +774,13 @@ The transporter will arrive at the pickup location on ${new Date(booking.route.p
 
 You can track your shipment in real-time through our app.`;
 
-    return this.sendTextMessage(to, message);
+    return this.sendBusinessInitiated(to, 'transporterAssigned', [
+      booking.bookingNumber,
+      transporter.fullName,
+      transporter.phone,
+      [booking.assignedVehicle?.make, booking.assignedVehicle?.model, booking.assignedVehicle?.plateNumber].filter(Boolean).join(' '),
+      new Date(booking.route.pickup.scheduledDate).toLocaleDateString()
+    ], () => this.sendTextMessage(to, message));
   }
 
   // Send pickup started notification
@@ -660,7 +797,11 @@ Your shipment *${booking.bookingNumber}* has been picked up.
 
 Track your shipment in real-time through our app.`;
 
-    return this.sendTextMessage(to, message);
+    return this.sendBusinessInitiated(to, 'pickupStarted', [
+      booking.bookingNumber,
+      booking.route.pickup.address,
+      booking.route.delivery.address
+    ], () => this.sendTextMessage(to, message));
   }
 
   // Send delivery completed notification
@@ -683,7 +824,10 @@ Thank you for using Palmtrent! Please rate your experience in the app.
       { id: 'book_again', title: 'Book Again' }
     ];
 
-    return this.sendButtonsMessage(to, message, buttons);
+    return this.sendBusinessInitiated(to, 'deliveryCompleted', [
+      booking.bookingNumber,
+      booking.route.delivery.address
+    ], () => this.sendButtonsMessage(to, message, buttons));
   }
 
   // Send payment released notification to transporter
@@ -702,7 +846,10 @@ The funds should reflect in your account within 24 hours.
 
 Thank you for delivering with Palmtrent! 🚚`;
 
-    return this.sendTextMessage(to, message);
+    return this.sendBusinessInitiated(to, 'paymentReleased', [
+      booking.bookingNumber,
+      `$${amount.toFixed(2)}`
+    ], () => this.sendTextMessage(to, message));
   }
 
   // Send SOS alert
@@ -712,19 +859,29 @@ Thank you for delivering with Palmtrent! 🚚`;
       emergency.booking?._id?.toString() ||
       emergency.booking?.bookingReference ||
       'Unknown';
+    // Emergency documents use emergencyType/contactPhone; keep the legacy names as fallbacks.
+    const emergencyType = emergency.emergencyType || emergency.type || 'emergency';
+    const reportedBy = emergency.reportedBy || emergency.triggeredBy?.fullName || 'Palmtrent user';
+    const contact = emergency.contactNumber || emergency.contactPhone || 'Unknown';
 
     const message = `⚠️ *EMERGENCY ALERT* ⚠️
 
 An SOS has been triggered for booking *${emergency.bookingNumber}*.
 
 📍 *Location:* ${emergency.location?.address || 'Unknown'}
-🚨 *Type:* ${emergency.type}
-👤 *Reported By:* ${emergency.reportedBy}
-📞 *Contact:* ${emergency.contactNumber}
+🚨 *Type:* ${emergencyType}
+👤 *Reported By:* ${reportedBy}
+📞 *Contact:* ${contact}
 
 Emergency services have been notified. Please stay safe.`;
 
-    return this.sendTextMessage(to, message);
+    return this.sendBusinessInitiated(to, 'sosAlert', [
+      emergency.bookingNumber,
+      emergency.location?.address || 'Unknown',
+      emergencyType,
+      reportedBy,
+      contact
+    ], () => this.sendTextMessage(to, message));
   }
 }
 
