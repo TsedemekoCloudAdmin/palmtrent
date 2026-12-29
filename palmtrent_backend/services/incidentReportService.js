@@ -199,7 +199,7 @@ function claimGuidanceFor(incidentType, booking) {
   return {
     eligible: true,
     booking: booking._id,
-    message: `This booking${booking.bookingReference ? ` (${booking.bookingReference})` : ''} is insured. The shipper can file an insurance claim from the booking's Claims screen; attach these photos and any police case number.`
+    message: `This booking${booking.bookingReference ? ` (${booking.bookingReference})` : ''} is insured. The shipper can file an insurance claim with File a claim on this screen or the booking's job details; these photos and any police case number should be attached.`
   };
 }
 

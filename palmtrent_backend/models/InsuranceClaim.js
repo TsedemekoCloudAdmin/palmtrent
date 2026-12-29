@@ -314,8 +314,10 @@ insuranceClaimSchema.pre('save', function(next) {
 
 // Check if claim was reported within 24 hours
 insuranceClaimSchema.methods.checkReportingTimeline = function() {
-  if (this.incident.dateOccurred && this.createdAt) {
-    const hoursDiff = (this.createdAt - this.incident.dateOccurred) / (1000 * 60 * 60);
+  // createdAt is only set on first save, so a new claim is measured from now
+  const reportedAt = this.createdAt || new Date();
+  if (this.incident.dateOccurred) {
+    const hoursDiff = (reportedAt - this.incident.dateOccurred) / (1000 * 60 * 60);
     this.timeline.reportedWithin24Hours = hoursDiff <= 24;
   }
   return this.timeline.reportedWithin24Hours;

@@ -268,21 +268,163 @@ exports.createDispute = async (req, res) => {
   }
 };
 
-// Create a new insurance claim
+// Insurance cover runs from pickup to delivery, so claims are only filed once the
+// cargo has been collected.
+const CLAIMABLE_BOOKING_STATUSES = ['pickup_started', 'picked_up', 'in_progress', 'in_transit', 'arrived_delivery', 'delivered', 'completed', 'disputed'];
+const INSURANCE_INCIDENT_TYPES = ['damage', 'loss', 'theft', 'partial_loss', 'contamination', 'delay', 'other'];
+const MAX_CLAIM_ITEMS = 50;
+const MAX_CLAIM_DOCUMENTS = 10;
+// Allow for a phone clock that runs slightly ahead of the server
+const INCIDENT_CLOCK_SKEW_MS = 10 * 60 * 1000;
+
+function cleanText(value, maxLength) {
+  return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
+}
+
+function roundMoney(value) {
+  return Math.round(value * 100) / 100;
+}
+
+// The most the insurer covers on this booking: the issued policy's cover, else the
+// cover recorded at booking, else the declared cargo value. 0 means unknown.
+function coverageLimitFor(booking, policy) {
+  const candidates = [policy?.coverageAmount, booking.insurance?.coverage, booking.cargoDetails?.value];
+  const limit = candidates.map(Number).find(value => Number.isFinite(value) && value > 0);
+  return limit || 0;
+}
+
+function parseClaimItems(items) {
+  if (items === undefined || items === null) return { items: [] };
+  if (!Array.isArray(items)) return { error: 'itemsAffected must be a list' };
+  if (items.length > MAX_CLAIM_ITEMS) return { error: `List at most ${MAX_CLAIM_ITEMS} affected items` };
+
+  const parsed = [];
+  for (const [index, item] of items.entries()) {
+    const label = `Item ${index + 1}`;
+    const name = cleanText(item?.name, 200);
+    if (!name) return { error: `${label}: enter what was damaged or lost` };
+    const quantity = item?.quantity === undefined || item?.quantity === '' ? 1 : Number(item.quantity);
+    if (!Number.isFinite(quantity) || quantity <= 0) return { error: `${label}: quantity must be more than 0` };
+    const unitValue = item?.unitValue === undefined || item?.unitValue === '' ? undefined : Number(item.unitValue);
+    if (unitValue !== undefined && (!Number.isFinite(unitValue) || unitValue < 0)) {
+      return { error: `${label}: value must be a positive number` };
+    }
+    const totalValue = item?.totalValue === undefined || item?.totalValue === ''
+      ? roundMoney(quantity * (unitValue || 0))
+      : Number(item.totalValue);
+    if (!Number.isFinite(totalValue) || totalValue < 0) return { error: `${label}: value must be a positive number` };
+    parsed.push({
+      name,
+      quantity,
+      unitValue: unitValue === undefined ? undefined : roundMoney(unitValue),
+      totalValue: roundMoney(totalValue),
+      condition: cleanText(item?.condition, 200) || undefined
+    });
+  }
+  return { items: parsed };
+}
+
+// Evidence must be the caller's own /uploads/claims files (as for uploadDocument):
+// attaching a URL grants claim parties read access to that file.
+function parseClaimDocuments(documents, userId) {
+  if (documents === undefined || documents === null) return { documents: [] };
+  if (!Array.isArray(documents)) return { error: 'documents must be a list' };
+  if (documents.length > MAX_CLAIM_DOCUMENTS) return { error: `Attach at most ${MAX_CLAIM_DOCUMENTS} files` };
+
+  const parsed = [];
+  for (const document of documents) {
+    const url = ownClaimUploadPath(document?.url || document?.documentUrl, userId);
+    if (!url) {
+      return { error: 'Upload each file to /uploads/claims first, then attach the returned path' };
+    }
+    const type = document?.type || document?.documentType;
+    parsed.push({
+      type: CLAIM_DOCUMENT_TYPES.includes(type) ? type : 'other',
+      name: String(document?.name || document?.documentName || url.split('/').pop()).slice(0, 200),
+      url,
+      uploadedAt: new Date()
+    });
+  }
+  return { documents: parsed };
+}
+
+function hasClaimPhoto(claim) {
+  return (claim.documents || []).some(document => String(document?.type || '').startsWith('photo'));
+}
+
+// Moves a draft insurance claim to submitted and holds the job payment in escrow
+// while Palmtrent and the insurer handle it. The caller saves the claim.
+async function markClaimSubmitted(claim, booking, userId) {
+  claim.status = 'submitted';
+  claim.timeline.submittedAt = new Date();
+  if (booking) {
+    await holdEscrowForClaim(
+      booking,
+      claim,
+      userId,
+      claim.incident?.type || 'insurance_claim',
+      claim.incident?.description || 'Insurance claim submitted'
+    );
+  }
+}
+
+function notifyClaimSubmitted(claim) {
+  return notifyClaimUsers(
+    [claim.claimant?.user],
+    claim,
+    'Insurance claim received',
+    `Claim ${claim.claimReference} was submitted. Palmtrent will review it and send it to your insurer.`
+  );
+}
+
+// Create a new insurance claim. With submit: true (the mobile form) the claim is
+// submitted straight away; otherwise it stays a draft until /:claimId/submit.
 exports.createClaim = async (req, res) => {
   try {
     const { bookingId } = req.params;
     const userId = req.user.id;
+    const body = req.body || {};
+    const submit = body.submit === true || body.submit === 'true';
+    const badRequest = (message, data) => res.status(400).json({ success: false, message, ...(data ? { data } : {}) });
 
-    const {
-      incidentType,
-      incidentDescription,
-      incidentDate,
-      locationDescription,
-      itemsAffected,
-      claimedValue,
-      policeReportNumber
-    } = req.body;
+    const incidentType = body.incidentType;
+    if (!INSURANCE_INCIDENT_TYPES.includes(incidentType)) {
+      return badRequest('Choose what happened: damage, loss, theft or other');
+    }
+    const incidentDescription = cleanText(body.incidentDescription, 4000);
+    if (incidentDescription.length < 10) {
+      return badRequest('Describe what happened (at least 10 characters)');
+    }
+    const incidentDate = new Date(body.incidentDate);
+    if (!body.incidentDate || Number.isNaN(incidentDate.getTime())) {
+      return badRequest('Enter the date and time of the incident');
+    }
+    if (incidentDate.getTime() > Date.now() + INCIDENT_CLOCK_SKEW_MS) {
+      return badRequest('The incident date cannot be in the future');
+    }
+    const locationDescription = cleanText(body.locationDescription, 500);
+    const policeReportNumber = cleanText(body.policeReportNumber, 100);
+    if (incidentType === 'theft' && !policeReportNumber) {
+      return badRequest('A police report number is required for theft claims');
+    }
+    if (submit && body.declarationAccepted !== true) {
+      return badRequest('Confirm the declaration that the information in your claim is true');
+    }
+
+    const itemResult = parseClaimItems(body.itemsAffected);
+    if (itemResult.error) return badRequest(itemResult.error);
+    const itemsAffected = itemResult.items;
+
+    const documentResult = parseClaimDocuments(body.documents, userId);
+    if (documentResult.error) return badRequest(documentResult.error);
+
+    const itemsTotal = roundMoney(itemsAffected.reduce((sum, item) => sum + (item.totalValue || 0), 0));
+    const claimedValue = body.claimedValue === undefined || body.claimedValue === null || body.claimedValue === ''
+      ? itemsTotal
+      : Number(body.claimedValue);
+    if (!Number.isFinite(claimedValue) || claimedValue <= 0) {
+      return badRequest('Enter the amount you are claiming');
+    }
 
     // Get booking with insurance details
     const booking = await Booking.findById(bookingId)
@@ -296,23 +438,24 @@ exports.createClaim = async (req, res) => {
       });
     }
 
-    // Check if booking has insurance
-    if (!booking.insurance?.required && !booking.insurance?.selected) {
-      return res.status(400).json({
-        success: false,
-        message: 'This booking does not have insurance coverage'
-      });
-    }
-
     // Determine claimant role
-    const isShipper = booking.user._id.toString() === userId;
-    const isTransporter = booking.transporter?._id?.toString() === userId;
+    const isShipper = idOf(booking.user) === userId || idOf(booking.shipper) === userId;
+    const isTransporter = idOf(booking.transporter) === userId;
 
     if (!isShipper && !isTransporter) {
       return res.status(403).json({
         success: false,
         message: 'You are not authorized to file a claim for this booking'
       });
+    }
+
+    // Check if booking has insurance
+    if (!booking.insurance?.required && !booking.insurance?.selected) {
+      return badRequest('This booking does not have insurance coverage. Raise a dispute with Palmtrent instead.');
+    }
+
+    if (!CLAIMABLE_BOOKING_STATUSES.includes(booking.status)) {
+      return badRequest('Insurance cover starts at pickup. A claim can be filed once the cargo has been collected.');
     }
 
     // Check if claim already exists (platform disputes and withdrawn claims don't count)
@@ -324,16 +467,27 @@ exports.createClaim = async (req, res) => {
     });
 
     if (existingClaim) {
-      return res.status(400).json({
-        success: false,
-        message: 'A claim has already been filed for this booking',
-        data: { claimReference: existingClaim.claimReference }
+      return badRequest('A claim has already been filed for this booking', {
+        claimId: existingClaim._id,
+        claimReference: existingClaim.claimReference
       });
     }
 
     // Link the issued policy and its insurer so the claim can be sent to them
     const issuedPolicy = await insurerClaimService.resolvePolicy({ booking: booking._id }, booking);
     const provider = await insurerClaimService.resolveProvider({}, booking, issuedPolicy);
+
+    const coverageLimit = coverageLimitFor(booking, issuedPolicy);
+    if (coverageLimit && claimedValue > coverageLimit) {
+      return badRequest(
+        `The amount claimed (USD ${roundMoney(claimedValue).toFixed(2)}) is more than this booking's insurance cover of USD ${roundMoney(coverageLimit).toFixed(2)}`,
+        { coverageLimit }
+      );
+    }
+
+    if (submit && !documentResult.documents.some(document => document.type.startsWith('photo'))) {
+      return badRequest('At least one photo is required to submit the claim');
+    }
 
     // Create claim
     const claim = new InsuranceClaim({
@@ -360,19 +514,26 @@ exports.createClaim = async (req, res) => {
       incident: {
         type: incidentType,
         description: incidentDescription,
-        dateOccurred: new Date(incidentDate),
-        locationDescription,
+        dateOccurred: incidentDate,
+        locationDescription: locationDescription || undefined,
         reportedToPolice: !!policeReportNumber,
-        policeReportNumber
+        policeReportNumber: policeReportNumber || undefined
       },
       cargo: {
         description: booking.cargoDetails?.description,
         declaredValue: booking.cargoDetails?.value,
-        claimedValue,
-        itemsAffected: itemsAffected || []
+        claimedValue: roundMoney(claimedValue),
+        itemsAffected
       },
+      documents: documentResult.documents,
       status: 'draft',
-      metadata: { caseType: 'insurance_claim' }
+      timeline: { incidentDate },
+      metadata: {
+        caseType: 'insurance_claim',
+        coverageLimit: coverageLimit || undefined,
+        ...(cleanText(body.safetyReportId, 64) ? { safetyReport: cleanText(body.safetyReportId, 64) } : {}),
+        ...(body.declarationAccepted === true ? { declaration: { accepted: true, acceptedAt: new Date() } } : {})
+      }
     });
 
     // Check if reported within 24 hours
@@ -381,15 +542,25 @@ exports.createClaim = async (req, res) => {
     // Set SLA deadlines
     claim.setSLADeadlines();
 
+    if (submit) await markClaimSubmitted(claim, booking, userId);
+
     await claim.save();
+
+    if (submit) await notifyClaimSubmitted(claim);
 
     res.status(201).json({
       success: true,
+      message: submit
+        ? 'Claim submitted. Palmtrent will review it and send it to your insurer.'
+        : 'Claim created. Please upload supporting documents to submit.',
       data: {
         claimId: claim._id,
         claimReference: claim.claimReference,
         status: claim.status,
-        message: 'Claim created. Please upload supporting documents to submit.'
+        documents: claim.documents.length,
+        message: submit
+          ? 'Claim submitted. Palmtrent will review it and send it to your insurer.'
+          : 'Claim created. Please upload supporting documents to submit.'
       }
     });
 
@@ -497,36 +668,19 @@ exports.submitClaim = async (req, res) => {
     }
 
     // Validate required documents
-    const hasPhoto = claim.documents.some(d => d.type.startsWith('photo'));
-    if (!hasPhoto) {
+    if (!hasClaimPhoto(claim)) {
       return res.status(400).json({
         success: false,
         message: 'At least one photo is required to submit the claim'
       });
     }
 
-    claim.status = 'submitted';
-    claim.timeline.submittedAt = new Date();
-
     const booking = await Booking.findById(claim.booking);
-    if (booking) {
-      await holdEscrowForClaim(
-        booking,
-        claim,
-        userId,
-        claim.incident?.type || 'insurance_claim',
-        claim.incident?.description || 'Insurance claim submitted'
-      );
-    }
+    await markClaimSubmitted(claim, booking, userId);
 
     await claim.save();
 
-    await notifyClaimUsers(
-      [claim.claimant?.user],
-      claim,
-      'Insurance claim received',
-      `Claim ${claim.claimReference} was submitted. Palmtrent will review it and send it to your insurer.`
-    );
+    await notifyClaimSubmitted(claim);
 
     res.json({
       success: true,
