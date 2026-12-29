@@ -102,7 +102,7 @@ const PendingJobsScreen = ({ navigation }) => {
   };
 
   const handleNavigate = (job) => {
-    navigation.navigate('Tracking', { shipmentId: job._id });
+    navigation.navigate('TrackShipment', { shipmentId: job._id, bookingId: job.booking?._id || job.booking });
   };
 
   const getStatusColor = (status) => {

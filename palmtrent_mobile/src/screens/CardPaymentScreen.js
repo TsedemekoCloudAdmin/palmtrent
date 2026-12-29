@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -62,6 +62,14 @@ const CardPaymentScreen = ({ route, navigation, onNavigate, bookingData, updateB
   const [email, setEmail] = useState(user?.email || '');
 
   const isEcocash = paymentMethod === 'ecocash';
+
+  // Stops the status poll once the user leaves this screen.
+  const mountedRef = useRef(true);
+  const pollTimerRef = useRef(null);
+  useEffect(() => () => {
+    mountedRef.current = false;
+    if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+  }, []);
 
   useEffect(() => {
     initializePayment();
@@ -212,40 +220,43 @@ const CardPaymentScreen = ({ route, navigation, onNavigate, bookingData, updateB
   };
 
   const pollPaymentStatus = async (reference) => {
-    try {
-      let attempts = 0;
-      const maxAttempts = 36; // 3 minutes at 5-second intervals
+    let attempts = 0;
+    const maxAttempts = 36; // 3 minutes at 5-second intervals
+    if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
 
-      const poll = async () => {
-        attempts++;
-
+    // Each attempt handles its own errors: later attempts run from a timer,
+    // where a thrown error would otherwise be an unhandled rejection and the
+    // screen would spin forever.
+    const poll = async () => {
+      if (!mountedRef.current) return;
+      attempts++;
+      try {
         const statusResponse = await apiService.get(`/payments/status/${reference}`);
-        
-        if (statusResponse.success) {
-          const { status, paid } = statusResponse.data;
+        if (!mountedRef.current) return;
 
-          if (paid || status === 'paid' || status === 'confirmed') {
-            await handlePaymentSuccess(reference);
-          } else if (status === 'failed' || status === 'cancelled') {
-            throw new Error(`Payment was ${status}`);
-          } else if (attempts < maxAttempts) {
-            // Continue polling
-            setTimeout(poll, 5000);
-          } else {
-            throw new Error('Payment timeout. Please check your transaction history.');
-          }
-        } else {
+        if (!statusResponse.success) {
           throw new Error('Failed to check payment status');
         }
-      };
+        const { status, paid } = statusResponse.data || {};
 
-      await poll();
+        if (paid || status === 'paid' || status === 'confirmed') {
+          await handlePaymentSuccess(reference);
+        } else if (status === 'failed' || status === 'cancelled') {
+          throw new Error(`Payment was ${status}`);
+        } else if (attempts < maxAttempts) {
+          pollTimerRef.current = setTimeout(poll, 5000);
+        } else {
+          throw new Error('Payment timeout. Please check your transaction history.');
+        }
+      } catch (error) {
+        if (!mountedRef.current) return;
+        console.error('Polling error:', error);
+        Alert.alert('Payment Status', error.message || 'Failed to verify payment status.');
+        setProcessing(false);
+      }
+    };
 
-    } catch (error) {
-      console.error('Polling error:', error);
-      Alert.alert('Payment Status', error.message || 'Failed to verify payment status.');
-      setProcessing(false);
-    }
+    await poll();
   };
 
   const handlePaymentSuccess = async (reference) => {

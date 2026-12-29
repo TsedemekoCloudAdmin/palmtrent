@@ -1,6 +1,7 @@
 import React, { createContext, useState, useEffect } from 'react';
 import apiService from '../services/apiService'; // Import the service directly
 import pushNotificationService from '../services/pushNotificationService';
+import socketService from '../services/socketService';
 
 // Create Auth Context
 const AuthContext = createContext();
@@ -13,6 +14,15 @@ export const AuthProvider = ({ children }) => {
   // Load user on app start
   useEffect(() => {
     loadUser();
+    // A 401 on any authenticated request clears the stored token; drop the
+    // in-memory user too so the app returns to the login screen.
+    apiService.onSessionExpired = () => {
+      socketService.disconnect();
+      setUser(null);
+    };
+    return () => {
+      apiService.onSessionExpired = null;
+    };
   }, []);
 
   useEffect(() => {
@@ -46,7 +56,16 @@ export const AuthProvider = ({ children }) => {
       }
     } catch (error) {
       console.error('Error loading user:', error);
-      await logout();
+      // Only sign out when the session is actually invalid. A cold start with
+      // no signal (or a slow server) should keep the user signed in using the
+      // profile cached at last login instead of throwing them out.
+      const stillHasToken = await apiService.getToken();
+      const cachedUser = stillHasToken ? await apiService.getUserData() : null;
+      if (cachedUser) {
+        setUser(cachedUser);
+      } else {
+        await logout();
+      }
     } finally {
       setIsInitializing(false);
     }
@@ -128,8 +147,24 @@ export const AuthProvider = ({ children }) => {
 
   const logout = async () => {
     await pushNotificationService.unregister();
+    // Drop the realtime connection so the next user does not inherit a
+    // socket authenticated as this one.
+    socketService.disconnect();
     await apiService.removeToken();
     setUser(null);
+  };
+
+  // Re-fetch the profile in place (e.g. after verification is approved)
+  // without the full-screen startup state that loadUser triggers.
+  const refreshUser = async () => {
+    try {
+      const response = await apiService.getCurrentUser();
+      if (response.success && response.data) {
+        setUser(response.data?.user || response.data);
+      }
+    } catch (error) {
+      console.warn('Refresh user failed:', error.message);
+    }
   };
 
   const updateUser = (updatedData) => {
@@ -148,6 +183,7 @@ export const AuthProvider = ({ children }) => {
     forgotPassword,
     logout,
     updateUser,
+    refreshUser,
     loadUser
   };
 

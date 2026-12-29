@@ -188,7 +188,7 @@ export const DisputeScreen = () => {
           [
             {
               text: 'OK',
-              onPress: () => navigation.navigate('History')
+              onPress: () => navigation.navigate('MyBookings')
             },
             {
               text: 'View status',

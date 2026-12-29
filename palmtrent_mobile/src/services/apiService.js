@@ -23,6 +23,9 @@ class ApiService {
   constructor() {
     this.baseURL = API_BASE_URL;
     this.timeout = 30000; // 30 seconds
+    // Set by AuthContext so an expired session returns the user to login
+    // instead of leaving them on screens whose every request now fails.
+    this.onSessionExpired = null;
   }
 
   async request(endpoint, options = {}, data) {
@@ -85,12 +88,21 @@ class ApiService {
         // Handle specific HTTP status codes
         switch (response.status) {
           case 401:
+            // Credential checks (login, register, password reset) return 401 with a
+            // specific message; only treat 401 as an expired session when the
+            // request was sent with a token and was not an auth credential call.
+            if (!token || /^\/auth\/(login|register|forgot-password|reset-password)/.test(endpoint)) {
+              throw new Error(data.message || 'Invalid credentials.');
+            }
             await this.removeToken();
+            if (typeof this.onSessionExpired === 'function') {
+              try { this.onSessionExpired(); } catch (handlerError) { /* ignore */ }
+            }
             throw new Error('Session expired. Please log in again.');
           case 403:
             throw new Error(data.message || 'You do not have permission to perform this action.');
           case 404:
-            throw new Error('Resource not found.');
+            throw new Error(data.message || 'Resource not found.');
           case 422:
             throw new Error(data.message || 'Validation error occurred.');
           case 429:
@@ -382,10 +394,14 @@ class ApiService {
   }
 
   async changePassword(currentPassword, newPassword) {
-    return this.request('/auth/change-password', {
+    const response = await this.request('/auth/change-password', {
       method: 'POST',
       body: JSON.stringify({ currentPassword, newPassword }),
     });
+    // A password change ends older sessions, so keep the new token the server returns
+    const token = response?.token || response?.data?.token;
+    if (token) await this.setToken(token);
+    return response;
   }
 
   async exportMyData() {
@@ -910,17 +926,6 @@ class ApiService {
     });
   }
 
-  async getCorporateUsers() {
-    return this.request('/corporate/users');
-  }
-
-  async inviteCorporateUser(userData) {
-    return this.request('/corporate/users/invite', {
-      method: 'POST',
-      body: JSON.stringify(userData),
-    });
-  }
-
   // Vehicle endpoints (for transporters and trailer owners)
   async getMyVehicles() {
     return this.request('/vehicles/my-vehicles');
@@ -1180,13 +1185,6 @@ async inviteDriverToApp(driverId) {
 }
 
 // Update status methods
-async updateVehicleStatus(vehicleId, status) {
-  return this.request(`/vehicles/${vehicleId}/status`, {
-    method: 'PUT',
-    body: JSON.stringify({ status }),
-  });
-}
-
   async updateDriverStatus(driverId, status) {
     return this.request(`/drivers/${driverId}/status`, {
       method: 'PUT',

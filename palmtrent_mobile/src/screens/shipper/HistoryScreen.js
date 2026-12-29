@@ -106,7 +106,7 @@ const HistoryScreen = ({ navigation }) => {
             shipper: shipment.shipper
           }));
         }
-      } else if (user?.userType === 'trailer_owner') {
+      } else if (['trailer_owner', 'rental_owner'].includes(user?.userType)) {
         // For trailer owners, fetch their rentals
         response = await apiService.request('/rentals/my-rentals');
         if (response.success) {
@@ -311,7 +311,7 @@ const HistoryScreen = ({ navigation }) => {
 
   const getItemLabel = () => {
     if (user?.userType === 'transporter') return 'jobs';
-    if (user?.userType === 'trailer_owner') return 'rentals';
+    if (['trailer_owner', 'rental_owner'].includes(user?.userType)) return 'rentals';
     return 'bookings';
   };
 
@@ -320,7 +320,7 @@ const HistoryScreen = ({ navigation }) => {
       <MaterialIcons name="history" size={64} color="#d1d5db" />
       <Text style={styles.emptyTitle}>
         {user?.userType === 'transporter' ? 'No Jobs Found' :
-         user?.userType === 'trailer_owner' ? 'No Rentals Found' : 'No Bookings Found'}
+         ['trailer_owner', 'rental_owner'].includes(user?.userType) ? 'No Rentals Found' : 'No Bookings Found'}
       </Text>
       <Text style={styles.emptySubtitle}>
         {activeFilter === 'all'
@@ -364,11 +364,11 @@ const HistoryScreen = ({ navigation }) => {
         )}
         <Text style={styles.headerTitle}>
           {user?.userType === 'transporter' ? 'Job History' :
-           user?.userType === 'trailer_owner' ? 'Rental History' : 'Booking History'}
+           ['trailer_owner', 'rental_owner'].includes(user?.userType) ? 'Rental History' : 'Booking History'}
         </Text>
         <Text style={styles.headerSubtitle}>
           {stats.total} total {user?.userType === 'transporter' ? 'jobs' :
-           user?.userType === 'trailer_owner' ? 'rentals' : 'bookings'}
+           ['trailer_owner', 'rental_owner'].includes(user?.userType) ? 'rentals' : 'bookings'}
         </Text>
       </View>
 

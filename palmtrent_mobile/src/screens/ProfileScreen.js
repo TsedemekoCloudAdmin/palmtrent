@@ -106,7 +106,7 @@ const ProfileScreen = ({ navigation }) => {
       let endpoint = '/transporter/dashboard-stats';
       if (user?.userType === 'shipper') {
         endpoint = '/shipper/dashboard-stats';
-      } else if (user?.userType === 'trailer_owner') {
+      } else if (user?.userType === 'trailer_owner' || user?.userType === 'rental_owner') {
         endpoint = '/trailer-owner/dashboard-stats';
       } else if (user?.userType === 'corporate') {
         endpoint = '/corporate/dashboard-stats';
@@ -835,6 +835,14 @@ const ProfileScreen = ({ navigation }) => {
                 label="Manage Subscription"
                 onPress={() => setShowSubscriptionModal(true)}
               />
+              {user?.userType === 'transporter'
+                && !(user?.isVerified || ['approved', 'verified', 'pending'].includes(user?.verification?.status)) && (
+                <ActionItem
+                  icon="verified-user"
+                  label="Complete Verification"
+                  onPress={() => navigation.navigate('TransporterVerification')}
+                />
+              )}
               <ActionItem
                 icon="history"
                 label="Activity History"

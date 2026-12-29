@@ -17,6 +17,20 @@ class SocketService {
   // Initialize socket connection
   async connect() {
     try {
+      // Several screens call connect(); reuse the existing socket rather than
+      // opening a second one (which leaked connections and doubled events).
+      if (this.socket) {
+        if (this.isConnected) return true;
+        const pending = this.socket;
+        return new Promise((resolve) => {
+          let settled = false;
+          const finish = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+          pending.once('connect', () => finish(true));
+          pending.once('connect_error', () => finish(false));
+          setTimeout(() => finish(this.isConnected), 10000);
+        });
+      }
+
       const token = await AsyncStorage.getItem('userToken') || await AsyncStorage.getItem('token');
 
       if (!token) {

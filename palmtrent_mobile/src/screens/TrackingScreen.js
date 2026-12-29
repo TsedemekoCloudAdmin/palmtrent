@@ -178,7 +178,7 @@ const TrackingScreen = ({ navigation, onNavigate, route }) => {
   const [assigningVehicle, setAssigningVehicle] = useState(false);
   const mapRef = useRef(null);
 
-  const isTrailerOwner = user?.userType === 'trailer_owner';
+  const isTrailerOwner = user?.userType === 'trailer_owner' || user?.userType === 'rental_owner';
 
   const fetchShipmentData = useCallback(async () => {
     try {

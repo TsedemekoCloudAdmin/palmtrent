@@ -52,7 +52,7 @@ const HomeScreen = ({ navigation }) => {
   // Determine user type
   const isCorporate = user?.userType === 'corporate';
   const isTransporter = user?.userType === 'transporter';
-  const isTrailerOwner = user?.userType === 'trailer_owner';
+  const isTrailerOwner = user?.userType === 'trailer_owner' || user?.userType === 'rental_owner';
   const isShipper = user?.userType === 'shipper' || isCorporate;
   const isClerk = user?.userType === 'clerk' || user?.userType === 'admin';
 

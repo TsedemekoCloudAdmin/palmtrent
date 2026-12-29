@@ -211,7 +211,7 @@ const CorporateAccountSetupScreen = ({ navigation }) => {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => (navigation?.canGoBack?.() ? navigation.goBack() : navigateTo('Home'))}
+          onPress={() => (navigation?.canGoBack?.() ? navigation.goBack() : navigateTo('MainTabs'))}
         >
           <MaterialIcons name="arrow-back" size={24} color="white" />
           <Text style={styles.backButtonText}>Back</Text>

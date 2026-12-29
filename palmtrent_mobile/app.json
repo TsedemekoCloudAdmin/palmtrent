@@ -20,7 +20,12 @@
       "infoPlist": {
         "NSCameraUsageDescription": "PalmTrent uses the camera to capture verification documents, cargo photos, and proof of delivery.",
         "NSPhotoLibraryUsageDescription": "PalmTrent uses your photo library to upload verification documents, cargo photos, and claim evidence.",
-        "NSLocationWhenInUseUsageDescription": "PalmTrent uses your location to support shipment tracking and transport job updates."
+        "NSLocationWhenInUseUsageDescription": "PalmTrent uses your location to support shipment tracking and transport job updates.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "PalmTrent shares your location with the shipper while you are on an active delivery, including when the app is in the background.",
+        "UIBackgroundModes": [
+          "location",
+          "remote-notification"
+        ]
       }
     },
     "android": {
@@ -33,8 +38,14 @@
       "permissions": [
         "ACCESS_COARSE_LOCATION",
         "ACCESS_FINE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_LOCATION",
         "CAMERA",
         "POST_NOTIFICATIONS"
+      ],
+      "blockedPermissions": [
+        "android.permission.RECORD_AUDIO"
       ]
     },
     "web": {
@@ -48,10 +59,37 @@
       "googleMapsReferrer": "https://maps.palmtrent.app/"
     },
     "plugins": [
-      "expo-camera",
-      "expo-image-picker",
-      "expo-location",
-      "expo-notifications"
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "PalmTrent uses the camera to capture verification documents, cargo photos, and proof of delivery.",
+          "recordAudioAndroid": false
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "PalmTrent uses your photo library to upload verification documents, cargo photos, and claim evidence.",
+          "cameraPermission": "PalmTrent uses the camera to capture verification documents, cargo photos, and proof of delivery.",
+          "microphonePermission": false
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "PalmTrent uses your location to support shipment tracking and transport job updates.",
+          "locationAlwaysAndWhenInUsePermission": "PalmTrent shares your location with the shipper while you are on an active delivery, including when the app is in the background.",
+          "isIosBackgroundLocationEnabled": true,
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "color": "#F37021"
+        }
+      ]
     ]
   }
 }

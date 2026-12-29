@@ -15,16 +15,22 @@
 import Constants from 'expo-constants';
 
 const extra = Constants.expoConfig?.extra || {};
-const apiKey = extra.googleMapsApiKey;
-
-// Origin the WebView reports as the page URL. Used as the HTTP referrer for
-// the Maps JavaScript API so the browser key can be restricted to it.
-export const MAPS_WEBVIEW_BASE_URL = extra.googleMapsReferrer || 'https://maps.palmtrent.app/';
 
 const isPlaceholder = (value) => {
   const text = String(value || '').trim().toUpperCase();
   return !text || text.includes('PLACEHOLDER') || text.includes('REPLACE') || text.startsWith('YOUR_');
 };
+
+// app.json's extra.googleMapsApiKey wins; while it is still the placeholder an
+// EXPO_PUBLIC_GOOGLE_MAPS_API_KEY build env var (e.g. set in eas.json or as an
+// EAS environment variable) is used instead, so the key need not be committed.
+const apiKey = isPlaceholder(extra.googleMapsApiKey)
+  ? (process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY || extra.googleMapsApiKey)
+  : extra.googleMapsApiKey;
+
+// Origin the WebView reports as the page URL. Used as the HTTP referrer for
+// the Maps JavaScript API so the browser key can be restricted to it.
+export const MAPS_WEBVIEW_BASE_URL = extra.googleMapsReferrer || 'https://maps.palmtrent.app/';
 
 export const getGoogleMapsApiKey = () => apiKey;
 

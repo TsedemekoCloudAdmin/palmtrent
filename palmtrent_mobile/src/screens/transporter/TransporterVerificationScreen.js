@@ -45,7 +45,7 @@ const parseDayMonthYear = (value) => {
 };
 
 const TransporterVerificationScreen = ({ navigation }) => {
-  const { user, token } = useAuth();
+  const { user, token, refreshUser } = useAuth();
   const [currentStep, setCurrentStep] = useState(1);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -339,6 +339,9 @@ const TransporterVerificationScreen = ({ navigation }) => {
       const response = await apiService.uploadRequest('/transporter/verify', uploadFormData);
 
       if (response.success) {
+        // Pull the new 'pending' verification status into the session so job
+        // screens stop offering the submission again.
+        if (refreshUser) refreshUser();
         Alert.alert(
           'Verification Submitted',
           'Your verification documents have been submitted. We will review them within 24-48 hours.',

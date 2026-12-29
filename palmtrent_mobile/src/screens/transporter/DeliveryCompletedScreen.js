@@ -190,7 +190,9 @@ export const DeliveryCompletedScreen = ({ navigation, route, onNavigate }) => {
             
             <TouchableOpacity
               style={[styles.button, styles.secondaryButton]}
-              onPress={() => navigateTo('Home')}
+              onPress={() => (navigation
+                ? navigation.reset({ index: 0, routes: [{ name: 'MainTabs' }] })
+                : navigateTo('Home'))}
               activeOpacity={0.7}
             >
               <Text style={styles.secondaryButtonText}>Go to Dashboard</Text>

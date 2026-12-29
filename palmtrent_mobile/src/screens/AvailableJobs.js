@@ -33,7 +33,7 @@ const isUsableSubscription = (subscription) => {
 };
 
 const AvailableJobsScreen = ({ navigation, onNavigate }) => {
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
   const [selectedFilter, setSelectedFilter] = useState('all');
   const [jobs, setJobs] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -55,6 +55,14 @@ const AvailableJobsScreen = ({ navigation, onNavigate }) => {
       : !hasActiveSubscription
         ? 'An active paid transporter subscription is required before you can accept jobs.'
         : '';
+  // Where the user goes to clear the blocker (verification submission or a
+  // subscription plan). A submitted verification awaiting review has no action.
+  const verificationPending = ['pending', 'submitted', 'under_review'].includes(user?.verification?.status);
+  const accessAction = !transporterVerified
+    ? (verificationPending ? null : { screen: 'TransporterVerification', label: 'Submit verification documents' })
+    : (!subscriptionLoading && !hasActiveSubscription)
+      ? { screen: 'SubscriptionOnboarding', label: 'Choose a subscription plan' }
+      : null;
 
   const fetchSubscription = useCallback(async () => {
     try {
@@ -147,7 +155,9 @@ const AvailableJobsScreen = ({ navigation, onNavigate }) => {
     setRefreshing(true);
     fetchJobs();
     fetchSubscription();
-  }, [fetchJobs, fetchSubscription]);
+    // Pick up a verification approval without restarting the app.
+    if (!transporterVerified && refreshUser) refreshUser();
+  }, [fetchJobs, fetchSubscription, transporterVerified, refreshUser]);
 
   const formatPickupDate = (dateStr) => {
     if (!dateStr) return 'Flexible';
@@ -380,14 +390,22 @@ const AvailableJobsScreen = ({ navigation, onNavigate }) => {
         {/* Jobs List */}
         <View style={styles.section}>
           {accessBlocker ? (
-            <View style={styles.accessNotice}>
+            <TouchableOpacity
+              style={styles.accessNotice}
+              activeOpacity={0.8}
+              disabled={!accessAction}
+              onPress={() => accessAction && navigation?.navigate(accessAction.screen)}
+            >
               <MaterialIcons
                 name={transporterVerified ? 'workspace-premium' : 'verified-user'}
                 size={22}
                 color="#0C2D48"
               />
-              <Text style={styles.accessNoticeText}>{accessBlocker}</Text>
-            </View>
+              <Text style={styles.accessNoticeText}>
+                {accessBlocker}
+                {accessAction ? `\n${accessAction.label} ›` : ''}
+              </Text>
+            </TouchableOpacity>
           ) : null}
           {filteredJobs.length > 0 ? (
             <View style={styles.jobsList}>

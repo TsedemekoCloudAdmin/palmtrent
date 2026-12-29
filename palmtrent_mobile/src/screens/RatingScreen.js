@@ -146,7 +146,7 @@ export const RatingScreen = ({ route, navigation, onNavigate }) => {
               text: 'OK',
               onPress: () => {
                 if (navigation) {
-                  navigation.navigate('MainTabs', { screen: 'Home' });
+                  navigation.navigate('MainTabs'); // drivers/clerks have no 'Home' tab
                 } else if (onNavigate) {
                   onNavigate('home');
                 }
@@ -168,7 +168,7 @@ export const RatingScreen = ({ route, navigation, onNavigate }) => {
 
   const handleSkip = () => {
     if (navigation) {
-      navigation.navigate('MainTabs', { screen: 'Home' });
+      navigation.navigate('MainTabs'); // drivers/clerks have no 'Home' tab
     } else if (onNavigate) {
       onNavigate('home');
     }

@@ -12,6 +12,8 @@ import apiService from './apiService';
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
     shouldShowAlert: true,
+    shouldShowBanner: true,
+    shouldShowList: true,
     shouldPlaySound: true,
     shouldSetBadge: true,
   }),
@@ -30,6 +32,12 @@ class PushNotificationService {
       if (!Device.isDevice) {
         console.log('Push notifications require a physical device');
         return null;
+      }
+
+      // Android 13+ only shows the notification permission prompt once a
+      // channel exists, so create the channels before asking.
+      if (Platform.OS === 'android') {
+        await this.setupAndroidChannel();
       }
 
       // Check existing permissions
@@ -60,11 +68,6 @@ class PushNotificationService {
 
       // Send token to backend
       await this.sendTokenToServer(this.expoPushToken);
-
-      // Configure Android channel
-      if (Platform.OS === 'android') {
-        await this.setupAndroidChannel();
-      }
 
       return this.expoPushToken;
     } catch (error) {
