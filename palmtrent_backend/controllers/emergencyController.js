@@ -33,6 +33,55 @@ const ROADSIDE_TYPES = new Set(['breakdown', 'vehicle_recovery', 'roadside_assis
 const EXTERNAL_MEDICAL_TYPES = new Set(['accident', 'medical', 'police', 'fire']);
 const ADMIN_ONLY_TYPES = new Set(['hijacking', 'theft', 'harassment', 'road_block', 'weather', 'other']);
 
+const ACTIVE_SHIPMENT_STATUSES = ['assigned', 'matched', 'en_route_pickup', 'picked_up', 'in_transit', 'arrived_delivery', 'incident'];
+
+const toIdString = (value) => {
+  if (!value) return null;
+  return String(value._id || value);
+};
+
+function isPlatformStaff(user) {
+  return user?.userType === 'admin' ||
+    user?.userType === 'clerk' ||
+    user?.isPlatformStaff === true ||
+    ['main_admin', 'admin', 'clerk'].includes(user?.platformRole);
+}
+
+// A caller may only attach an SOS to a booking/shipment they are a party to:
+// shipper, transporter, assigned driver, or a member of the booking's corporate account.
+async function isEmergencyContextParty(user, booking, shipment) {
+  const userId = toIdString(user?._id || user?.id);
+  if (!userId) return false;
+  if (isPlatformStaff(user)) return true;
+
+  const directParties = [
+    booking?.shipper,
+    booking?.transporter,
+    booking?.user,
+    shipment?.shipper,
+    shipment?.transporter
+  ];
+  if (directParties.some(party => toIdString(party) === userId)) return true;
+
+  const corporateAccountId = toIdString(user?.corporateAccount);
+  if (corporateAccountId && toIdString(booking?.corporateAccount) === corporateAccountId) return true;
+
+  const assignedDriverId = toIdString(shipment?.assignedDriver);
+  if (assignedDriverId) {
+    const assignedDriver = await Driver.exists({ _id: assignedDriverId, user: userId });
+    if (assignedDriver) return true;
+  }
+
+  return false;
+}
+
+function findActiveShipment(filter) {
+  return Shipment.findOne({ ...filter, status: { $in: ACTIVE_SHIPMENT_STATUSES } })
+    .populate('transporter', 'fullName phone email userType')
+    .populate('shipper', 'fullName phone email userType')
+    .sort({ updatedAt: -1 });
+}
+
 async function resolveEmergencyOperationalContext(user, bookingId, shipmentId) {
   let shipment = shipmentId
     ? await Shipment.findById(shipmentId)
@@ -44,16 +93,44 @@ async function resolveEmergencyOperationalContext(user, bookingId, shipmentId) {
     : null;
   let driverProfile = null;
 
-  if (!shipment && user?.userType === 'driver') {
-    driverProfile = await Driver.findOne({ user: user._id || user.id }).sort({ updatedAt: -1 });
+  // Never trust client-supplied IDs: drop context the caller is not a party to.
+  // The SOS itself still proceeds without it - an emergency must never be blocked.
+  if (shipment && !(await isEmergencyContextParty(user, null, shipment))) {
+    // Corporate membership is recorded on the booking, so check the linked booking too.
+    const linkedBooking = shipment.booking
+      ? await Booking.findById(shipment.booking).populate('shipper transporter', 'fullName phone email userType')
+      : null;
+    if (linkedBooking && await isEmergencyContextParty(user, linkedBooking, shipment)) {
+      booking = booking || linkedBooking;
+    } else {
+      console.warn(`SOS context rejected: user ${toIdString(user?._id || user?.id)} is not a party to shipment ${shipmentId}`);
+      shipment = null;
+    }
+  }
+  if (booking && !(await isEmergencyContextParty(user, booking, null))) {
+    console.warn(`SOS context rejected: user ${toIdString(user?._id || user?.id)} is not a party to booking ${bookingId}`);
+    booking = null;
+  }
+
+  const userId = user?._id || user?.id;
+  if (!shipment && !booking && ['driver', 'transporter'].includes(user?.userType)) {
+    // Drivers, and owner-driver transporters with their own driver profile.
+    driverProfile = await Driver.findOne({ user: userId }).sort({ updatedAt: -1 });
     if (driverProfile) {
-      shipment = await Shipment.findOne({
-        assignedDriver: driverProfile._id,
-        status: { $in: ['assigned', 'matched', 'en_route_pickup', 'picked_up', 'in_transit', 'arrived_delivery', 'incident'] }
-      })
-        .populate('transporter', 'fullName phone email userType')
-        .populate('shipper', 'fullName phone email userType')
-        .sort({ updatedAt: -1 });
+      shipment = await findActiveShipment({ assignedDriver: driverProfile._id });
+    }
+  }
+
+  if (!shipment && !booking && user?.userType === 'transporter') {
+    // Owner-driver transporters triggering SOS from the tab bar send no booking context.
+    // Only auto-attach when the transporter has a single active shipment, so a fleet
+    // owner with several trucks on the road doesn't alert an unrelated shipper.
+    const activeCount = await Shipment.countDocuments({
+      transporter: userId,
+      status: { $in: ACTIVE_SHIPMENT_STATUSES }
+    });
+    if (activeCount === 1) {
+      shipment = await findActiveShipment({ transporter: userId });
     }
   }
 
@@ -152,8 +229,9 @@ exports.triggerSOS = async (req, res) => {
     const emergencyConfig = await getEmergencyOperationalConfig();
     const emergencyContacts = getEmergencyContacts(emergencyConfig);
     const operationalContext = await resolveEmergencyOperationalContext(user, bookingId, shipmentId);
-    const resolvedBookingId = operationalContext.booking?._id || bookingId;
-    const resolvedShipmentId = operationalContext.shipment?._id || shipmentId;
+    // Only IDs the caller was verified against are attached to the emergency.
+    const resolvedBookingId = operationalContext.booking?._id;
+    const resolvedShipmentId = operationalContext.shipment?._id;
 
     // Create emergency record
     const emergency = await Emergency.create({
