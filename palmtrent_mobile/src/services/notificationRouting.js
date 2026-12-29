@@ -28,6 +28,11 @@ const screenForNotification = (data = {}, { allowInboxFallback = true } = {}) =>
       return ['MyBookings', {}];
     case 'rating_received':
       return bookingId ? ['JobDetails', { bookingId }] : (allowInboxFallback ? ['Notifications', {}] : null);
+    case 'claim_update':
+      return data.claimId ? ['ClaimDetail', { claimId: data.claimId }] : ['MyClaims', {}];
+    case 'safety_alert':
+      // Feedback on the user's own incident report
+      return data.screen === 'MySafetyReports' ? ['MySafetyReports', {}] : (allowInboxFallback ? ['Notifications', {}] : null);
     default:
       return allowInboxFallback ? ['Notifications', {}] : null;
   }

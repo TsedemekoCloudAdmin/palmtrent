@@ -200,6 +200,11 @@ const NotificationScreen = ({ navigation, onNavigate }) => {
                   if (!notif.read) {
                     handleMarkAsRead(notif._id);
                   }
+                  if (notif.type === 'claim_update') {
+                    navigateTo(notif.data?.claimId ? 'ClaimDetail' : 'MyClaims', notif.data?.claimId ? { claimId: notif.data.claimId } : {});
+                  } else if (notif.type === 'safety_alert' && notif.data?.screen === 'MySafetyReports') {
+                    navigateTo('MySafetyReports', {});
+                  }
                 }}
               />
             ))}

@@ -24,6 +24,8 @@ import DeliveryCompletedScreen from '../screens/transporter/DeliveryCompletedScr
 import EarningsScreen from '../screens/transporter/EarningsScreen';
 import HistoryScreen from '../screens/shipper/HistoryScreen';
 import DisputeScreen from '../screens/shipper/DisputeScreen';
+import MyClaimsScreen from '../screens/claims/MyClaimsScreen';
+import ClaimDetailScreen from '../screens/claims/ClaimDetailScreen';
 import BusinessDocumentsScreen from '../screens/shipper/BusinessDocumentsScreen';
 import BookingTemplatesScreen from '../screens/shipper/BookingTemplatesScreen';
 import TrackingScreen from '../screens/TrackingScreen';
@@ -77,6 +79,8 @@ import SupportScreen from '../screens/SupportScreen';
 import ActivityHistoryScreen from '../screens/ActivityHistoryScreen';
 import ReportIssueScreen from '../screens/ReportIssueScreen';
 import ChatScreen from '../screens/ChatScreen';
+import ReportIncidentScreen from '../screens/safety/ReportIncidentScreen';
+import MySafetyReportsScreen from '../screens/safety/MySafetyReportsScreen';
 import SubscriptionOnboardingScreen, { POST_REGISTRATION_SUBSCRIPTION_KEY } from '../screens/SubscriptionOnboardingScreen';
 
 
@@ -149,6 +153,8 @@ const AppNavigator = () => {
       <Stack.Screen name="TrackShipment" component={TrackingScreen} />
       <Stack.Screen name="MyBookings" component={HistoryScreen} />
       <Stack.Screen name="Dispute" component={DisputeScreen} />
+      <Stack.Screen name="MyClaims" component={MyClaimsScreen} />
+      <Stack.Screen name="ClaimDetail" component={ClaimDetailScreen} />
       <Stack.Screen name="BusinessDocuments" component={BusinessDocumentsScreen} />
       <Stack.Screen name="BookingTemplates" component={BookingTemplatesScreen} />
       <Stack.Screen name="CorporateAccountSetup" component={CorporateAccountSetup} />
@@ -219,6 +225,10 @@ const AppNavigator = () => {
       {/* Communication and Support screens */}
       <Stack.Screen name="ReportIssue" component={ReportIssueScreen} />
       <Stack.Screen name="Chat" component={ChatScreen} />
+
+      {/* Safety incident reporting */}
+      <Stack.Screen name="ReportIncident" component={ReportIncidentScreen} />
+      <Stack.Screen name="MySafetyReports" component={MySafetyReportsScreen} />
     </Stack.Navigator>
   );
 };

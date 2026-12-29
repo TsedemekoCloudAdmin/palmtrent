@@ -374,6 +374,17 @@ const DriverDeliveriesScreen = () => {
               <Text style={styles.secondaryText}>Add proof</Text>
             </TouchableOpacity>
           )}
+
+          <TouchableOpacity
+            style={styles.secondaryButton}
+            onPress={() => navigation.navigate('ReportIncident', {
+              shipmentId: shipment._id,
+              bookingReference: shipment.bookingReference
+            })}
+          >
+            <MaterialIcons name="report" size={18} color="#0C2D48" />
+            <Text style={styles.secondaryText}>Report incident</Text>
+          </TouchableOpacity>
         </View>
       </View>
     );

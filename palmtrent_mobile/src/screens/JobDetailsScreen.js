@@ -515,6 +515,13 @@ const JobDetailsScreenInner = ({ navigation, route }) => {
                     <MaterialIcons name="chat" size={20} color="#0C2D48" />
                     <Text style={styles.secondaryButtonText}>Message Shipper</Text>
                   </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.secondaryButton}
+                    onPress={() => navigateTo('ReportIncident', { shipmentId, bookingId: shipmentId ? undefined : chatBookingId, bookingReference: displayData.id })}
+                  >
+                    <MaterialIcons name="report" size={20} color="#0C2D48" />
+                    <Text style={styles.secondaryButtonText}>Report Safety Incident</Text>
+                  </TouchableOpacity>
                   {canAssignVehicle && (
                     <TouchableOpacity style={styles.assignVehicleBtn} onPress={openVehicleAssign}>
                       <MaterialIcons name="local-shipping" size={18} color="#0C2D48" />
@@ -578,6 +585,17 @@ const JobDetailsScreenInner = ({ navigation, route }) => {
                 </TouchableOpacity>
               )}
 
+              {/* Safety incident - once a transporter is on the job */}
+              {displayData.transporter && ['transporter_assigned', 'en_route_pickup', 'picked_up', 'in_transit', 'arrived_delivery', 'delivered', 'completed'].includes(displayData.status) && (
+                <TouchableOpacity
+                  style={styles.secondaryButton}
+                  onPress={() => navigateTo('ReportIncident', { shipmentId, bookingId: shipmentId ? undefined : chatBookingId, bookingReference: displayData.id })}
+                >
+                  <MaterialIcons name="report" size={20} color="#0C2D48" />
+                  <Text style={styles.secondaryButtonText}>Report Safety Incident</Text>
+                </TouchableOpacity>
+              )}
+
               {/* Rate - show if delivered or completed */}
               {['delivered', 'completed'].includes(displayData.status) && (
                 <TouchableOpacity
@@ -611,6 +629,17 @@ const JobDetailsScreenInner = ({ navigation, route }) => {
                 </TouchableOpacity>
               )}
             </View>
+          )}
+
+          {/* Claims and disputes on this booking (filed by or against the user) */}
+          {['delivered', 'completed', 'disputed'].includes(displayData.status) && (
+            <TouchableOpacity
+              style={[styles.secondaryButton, { marginTop: 10 }]}
+              onPress={() => navigateTo('MyClaims', { bookingId: chatBookingId })}
+            >
+              <MaterialIcons name="gavel" size={20} color="#0C2D48" />
+              <Text style={styles.secondaryButtonText}>My claims & disputes</Text>
+            </TouchableOpacity>
           )}
         </View>
 

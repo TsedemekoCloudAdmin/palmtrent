@@ -841,6 +841,11 @@ const ProfileScreen = ({ navigation }) => {
                 onPress={() => navigation.navigate('ActivityHistory')}
               />
               <ActionItem
+                icon="gavel"
+                label="My claims & disputes"
+                onPress={() => navigation.navigate('MyClaims')}
+              />
+              <ActionItem
                 icon="menu-book"
                 label="User Guide"
                 onPress={() => navigation.navigate('Help')}
@@ -849,6 +854,11 @@ const ProfileScreen = ({ navigation }) => {
                 icon="help"
                 label="Help & Support"
                 onPress={() => navigation.navigate('Support')}
+              />
+              <ActionItem
+                icon="report"
+                label="Safety Reports"
+                onPress={() => navigation.navigate('MySafetyReports')}
               />
               <ActionItem
                 icon="description"

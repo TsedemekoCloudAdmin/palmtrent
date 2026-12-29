@@ -439,6 +439,35 @@ class ApiService {
     });
   }
 
+  // Safety incident reporting (emergencies go through SOS instead)
+  async getIncidentTypes() {
+    return this.request('/safety/incidents/types');
+  }
+
+  async reportIncident(incident) {
+    return this.request('/safety/incidents', {
+      method: 'POST',
+      body: JSON.stringify({ source: 'mobile', ...incident }),
+    });
+  }
+
+  async getMyIncidents(params = {}) {
+    const query = new URLSearchParams(params).toString();
+    return this.request(`/safety/incidents/mine${query ? `?${query}` : ''}`);
+  }
+
+  async getIncident(reportId) {
+    return this.request(`/safety/incidents/${reportId}`);
+  }
+
+  // Upload one incident photo; resolves to its stored URL
+  async uploadIncidentPhoto(asset) {
+    const uploadRes = await this.uploadFile(asset.uri, asset.fileName || `incident-${Date.now()}.jpg`, asset.mimeType || 'image/jpeg');
+    const url = uploadRes?.data?.url || uploadRes?.data?.path;
+    if (!url) throw new Error('Upload did not return a file URL.');
+    return url;
+  }
+
   async addBookingDocument(bookingId, { type, name, url }) {
     return this.request(`/bookings/${bookingId}/documents`, {
       method: 'POST',
@@ -1583,8 +1612,14 @@ async getCrossBorderCompliance(bookingId) {
 
 // ============ CLAIMS/INSURANCE ENDPOINTS ============
 
-async getMyClaims() {
-  return this.request('/claims/me');
+// Claims the user filed plus cases filed against them. Optional params:
+// { type: 'dispute' | 'insurance', role: 'claimant' | 'respondent', status, page, limit }
+async getMyClaims(params = {}) {
+  const query = Object.entries(params)
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+    .join('&');
+  return this.request(`/claims/me${query ? `?${query}` : ''}`);
 }
 
 async submitDispute(formData) {
@@ -1615,11 +1650,24 @@ async submitClaim(claimId) {
   });
 }
 
-async addClaimMessage(claimId, message) {
+// attachments: [{ name, url }] from uploadClaimFile
+async addClaimMessage(claimId, message, attachments) {
   return this.request(`/claims/${claimId}/message`, {
     method: 'POST',
-    body: JSON.stringify({ message }),
+    body: JSON.stringify(attachments?.length ? { message, attachments } : { message }),
   });
+}
+
+// Upload a picked photo/document as private claim evidence; returns { name, url }
+// where url is the download path the claim endpoints expect.
+async uploadClaimFile({ uri, fileName, mimeType }) {
+  const name = fileName || uri.split('/').pop() || `claim-${Date.now()}.jpg`;
+  const formData = new FormData();
+  formData.append('file', { uri, name, type: mimeType || 'image/jpeg' });
+  const uploadRes = await this.uploadRequest('/uploads/claims', formData);
+  const url = uploadRes?.data?.path || uploadRes?.data?.url;
+  if (!url) throw new Error('Upload did not return a file URL.');
+  return { name: uploadRes?.data?.originalName || name, url };
 }
 
 async withdrawClaim(claimId, reason) {

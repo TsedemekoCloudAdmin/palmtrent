@@ -65,6 +65,12 @@ const ReportIssueScreen = ({ navigation, route }) => {
             {
               text: 'OK',
               onPress: () => navigation.goBack()
+            },
+            {
+              text: 'View status',
+              onPress: () => (response.data?.claimId
+                ? navigation.replace('ClaimDetail', { claimId: response.data.claimId })
+                : navigation.replace('MyClaims'))
             }
           ]
         );

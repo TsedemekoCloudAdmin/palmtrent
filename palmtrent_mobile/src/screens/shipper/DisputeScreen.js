@@ -176,6 +176,12 @@ export const DisputeScreen = () => {
             {
               text: 'OK',
               onPress: () => navigation.navigate('History')
+            },
+            {
+              text: 'View status',
+              onPress: () => (response.data?.claimId
+                ? navigation.navigate('ClaimDetail', { claimId: response.data.claimId })
+                : navigation.navigate('MyClaims'))
             }
           ]
         );

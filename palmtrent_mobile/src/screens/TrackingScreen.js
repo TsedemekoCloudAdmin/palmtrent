@@ -630,6 +630,17 @@ const TrackingScreen = ({ navigation, onNavigate, route }) => {
     });
   };
 
+  // Safety incident form, linked to this trip (a shipment record carries .booking; a booking does not)
+  const handleReportIncident = () => {
+    const raw = jobDetails?.rawData;
+    const isShipmentRecord = Boolean(raw?.booking);
+    navigateTo('ReportIncident', jobDetails?.isRental ? {} : {
+      shipmentId: isShipmentRecord ? jobDetails.shipmentId : undefined,
+      bookingId: isShipmentRecord ? jobDetails.bookingId : raw?._id,
+      bookingReference: raw?.bookingReference
+    });
+  };
+
   const handleViewFullMap = () => {
     // Prefer the live socket position, then the last persisted position, then
     // the pickup point — so the button still works before the driver goes live.
@@ -1167,6 +1178,14 @@ const TrackingScreen = ({ navigation, onNavigate, route }) => {
           >
             <MaterialIcons name="warning" size={20} color="white" />
             <Text style={styles.emergencyButtonText}>Report Issue / Emergency</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.actionButton, { backgroundColor: '#0C2D48', marginTop: 8 }]}
+            onPress={handleReportIncident}
+          >
+            <MaterialIcons name="report" size={20} color="white" />
+            <Text style={styles.emergencyButtonText}>Report safety incident</Text>
           </TouchableOpacity>
 
           {/* Cancel job — available to shippers before pickup and to transporters
