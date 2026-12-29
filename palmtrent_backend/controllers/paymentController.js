@@ -597,7 +597,9 @@ exports.initiateAgentPayment = async (req, res) => {
       return notAuthorized(res, 'Only the booking shipper can initiate an agent payment');
     }
 
-    const payment = await paymentService.createPayment(bookingId, amount, 'cash_agent', customer);
+    // The amount is always the booking's own (server-priced) total
+    const bookingTotal = Number(booking.totalAmount || booking.pricing?.totals?.total || amount || 0);
+    const payment = await paymentService.createPayment(bookingId, bookingTotal, 'cash_agent', customer);
 
     // Generate a shorter, agent-friendly reference plus the UUID EcoCash requires for C2B lookup.
     const agentCode = generateAgentCode();
@@ -840,7 +842,10 @@ exports.handleEcocashAgentWebhook = async (req, res) => {
     }
 
     // Step 1: Verify webhook signature whenever an EcoCash secret is configured.
-    if (process.env.ECOCASH_WEBHOOK_SECRET) {
+    // Without a secret the callback is unauthenticated: anyone could post a
+    // "paid" message with an agent code, so its contents are never trusted (below).
+    const callbackTrusted = Boolean(process.env.ECOCASH_WEBHOOK_SECRET);
+    if (callbackTrusted) {
       if (!signature) {
         console.error('Missing EcoCash webhook signature');
         return res.status(401).json({
@@ -855,7 +860,9 @@ exports.handleEcocashAgentWebhook = async (req, res) => {
         .update(payload)
         .digest('hex');
 
-      if (signature !== expectedSignature) {
+      const provided = Buffer.from(String(signature));
+      const expected = Buffer.from(expectedSignature);
+      if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
         console.error('Invalid EcoCash webhook signature');
         return res.status(401).json({
           success: false,
@@ -889,6 +896,34 @@ exports.handleEcocashAgentWebhook = async (req, res) => {
       return res.status(200).json({
         success: false,
         message: 'Payment not found',
+        acknowledged: true
+      });
+    }
+
+    // Unsigned callback: confirm only through EcoCash's own record of the payment,
+    // or leave it pending for an admin to verify against the receipt.
+    if (!callbackTrusted) {
+      if (await ecocashOpenApiService.isConfigured()) {
+        const lookup = await ecocashOpenApiService.refreshCashAgentPayment(payment);
+        return res.status(200).json({
+          success: lookup.status === 'confirmed',
+          message: lookup.status === 'confirmed'
+            ? 'Payment confirmed with EcoCash'
+            : 'Callback received; EcoCash has not confirmed this payment yet',
+          acknowledged: true
+        });
+      }
+      payment.metadata = {
+        ...(payment.metadata || {}),
+        ecocashCallback: req.body,
+        ecocashCallbackReceivedAt: new Date(),
+        awaitingManualVerification: true
+      };
+      payment.markModified?.('metadata');
+      await payment.save();
+      return res.status(202).json({
+        success: false,
+        message: 'Callback received. The payment will be confirmed once it is verified.',
         acknowledged: true
       });
     }
