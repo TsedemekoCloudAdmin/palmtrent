@@ -36,13 +36,20 @@ API, WhatsApp service) is built; this file tracks what is left.
 - Corporate month-end invoicing with reminders, late fees, restriction and suspension.
 - Booking templates for repeat routes (shared across a corporate team).
 - WhatsApp: tracking replies, real earnings, templates outside the 24h window.
+- Job offers move on to the next batch of transporters when a 30-minute round expires or
+  everyone declines; the shipper is told after 2 hours (all three values are settings).
+- In-app insurance claim filing and a claims & disputes status screen; each party sees
+  only its own view of a case, and claim evidence is private to the claimant and staff.
+- Incident reporting in the app with support tickets, anonymity and admin feedback.
+- Per-destination cross-border fees editable in Settings > Pricing.
 
 ## Operator setup still required
 
 - Real Google Maps browser key in `palmtrent_mobile/app.json` and `GOOGLE_MAPS_API_KEY`.
 - Register the WhatsApp templates listed in `palmtrent_backend/.env.example`.
 - Production SMTP, each insurer's claims email (Admin > Insurance), and `API_BASE_URL`.
-- Schedule `npm run jobs:maintenance` hourly (see `palmtrent_backend/DEPLOYMENT.md`).
+- Schedule `npm run jobs:maintenance` hourly and `npm run jobs:maintenance -- offers` every
+  5 minutes (see `palmtrent_backend/DEPLOYMENT.md`).
 - Existing approved transporters without a licence class/expiry on file must resubmit
   verification before they can take new jobs.
 - `technology stack.pdf` is a copy of `disputes.pdf`; the real stack document is missing.
@@ -50,25 +57,23 @@ API, WhatsApp service) is built; this file tracks what is left.
 ## Known gaps (not yet built)
 
 Booking flow
-- Offers do not cascade after 30 minutes; no 2-hour "no transporter found" notice
-  (needs a scheduler faster than the hourly maintenance cron).
 - Driver trust levels; COD eligibility rules (job count, rating, value cap).
 - SMS in the booking flow, pickup reminders, counter offers, blind 48h ratings,
   early escrow release on shipper approval, route/geofence alerts.
 
 Cross-border
-- Per-destination fees are not editable in the admin (seeded only).
 - Driver passport and cross-border experience checks, Phase 2 countries, add-ons
   (broker, express lane), duty estimates, FX.
 - Document attachments are photos only (no PDF picker); failed uploads cannot be retried.
 
 Verification and safety
-- Incident, fatigue and speed reporting have no client; three-strike/blacklist rules,
+- Automatic fatigue and speed detection from tracking data; three-strike/blacklist rules,
   training/quiz before activation, prohibited-goods checks.
 - Driver licence expiry alerts; police clearance renewal tracking.
 
 Insurance and disputes
-- No in-app claim status screen; no insurer webhook (decisions are recorded by admins).
+- No insurer webhook (decisions are recorded by admins); no claim withdraw button;
+  attachments are photos only.
 - Annual transporter policies, quote comparison on mobile, certificates.
 - Dispute severity triage, case assignment, "My disputes" screen, appeals.
 
