@@ -483,6 +483,37 @@ class PaymentService {
 
     return { expired: false, payment };
   }
+
+  /**
+   * Cancel booking payments that passed their deadline unpaid, and the bookings
+   * still waiting on them. Run after gateway reconciliation so a payment whose
+   * webhook arrived late is confirmed rather than cancelled.
+   */
+  async expireOverduePayments(now = new Date()) {
+    const overdue = await Payment.find({
+      status: { $in: ['pending', 'initiated'] },
+      expiresAt: { $lt: now },
+      booking: { $ne: null },
+      'metadata.purpose': { $ne: 'commission' }
+    }).select('paymentReference booking');
+
+    let expired = 0;
+    for (const payment of overdue) {
+      await this.updatePaymentStatus(payment.paymentReference, 'cancelled', { expiredAt: now });
+      const result = await Booking.updateOne(
+        { _id: payment.booking, status: 'pending_payment' },
+        {
+          status: 'cancelled',
+          'cancellation.cancelled': true,
+          'cancellation.reason': 'Payment not received before the deadline',
+          'cancellation.cancelledAt': now
+        }
+      );
+      if (result.modifiedCount) expired += 1;
+    }
+
+    return { checked: overdue.length, bookingsCancelled: expired };
+  }
 }
 
 module.exports = new PaymentService();

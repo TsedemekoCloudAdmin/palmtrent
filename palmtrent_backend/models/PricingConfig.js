@@ -45,7 +45,7 @@ const pricingConfigSchema = new mongoose.Schema({
       description: { type: String, default: 'Driver collects at pickup' }
     },
     cashOnDelivery: {
-      rate: { type: Number, default: 0.15 },        // 15% — same as cash on pickup
+      rate: { type: Number, default: 0.18 },        // 18% — matches the seeded rule and how-it-works doc
       description: { type: String, default: 'Recipient pays driver' }
     },
     // Credit terms: base rate + configurable surcharge (Net 30 also covers Net 7/15)

@@ -8,13 +8,15 @@ const shipmentMaintenanceService = require('../services/shipmentMaintenanceServi
 const corporateReportService = require('../services/corporateReportService');
 const ecocashOpenApiService = require('../services/ecocashOpenApiService');
 const paymentReconciliationService = require('../services/paymentReconciliationService');
+const paymentService = require('../services/paymentService');
 const { runJobSet } = require('../services/jobRunnerService');
 
 const requestedTasks = process.argv
   .slice(2)
   .map(task => task.trim().toLowerCase())
   .filter(Boolean);
-const defaultTasks = ['escrow', 'payouts', 'documents', 'shipments', 'corporate-reports', 'payments', 'ecocash-agent'];
+// expire-payments runs last so reconciliation can confirm late payments first
+const defaultTasks = ['escrow', 'payouts', 'documents', 'shipments', 'corporate-reports', 'payments', 'ecocash-agent', 'expire-payments'];
 
 const runMaintenanceJobs = async () => {
   if (!process.env.MONGODB_URI) {
@@ -31,7 +33,8 @@ const runMaintenanceJobs = async () => {
     'corporate-reports': () => corporateReportService.processDueSchedules(),
     payments: () => paymentReconciliationService.reconcileAllPendingPayments(),
     'openapi-payments': () => paymentReconciliationService.reconcilePendingOpenApiPayments(),
-    'ecocash-agent': () => ecocashOpenApiService.reconcilePendingCashAgentPayments()
+    'ecocash-agent': () => ecocashOpenApiService.reconcilePendingCashAgentPayments(),
+    'expire-payments': () => paymentService.expireOverduePayments()
   };
 
   const taskList = requestedTasks.length > 0 ? requestedTasks : defaultTasks;
