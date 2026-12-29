@@ -241,6 +241,7 @@ const JobDetailsScreenInner = ({ navigation, route }) => {
   const canAssignVehicle = isTransporter && Boolean(shipmentId) && displayData.status !== 'finding_transporter';
 
   const chatBookingId = jobData.booking?._id || jobData.booking || bookingId || jobData._id;
+  const isInsuredBooking = Boolean(jobData.insurance?.required || jobData.insurance?.selected);
   const openChat = () => {
     const recipient = isShipper ? displayData.transporter : displayData.shipper;
     navigateTo('Chat', {
@@ -615,6 +616,17 @@ const JobDetailsScreenInner = ({ navigation, route }) => {
                 >
                   <MaterialIcons name="cancel" size={20} color="#ef4444" />
                   <Text style={styles.cancelButtonText}>Cancel Booking</Text>
+                </TouchableOpacity>
+              )}
+
+              {/* Insurance claim - insured bookings once the cargo is in transit or delivered */}
+              {isInsuredBooking && ['picked_up', 'in_transit', 'arrived_delivery', 'delivered', 'completed', 'disputed'].includes(displayData.status) && (
+                <TouchableOpacity
+                  style={styles.secondaryButton}
+                  onPress={() => navigateTo('FileInsuranceClaim', { bookingId: chatBookingId })}
+                >
+                  <MaterialIcons name="shield" size={20} color="#0C2D48" />
+                  <Text style={styles.secondaryButtonText}>File insurance claim</Text>
                 </TouchableOpacity>
               )}
 

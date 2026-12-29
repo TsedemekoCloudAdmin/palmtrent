@@ -64,6 +64,8 @@ const MyClaimsScreen = ({ navigation, route }) => {
   useFocusEffect(useCallback(() => { load(1); }, [load]));
 
   const onRefresh = () => { setRefreshing(true); load(1); };
+  // Only offered when scoped to a booking; the form explains uninsured bookings
+  const openFileClaim = () => navigation.navigate('FileInsuranceClaim', { bookingId });
   const onEndReached = () => {
     if (loadingMore || loading || page >= pages) return;
     setLoadingMore(true);
@@ -152,6 +154,11 @@ const MyClaimsScreen = ({ navigation, route }) => {
             ? 'Claims you file and disputes about your jobs will show here. To report a problem, open the booking and tap "Report an Issue".'
             : 'No cases match this filter.'}
         </Text>
+        {bookingId && filter !== 'dispute' && filter !== 'closed' ? (
+          <TouchableOpacity style={styles.retryBtn} onPress={openFileClaim}>
+            <Text style={styles.retryText}>File an insurance claim</Text>
+          </TouchableOpacity>
+        ) : null}
       </View>
     );
   };
@@ -164,7 +171,13 @@ const MyClaimsScreen = ({ navigation, route }) => {
           <MaterialIcons name="arrow-back" size={24} color="#fff" />
         </TouchableOpacity>
         <Text style={styles.headerTitle}>My claims & disputes</Text>
-        <View style={{ width: 24 }} />
+        {bookingId ? (
+          <TouchableOpacity onPress={openFileClaim} accessibilityLabel="File an insurance claim for this booking">
+            <MaterialIcons name="add-circle-outline" size={24} color="#fff" />
+          </TouchableOpacity>
+        ) : (
+          <View style={{ width: 24 }} />
+        )}
       </View>
 
       <View style={styles.filters}>

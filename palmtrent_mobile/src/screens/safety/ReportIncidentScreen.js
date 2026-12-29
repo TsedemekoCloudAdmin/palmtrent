@@ -198,6 +198,27 @@ const ReportIncidentScreen = ({ navigation, route }) => {
     }
   };
 
+  // Insured bookings go to the insurance claim form with this report filled in;
+  // uninsured ones can only raise a platform dispute.
+  const openClaim = (claim) => {
+    const claimBookingId = claim.booking || bookingId;
+    if (!claim.eligible) {
+      navigation.navigate('Dispute', { bookingId: claimBookingId });
+      return;
+    }
+    navigation.navigate('FileInsuranceClaim', {
+      bookingId: claimBookingId,
+      prefill: {
+        incidentType: selectedType,
+        description: description.trim(),
+        occurredAt: occurredAt.toISOString(),
+        location: location?.address || '',
+        photos: photos.map(photo => ({ uri: photo.uri })),
+        safetyReportId: result?.data?._id
+      }
+    });
+  };
+
   if (result) {
     const claim = result.claimGuidance;
     return (
@@ -237,13 +258,15 @@ const ReportIncidentScreen = ({ navigation, route }) => {
               <MaterialIcons name="shield" size={22} color={claim.eligible ? '#1e40af' : '#6b7280'} />
               <View style={{ flex: 1 }}>
                 <Text style={[styles.infoText, !claim.eligible && styles.infoTextMuted]}>{claim.message}</Text>
-                {claim.eligible && (
+                {(claim.booking || bookingId) && (
                   <TouchableOpacity
                     style={styles.linkButton}
-                    onPress={() => navigation.navigate('Dispute', { bookingId: claim.booking || bookingId })}
+                    onPress={() => openClaim(claim)}
                   >
-                    <Text style={styles.linkButtonText}>File a claim</Text>
-                    <MaterialIcons name="chevron-right" size={18} color="#1e40af" />
+                    <Text style={[styles.linkButtonText, !claim.eligible && styles.infoTextMuted]}>
+                      {claim.eligible ? 'File an insurance claim' : 'Raise a dispute instead'}
+                    </Text>
+                    <MaterialIcons name="chevron-right" size={18} color={claim.eligible ? '#1e40af' : '#6b7280'} />
                   </TouchableOpacity>
                 )}
               </View>

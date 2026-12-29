@@ -71,6 +71,7 @@ const ClaimDetailScreen = ({ navigation, route }) => {
   const [message, setMessage] = useState('');
   const [attachments, setAttachments] = useState([]);
   const [sending, setSending] = useState(false);
+  const [submittingDraft, setSubmittingDraft] = useState(false);
 
   const load = useCallback(async () => {
     if (!claimId) {
@@ -168,6 +169,19 @@ const ClaimDetailScreen = ({ navigation, route }) => {
     }
   };
 
+  // Drafts (claims created without submitting) need at least one photo first
+  const submitDraft = async () => {
+    setSubmittingDraft(true);
+    try {
+      await apiService.submitClaim(claimId);
+      await load();
+    } catch (e) {
+      Alert.alert('Not submitted', e.message || 'The claim could not be submitted. Please try again.');
+    } finally {
+      setSubmittingDraft(false);
+    }
+  };
+
   const header = (
     <View style={styles.header}>
       <TouchableOpacity onPress={() => navigation.goBack()} accessibilityLabel="Back">
@@ -222,6 +236,7 @@ const ClaimDetailScreen = ({ navigation, route }) => {
   const history = [...(claim.statusHistory || [])].reverse();
   const otherParty = isRespondent ? claim.claimant : claim.respondent;
   const failedStep = ['rejected', 'insurer_rejected'].includes(claim.status);
+  const canSubmitDraft = !dispute && claim.status === 'draft' && claim.viewerRole === 'claimant';
 
   return (
     <SafeAreaView edges={['top', 'left', 'right', 'bottom']} style={styles.container}>
@@ -301,6 +316,16 @@ const ClaimDetailScreen = ({ navigation, route }) => {
                 <Text style={styles.nextTitle}>What happens next</Text>
                 <Text style={styles.nextText}>{info.next}</Text>
               </View>
+            ) : null}
+            {canSubmitDraft ? (
+              <TouchableOpacity style={[styles.requestBtn, submittingDraft && { opacity: 0.6 }]} onPress={submitDraft} disabled={submittingDraft}>
+                {submittingDraft ? <ActivityIndicator color="#fff" /> : (
+                  <>
+                    <MaterialIcons name="send" size={18} color="#fff" />
+                    <Text style={styles.requestBtnText}>Submit claim</Text>
+                  </>
+                )}
+              </TouchableOpacity>
             ) : null}
           </View>
 
