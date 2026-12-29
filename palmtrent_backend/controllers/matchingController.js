@@ -13,6 +13,7 @@ const {
   assertTransporterEligible,
   isPaymentConfirmed
 } = require('../services/flowControlService');
+const { claimBookingForTransporter } = require('../services/jobClaimService');
 
 /**
  * Manually trigger transporter matching for a booking
@@ -336,11 +337,8 @@ exports.acceptJob = async (req, res) => {
     await assertTransporterEligible(transporterId);
     assertBookingTransition(booking.status, 'transporter_assigned');
 
-    // Assign transporter to booking
-    booking.transporter = transporterId;
-    booking.status = 'transporter_assigned';
-    booking.matchedAt = new Date();
-    await booking.save();
+    // Assign transporter to booking (atomic, so only one transporter can win the job)
+    await claimBookingForTransporter(booking, transporterId, { matchedAt: new Date() });
 
     let shipments = await Shipment.find({ booking: booking._id });
     if (shipments.length > 0) {

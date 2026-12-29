@@ -22,6 +22,7 @@ const {
   assertVehicleAssignable,
   isPaymentConfirmed
 } = require('../services/flowControlService');
+const { claimBookingForTransporter } = require('../services/jobClaimService');
 
 const ACTIVE_SHIPMENT_STATUSES = ['assigned', 'en_route_pickup', 'picked_up', 'in_transit', 'arrived_delivery'];
 
@@ -552,14 +553,8 @@ exports.acceptJob = async (req, res) => {
       throw new Error('All linked rentals must be paid and confirmed before accepting the job');
     }
 
-    // Update booking
-    booking.transporter = transporterId;
-    booking.status = 'transporter_assigned';
-    booking.timeline = {
-      ...booking.timeline,
-      transporterAssignedAt: new Date()
-    };
-    await booking.save();
+    // Update booking (atomic, so only one transporter can win the job)
+    await claimBookingForTransporter(booking, transporterId);
 
     // Create or update shipment(s). Multiple-vehicle bookings create one shipment per vehicle.
     let shipments = await Shipment.find({ booking: booking._id });
@@ -818,11 +813,7 @@ exports.acceptCourierBatch = async (req, res) => {
 
     for (const booking of bookings) {
       assertBookingTransition(booking.status, 'transporter_assigned');
-      booking.transporter = transporterId;
-      booking.status = 'transporter_assigned';
-      booking.deliveryBatch = batchId;
-      booking.timeline = { ...booking.timeline, transporterAssignedAt: new Date() };
-      await booking.save();
+      await claimBookingForTransporter(booking, transporterId, { deliveryBatch: batchId });
 
       const earningsSplit = await calculateEarningsSplit(booking, []);
       const shipment = await Shipment.create({
