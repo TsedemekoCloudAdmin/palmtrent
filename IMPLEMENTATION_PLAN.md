@@ -2,77 +2,79 @@
 
 Last reviewed 2026-12-29 against the requirement documents in `palmtrent_mobile/*.pdf`.
 The original Phase 1/2 plan (history, verification, vehicle photos, disputes, corporate
-API, WhatsApp service) is built; this file now tracks what is left.
+API, WhatsApp service) is built; this file tracks what is left.
+
+## Product decisions (2026-12-29)
+
+- Cash jobs: transporters accept and complete them, then remit the commission. Unpaid
+  commission past the grace period (Settings > Pricing, default 48h) blocks new jobs
+  until paid.
+- Both the shipper platform fee and the transporter commission are charged; both are set
+  in Monetization > Commission Rules.
+- All rates are set on the platform (Settings > Pricing and Commission Rules), not in code.
+- Insurance claims: Palmtrent reviews, then submits to the insurer, who decides and pays.
+  Platform disputes are still settled by Palmtrent through escrow.
 
 ## Done in the 2026-12-29 review
 
-- Maps moved from Mapbox to Google Maps Platform (server key + WebView browser key).
-- Pricing: credit-term surcharges (Net 30/60/90), transporter joining fees, plan
-  commission discounts applied at assignment and on cash-job remittance.
-- Security: server-side booking pricing, payment confirmation only from the gateway,
-  locked-down `updateBooking`, server-priced insurance policies, corporate invoices
-  settled by Palmtrent admins only, SOS context limited to booking parties.
-- Reliability: atomic job acceptance, overdue payment expiry job, dispute desk wired to
-  the claims that the app files, split rulings release the transporter's share.
-- WhatsApp: track list replies, real earnings, template fallback outside the 24h window.
-- Cross-border document storage fixed; vehicle documents require an expiry date.
+- Maps moved from Mapbox to Google Maps Platform.
+- Pricing: credit-term surcharges, transporter joining fees, plan commission discounts,
+  admin Pricing settings, cross-border fares from per-km rates.
+- Security: server-side pricing, gateway-only payment confirmation, locked-down booking
+  edits, server-priced insurance, corporate invoices and credit set by Palmtrent only,
+  SOS context limited to booking parties.
+- Jobs: atomic acceptance on every path (app, matching, courier, WhatsApp); every job needs
+  a compliant vehicle the licence covers; cash jobs broadcast and settle after delivery.
+- Pickup and delivery always go through the checklists (safety check, photos, signature,
+  POD), for transporters and assigned drivers.
+- Disputes desk wired to app disputes; split rulings pay the transporter.
+- Insurance claims forwarded to insurers with a full package; referral commission in the ledger.
+- Cross-border bookings carry destination, border post, customs details and documents;
+  border/documentation fees go to the platform and the Yellow Card premium to the insurer.
+- Verification: Blue Book, insurance, vehicle photos, proof of address, police clearance,
+  references, licence class; admin approval refused while documents are missing.
+- Corporate month-end invoicing with reminders, late fees, restriction and suspension.
+- Booking templates for repeat routes (shared across a corporate team).
+- WhatsApp: tracking replies, real earnings, templates outside the 24h window.
 
 ## Operator setup still required
 
-- Real Google Maps browser key in `palmtrent_mobile/app.json` (`googleMapsApiKey` is a
-  placeholder) and `GOOGLE_MAPS_API_KEY` on the server.
+- Real Google Maps browser key in `palmtrent_mobile/app.json` and `GOOGLE_MAPS_API_KEY`.
 - Register the WhatsApp templates listed in `palmtrent_backend/.env.example`.
+- Production SMTP, each insurer's claims email (Admin > Insurance), and `API_BASE_URL`.
+- Schedule `npm run jobs:maintenance` hourly (see `palmtrent_backend/DEPLOYMENT.md`).
+- Existing approved transporters without a licence class/expiry on file must resubmit
+  verification before they can take new jobs.
 - `technology stack.pdf` is a copy of `disputes.pdf`; the real stack document is missing.
-
-## Needs a product decision
-
-- Cash jobs: commission before accepting (current) or before completing delivery (doc)?
-  Should `cash_agent` (shipper pays Palmtrent) require transporter remittance at all?
-- Transporters pay a 15% commission on top of the shipper's platform fee; the
-  how-it-works doc implies only the shipper fee.
-- Which rates are the source of truth where model defaults, seeds and docs disagree
-  (digital 12% vs 8.5%, agent 12% vs 9%, cross-border +2%, documentation fee $25-35 vs $20-30).
-- Yellow Card: charged per booking to the shipper (current) or bought monthly by the transporter?
-- Claims: decided by Palmtrent admins (current) or forwarded to the insurer?
-- Disputes: mediation/arbitration in-app or offline; $50 appeal fee; 7-day appeal window.
 
 ## Known gaps (not yet built)
 
-Cross-border
-- Mobile cross-border bookings post to `/bookings/create-with-payment` with only
-  `isCrossBorder`; destination, border post, documents and per-destination pricing are dropped.
-- Cross-border surcharge, documentation fee and Yellow Card premium are paid to the
-  transporter instead of the platform/insurer; base fare is fixed at $800.
-- No HS code / origin / dangerous-goods fields, cargo-specific documents, driver
-  passport or cross-border experience checks, Phase 2 countries.
-
-Booking flow (how it works)
+Booking flow
 - Offers do not cascade after 30 minutes; no 2-hour "no transporter found" notice
   (needs a scheduler faster than the hourly maintenance cron).
-- Cash on pickup/delivery bookings have no route to broadcast.
-- Corporate month-end invoicing, reminders, late fees and suspension.
-- Driver trust levels and penalties for unpaid commission; COD eligibility rules.
+- Driver trust levels; COD eligibility rules (job count, rating, value cap).
 - SMS in the booking flow, pickup reminders, counter offers, blind 48h ratings,
   early escrow release on shipper approval, route/geofence alerts.
 
+Cross-border
+- Per-destination fees are not editable in the admin (seeded only).
+- Driver passport and cross-border experience checks, Phase 2 countries, add-ons
+  (broker, express lane), duty estimates, FX.
+- Document attachments are photos only (no PDF picker); failed uploads cannot be retried.
+
 Verification and safety
-- Missing uploads: Blue Book, insurance certificate, vehicle photos, proof of address,
-  references, police clearance; license class not enforced; no shipper ID checks.
-- Driver licence expiry alerts; admin verification decisions are not notified.
-- Pre-trip checklist is not sent to or enforced by the server; incident, fatigue and
-  speed reporting have no client.
-- Job acceptance does not require a compliant vehicle when none is selected.
+- Incident, fatigue and speed reporting have no client; three-strike/blacklist rules,
+  training/quiz before activation, prohibited-goods checks.
+- Driver licence expiry alerts; police clearance renewal tracking.
 
-Insurance
-- Provider commission (8-10%, renewals 5%) is not recorded in the ledger.
-- Rates differ from the doc (0.45% vs 1.5% domestic); no mobile quote comparison,
-  annual transporter policies or certificates.
+Insurance and disputes
+- No in-app claim status screen; no insurer webhook (decisions are recorded by admins).
+- Annual transporter policies, quote comparison on mobile, certificates.
+- Dispute severity triage, case assignment, "My disputes" screen, appeals.
 
-Disputes and WhatsApp
-- Severity triage, case assignment, "My disputes" screen, appeals.
-- WhatsApp shipper flow: bookings list, insurance upsell, payment method choice;
-  transporter offers and checklists; support tickets; Shona/Ndebele.
+WhatsApp
+- Shipper bookings list, insurance upsell, payment method choice; transporter offers and
+  checklists; support tickets; Shona/Ndebele.
 
 Channels
 - USSD has no implementation.
-- Booking templates for repeat routes (business accounts).

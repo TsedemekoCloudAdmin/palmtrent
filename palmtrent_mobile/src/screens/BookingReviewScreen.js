@@ -56,7 +56,7 @@ const paymentMethods = [
 
 const BookingReviewScreen = ({ onNavigate, bookingData = {}, updateBookingData }) => {
   const { user } = useAuth();
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState(bookingData.paymentMethod || null);
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState(bookingData.paymentMethod || bookingData.preferredPaymentMethod || null);
   const [insuranceEnabled, setInsuranceEnabled] = useState(bookingData.insurance || false);
   const [pricing, setPricing] = useState(bookingData.pricing || null);
   const [loadingPricing, setLoadingPricing] = useState(false);

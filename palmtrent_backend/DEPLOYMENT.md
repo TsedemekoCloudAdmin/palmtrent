@@ -52,8 +52,9 @@ Upload, routing, and geocoding code paths also fail closed at runtime in product
    - Run `npm run jobs:maintenance -- documents` daily for vehicle and trailer document expiry alerts.
    - Run `npm run jobs:maintenance -- shipments` after rollout to link legacy shipments to bookings by booking reference for matching and POD access.
    - Schedule `npm run jobs:maintenance` at least hourly in production so escrow releases, document expiry checks, shipment maintenance, and due corporate report emails are processed.
+   - The default run also includes `expire-payments` (cancels bookings whose payment deadline passed; runs after gateway reconciliation), `corporate-invoices` (bills each corporate account's previous month once; safe to re-run) and `corporate-invoice-reminders` (reminders, late fees, booking restriction and suspension for overdue invoices).
 8. Put the API behind TLS and configure production CORS domains.
 
-ClicknPay/OpenAPI Africa, Google Maps, WhatsApp, Firebase, SMTP email, upload scanning, and object storage require real provider credentials before production traffic. Paynow direct EcoCash/OneMoney credentials are required only when `ENABLE_PAYNOW_DIRECT_RAIL=true`.
+ClicknPay/OpenAPI Africa, Google Maps, WhatsApp, Firebase, SMTP email, upload scanning, and object storage require real provider credentials before production traffic. SMTP email also carries corporate invoices and insurance claim packages sent to insurers; set each insurer's claims email in the admin Insurance tab, and `API_BASE_URL` (or `API_PUBLIC_URL`) so evidence links in claim packages are absolute. Register the WhatsApp templates listed in `.env.example` with Meta before relying on out-of-window notifications. Paynow direct EcoCash/OneMoney credentials are required only when `ENABLE_PAYNOW_DIRECT_RAIL=true`.
 
 For temporary staging smoke tests only, set `DISABLE_SMS_DELIVERY=true` to bypass Twilio delivery and phone-verification blocking during registration. Do not leave this enabled for production traffic.

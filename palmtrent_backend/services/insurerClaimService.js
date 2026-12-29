@@ -36,7 +36,7 @@ function sampleTrack(points, max = MAX_TRACK_POINTS) {
 
 function publicUrl(url) {
   if (!url || /^https?:\/\//i.test(url)) return url;
-  const base = String(process.env.API_PUBLIC_URL || '').replace(/\/$/, '');
+  const base = String(process.env.API_PUBLIC_URL || process.env.API_BASE_URL || '').replace(/\/$/, '');
   return base ? `${base}${url.startsWith('/') ? '' : '/'}${url}` : url;
 }
 
