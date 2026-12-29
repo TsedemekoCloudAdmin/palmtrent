@@ -12,6 +12,7 @@ const paymentService = require('../services/paymentService');
 const openApiAfricaService = require('../services/openApiAfricaService');
 const distanceService = require('../services/distanceService');
 const Shipment = require('../models/Shipment');
+const Vehicle = require('../models/Vehicle');
 const matchingService = require('../services/matchingService');
 const notificationService = require('../services/notificationService');
 const {
@@ -79,6 +80,11 @@ exports.handleWebhook = async (req, res) => {
       return;
     }
 
+    // Meta re-delivers webhooks; handle each message id once only
+    if (!(await whatsappService.claimInboundMessage(message.from, message.messageId))) {
+      return;
+    }
+
     console.log('Incoming WhatsApp message:', message);
 
     // Mark message as read
@@ -97,6 +103,9 @@ exports.handleWebhook = async (req, res) => {
     await processMessage(message, session, user);
   } catch (error) {
     console.error('WhatsApp webhook error:', error);
+    // A failure before the early 200 (e.g. loading the integration settings)
+    // must still answer, or the request hangs until Meta times out.
+    if (!res.headersSent) res.sendStatus(500);
   }
 };
 
@@ -133,6 +142,16 @@ async function processMessage(message, session, user) {
 async function handleText(from, text, session, user) {
   const normalizedText = text.toLowerCase().trim();
 
+  // "cancel" / "menu" always work, so a half-finished booking is never a dead
+  // end (otherwise "menu" typed at the pickup step became the pickup address).
+  if (['cancel', 'stop', 'quit', 'exit'].includes(normalizedText)) {
+    whatsappService.clearSession(from);
+    return whatsappService.sendTextMessage(from, 'Operation cancelled. Send "menu" to start over.');
+  }
+  if (['menu', 'main menu', 'restart'].includes(normalizedText)) {
+    return sendMainMenu(from, session);
+  }
+
   // Check for main menu keywords when idle
   if (session.state === STATES.IDLE || session.state === STATES.AWAITING_ACTION) {
     if (['book', 'transport', 'ship', 'send', 'delivery'].some(kw => normalizedText.includes(kw))) {
@@ -145,11 +164,6 @@ async function handleText(from, text, session, user) {
 
     if (['help', 'menu', 'hi', 'hello', 'start'].some(kw => normalizedText.includes(kw))) {
       return sendMainMenu(from, session);
-    }
-
-    if (['cancel'].includes(normalizedText)) {
-      whatsappService.clearSession(from);
-      return whatsappService.sendTextMessage(from, 'Operation cancelled. Send "menu" to start over.');
     }
   }
 
@@ -199,6 +213,13 @@ async function handleRatingScore(from, text, session, user) {
     }
 
     const raterIsShipper = String(booking.user?._id || booking.user) === String(user._id);
+    const raterIsTransporter = booking.transporter &&
+      String(booking.transporter._id || booking.transporter) === String(user._id);
+    // Only the two parties to the booking may rate it
+    if (!raterIsShipper && !raterIsTransporter) {
+      whatsappService.clearSession(from);
+      return whatsappService.sendTextMessage(from, 'We could not find that booking on your account. Thank you for your feedback!');
+    }
     const ratee = raterIsShipper ? booking.transporter : booking.user;
     if (!ratee) {
       whatsappService.clearSession(from);
@@ -512,10 +533,15 @@ async function startBookingFlow(from, session, user) {
   whatsappService.updateSession(from, STATES.BOOKING_CARGO_TYPE, {});
 
   // Fetch cargo types
-  let cargoTypes;
+  // CargoType has no isActive flag (filtering on it matched nothing and sent an
+  // empty list, which WhatsApp rejects), and a list holds at most 10 rows.
+  let cargoTypes = [];
   try {
-    cargoTypes = await CargoType.find({ isActive: true }).limit(10);
+    cargoTypes = await CargoType.find({}).sort({ name: 1 }).limit(10);
   } catch (error) {
+    console.error('WhatsApp cargo type lookup error:', error.message);
+  }
+  if (!cargoTypes.length) {
     cargoTypes = [
       { _id: 'general', name: 'General Goods' },
       { _id: 'agricultural', name: 'Agricultural Products' },
@@ -614,7 +640,9 @@ async function handlePickupDate(from, text, session) {
   // Try to parse date from text
   const pickupDate = new Date(text);
 
-  if (isNaN(pickupDate.getTime())) {
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  if (isNaN(pickupDate.getTime()) || pickupDate < startOfToday) {
     return askPickupDate(from, session);
   }
 
@@ -626,49 +654,71 @@ async function handlePickupDate(from, text, session) {
 async function showBookingSummary(from, session) {
   const ctx = session.context;
 
-  // Calculate distance and price (simplified)
-  let distance = 100; // Default distance
-  let price = 50; // Default price
+  // Every field must be in place before a price is quoted
+  if (!ctx.pickup?.address) {
+    whatsappService.updateSession(from, STATES.BOOKING_PICKUP_LOCATION, { returnToSummary: false });
+    return whatsappService.sendLocationRequest(from, 'Please share the pickup location, or type the address.');
+  }
+  if (!ctx.delivery?.address) {
+    whatsappService.updateSession(from, STATES.BOOKING_DELIVERY_LOCATION, { returnToSummary: false });
+    return whatsappService.sendLocationRequest(from, 'Please share the delivery location, or type the address.');
+  }
+  if (!(Number(ctx.weight) > 0)) {
+    whatsappService.updateSession(from, STATES.BOOKING_CARGO_WEIGHT, { returnToSummary: false });
+    return whatsappService.sendTextMessage(from, 'What is the estimated weight of your cargo in kilograms?\n\n(Example: 500)');
+  }
 
+  // Road distance from the shared pins or the typed addresses (the distance
+  // service geocodes addresses itself).
+  let distance;
   try {
-    if (ctx.pickup?.latitude && ctx.delivery?.latitude) {
-      const distResult = await distanceService.calculateDistance(
-        ctx.pickup.latitude, ctx.pickup.longitude,
-        ctx.delivery.latitude, ctx.delivery.longitude
-      );
-      distance = distResult.distance || 100;
-    }
-
-    // Prefer the platform pricing engine; fall back to a simple estimate.
-    let priced = null;
-    try {
-      const result = await pricingService.calculatePricing({
-        distance,
-        cargoType: ctx.cargoTypeName || ctx.cargoType,
-        weight: ctx.weight,
-        route: {
-          pickup: { address: ctx.pickup?.address },
-          delivery: { address: ctx.delivery?.address }
-        }
-      });
-      priced = result?.totals?.total ?? result?.total ?? null;
-    } catch (pricingError) {
-      console.error('Pricing service error (falling back):', pricingError.message);
-    }
-
-    if (priced && priced > 0) {
-      price = priced;
-    } else {
-      const baseRate = 0.5; // $0.50 per km
-      const weightFactor = ctx.weight > 1000 ? 1.5 : 1;
-      price = Math.max(30, distance * baseRate * weightFactor);
-    }
+    const distResult = await distanceService.calculateDistance(
+      { address: ctx.pickup.address, lat: ctx.pickup.latitude, lng: ctx.pickup.longitude },
+      { address: ctx.delivery.address, lat: ctx.delivery.latitude, lng: ctx.delivery.longitude }
+    );
+    distance = Number(distResult?.distance);
+    // A placeholder guess is not a distance to charge on
+    if (distResult?.source === 'estimated') distance = NaN;
   } catch (error) {
-    console.error('Price calculation error:', error);
+    console.error('WhatsApp distance calculation error:', error.message);
+  }
+
+  if (!(distance > 0)) {
+    whatsappService.updateSession(from, STATES.BOOKING_PICKUP_LOCATION, { returnToSummary: false });
+    await whatsappService.sendTextMessage(from,
+      'Sorry, we could not work out the route between those addresses. Please share the *pickup location* pin (tap 📎 > Location), or type a fuller address including the town.');
+    return whatsappService.sendLocationRequest(from, 'Share the pickup location, or type the address.');
+  }
+
+  // Price with the platform pricing engine — the same one the app uses — so
+  // the fee split, commission and minimum fee are applied consistently.
+  let pricing;
+  try {
+    pricing = await pricingService.calculatePricing({
+      cargoType: ctx.cargoTypeName || ctx.cargoType,
+      cargoDetails: { type: ctx.cargoTypeName || ctx.cargoType, weight: ctx.weight },
+      weight: ctx.weight,
+      vehicleType: vehicleTypeForWeight(ctx.weight),
+      paymentMethod: 'digital',
+      route: {
+        pickup: { address: ctx.pickup.address },
+        delivery: { address: ctx.delivery.address },
+        distance
+      }
+    });
+  } catch (pricingError) {
+    console.error('WhatsApp pricing error:', pricingError.message);
+  }
+  const price = Number(pricing?.totals?.total);
+
+  if (!(price > 0)) {
+    whatsappService.clearSession(from);
+    return whatsappService.sendTextMessage(from,
+      'Sorry, we could not price this booking right now. Please try again shortly, or book in the Palmtrent app.');
   }
 
   // Update context with price
-  whatsappService.updateSession(from, STATES.BOOKING_CONFIRM, { distance, price });
+  whatsappService.updateSession(from, STATES.BOOKING_CONFIRM, { distance, price, pricing });
 
   const summary = `📋 *Booking Summary*
 
@@ -694,7 +744,18 @@ Please confirm your booking:`;
 
 // Confirm booking
 async function confirmBooking(from, session, user) {
-  const ctx = session.context;
+  const ctx = session.context || {};
+
+  // Only a priced summary can be confirmed. A stale "Confirm" button (an old
+  // summary, or a second tap after the booking was created) must not create
+  // a booking with no price or a duplicate.
+  if (session.state !== STATES.BOOKING_CONFIRM || !(Number(ctx.price) > 0) ||
+      !ctx.pickup?.address || !ctx.delivery?.address) {
+    return whatsappService.sendTextMessage(from,
+      'This booking summary has expired. Send "book" to start a new booking.');
+  }
+  // Claim the summary before any await so a concurrent second tap is refused
+  whatsappService.clearSession(from);
 
   // Guest bookings: auto-provision a lightweight shipper account from the
   // WhatsApp number so the booking + payment can complete. The customer can
@@ -741,12 +802,25 @@ async function confirmBooking(from, session, user) {
       coordinates: [ctx.delivery.longitude, ctx.delivery.latitude]
     } : undefined;
 
-    const fees = await monetizationService.calculateShipmentFees(ctx.price, ctx.price, {
-      audience: 'all',
-      paymentMethod: 'openapi_africa'
-    });
-    const platformCommission = Math.round((fees.platformFee + fees.transporterCommission) * 100) / 100;
-    const transporterTotal = Math.max(0, Math.round((ctx.price - platformCommission) * 100) / 100);
+    // The full pricing-engine result quoted in the summary; older sessions that
+    // only carry a price fall back to the monetization split.
+    let pricing = ctx.pricing?.totals?.total > 0 ? ctx.pricing : null;
+    if (!pricing) {
+      const fees = await monetizationService.calculateShipmentFees(ctx.price, ctx.price, {
+        audience: 'all',
+        paymentMethod: 'openapi_africa'
+      });
+      const platformCommission = Math.round((fees.platformFee + fees.transporterCommission) * 100) / 100;
+      const transporterTotal = Math.max(0, Math.round((ctx.price - platformCommission) * 100) / 100);
+      pricing = {
+        totals: {
+          subtotal: ctx.price,
+          total: ctx.price,
+          transporterTotal,
+          platformTotal: platformCommission
+        }
+      };
+    }
 
     const booking = new Booking({
       user: user._id,
@@ -770,16 +844,7 @@ async function confirmBooking(from, session, user) {
         distance: ctx.distance
       },
       pricing: {
-        breakdown: {
-          baseRate: ctx.price * 0.7,
-          distanceCharge: ctx.price * 0.3
-        },
-        totals: {
-          subtotal: ctx.price,
-          total: ctx.price,
-          transporterTotal,
-          platformTotal: platformCommission
-        },
+        ...pricing,
         currency: 'USD'
       },
       payment: {
@@ -811,9 +876,6 @@ async function confirmBooking(from, session, user) {
       console.error('WhatsApp payment link error:', paymentError.message);
     }
 
-    // Clear session
-    whatsappService.clearSession(from);
-
     // Send confirmation
     const paymentLine = payUrl
       ? `Complete payment to confirm your booking:\n\n🔗 Pay Now: ${payUrl}`
@@ -840,8 +902,9 @@ Thank you for choosing Palmtrent! 🚚`;
 // Start tracking flow
 async function startTrackingFlow(from, session, user) {
   if (!user) {
+    // Bookings are only shown to their own parties, and this number has no account
     return whatsappService.sendTextMessage(from,
-      'Please enter your booking number to track your shipment.\n\n(Example: PT123ABC)');
+      'We could not find a Palmtrent account for this WhatsApp number, so there are no bookings to track.\n\nSend "book" to make a booking, or track from the Palmtrent app.');
   }
 
   // Find user's recent bookings
@@ -904,15 +967,15 @@ async function handleTrackingSelection(from, bookingId, user) {
 async function handleTrackingInput(from, text, session, user) {
   const bookingNumber = text.toUpperCase().trim();
 
-  const booking = await Booking.findOne({
-    $or: [
-      { bookingReference: bookingNumber },
-      { bookingNumber },
-      { _id: bookingNumber.length === 24 ? bookingNumber : null }
-    ]
-  }).populate('transporter', 'fullName phone');
+  const lookups = [{ bookingReference: bookingNumber }, { bookingNumber }];
+  // Only a real ObjectId — any other 24-character reference would throw a CastError
+  if (/^[a-f\d]{24}$/i.test(bookingNumber)) lookups.push({ _id: bookingNumber.toLowerCase() });
 
-  if (!booking) {
+  const booking = await Booking.findOne({ $or: lookups }).populate('transporter', 'fullName phone');
+
+  // References are short and guessable, so a typed reference only reveals a
+  // booking (addresses, transporter phone) to the parties on it.
+  if (!booking || !isBookingParty(booking, user)) {
     return whatsappService.sendTextMessage(from,
       `Booking *${bookingNumber}* not found.\n\nPlease check the booking number and try again, or send "menu" to go back.`);
   }
@@ -987,39 +1050,32 @@ async function handleJobAcceptance(from, bookingId, accepted, user) {
       }
       const transporter = await assertTransporterEligible(user._id);
       assertBookingTransition(booking.status, 'transporter_assigned');
-      const vehicle = await findAssignableVehicle(user._id);
-      await assertLicenceCoversVehicles(transporter, [vehicle]);
+      // Same assignment as accepting in the app: one compliant vehicle per truck
+      // slot (distinct vehicles), all covered by the transporter's licence
+      const { assignBookingShipments, bookingVehicleSlots } = require('./transporterController');
+      const slotCount = bookingVehicleSlots(booking).length;
+      const vehicles = [];
+      while (vehicles.length < slotCount) {
+        const excludeIds = vehicles.map(vehicle => vehicle._id.toString());
+        vehicles.push(excludeIds.length
+          ? await findAssignableVehicle(user._id, { excludeIds })
+          : await findAssignableVehicle(user._id));
+      }
+      await assertLicenceCoversVehicles(transporter, vehicles);
       await claimBookingForTransporter(booking, user._id, { matchedAt: new Date() });
-
-      const shipment = await Shipment.create({
-        bookingReference: booking.bookingReference,
-        booking: booking._id,
-        shipper: booking.user,
-        transporter: user._id,
-        vehicle: vehicle._id,
-        assignedDriver: vehicle.assignedDriver,
-        status: 'assigned',
-        cargoDetails: booking.cargoDetails,
-        route: booking.route,
-        pricing: {
-          total: booking.pricing?.totals?.total,
-          platformFee: booking.pricing?.totals?.platformTotal,
-          insurance: booking.pricing?.totals?.insuranceTotal,
-          currency: booking.pricing?.currency || 'USD'
-        },
-        insurance: booking.insurance,
-        origin: booking.origin,
-        destination: booking.destination,
-        amount: booking.totalAmount,
-        transporterEarnings: booking.pricing?.totals?.transporterTotal,
-        schedule: {
-          pickupDate: booking.route?.pickup?.date,
-          deliveryDate: booking.route?.delivery?.date
+      if (booking.serviceType === 'courier_delivery') {
+        try {
+          await require('../services/courierService').syncCourierFromBooking(booking);
+        } catch (syncError) {
+          console.error('Courier sync error:', syncError.message);
         }
-      });
+      }
 
-      booking.shipments = [...(booking.shipments || []), shipment._id];
-      await booking.save();
+      const vehicleIds = vehicles.map(vehicle => vehicle._id.toString());
+      const shipments = await assignBookingShipments(booking, user._id, { vehicleIds });
+      // Released again on delivery/cancellation (flowControlService.releaseIdleVehicles)
+      await Vehicle.updateMany({ _id: { $in: vehicleIds } }, { status: 'in_use' });
+
 
       // The escrow needs its transporter for the payout (and any plan discount)
       try {
@@ -1038,7 +1094,7 @@ async function handleJobAcceptance(from, bookingId, accepted, user) {
         entityType: 'Booking',
         entityId: booking._id,
         entityRef: booking.bookingReference,
-        after: { status: booking.status, shipment: shipment._id }
+        after: { status: booking.status, shipmentIds: shipments.map(shipment => shipment._id), vehicleIds }
       });
 
       return whatsappService.sendTextMessage(from,
@@ -1118,6 +1174,18 @@ ${cargo.specialRequirements ? `⚠️ *Special Requirements:*\n${cargo.specialRe
     console.error('Job details error:', error);
     return whatsappService.sendTextMessage(from, 'Error fetching job details.');
   }
+}
+
+// Smallest standard vehicle class that carries the declared weight (kg), so the
+// per-km base rate matches the truck that will actually be sent.
+function vehicleTypeForWeight(weightKg) {
+  const weight = Number(weightKg) || 0;
+  if (weight <= 1000) return 'bakkie';
+  if (weight <= 3000) return '3ton';
+  if (weight <= 7000) return '7ton';
+  if (weight <= 10000) return '10ton';
+  if (weight <= 20000) return '20ton';
+  return 'truck_tractor';
 }
 
 // Helper function to format phone for database lookup

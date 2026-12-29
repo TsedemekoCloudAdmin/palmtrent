@@ -16,7 +16,7 @@ const {
   adminListDestinations,
   adminUpdateDestination
 } = require('../controllers/crossBorderController');
-const { protect, authorize } = require('../middleware/auth');
+const { protect, authorize, requirePlatformAdmin } = require('../middleware/auth');
 
 // Public routes
 router.get('/destinations', getDestinations);
@@ -34,11 +34,11 @@ router.get('/my-bookings', getMyCrossBorderBookings);
 router.get('/bookings/:bookingId/compliance', getBookingCompliance);
 router.post('/bookings/:bookingId/documents', uploadBookingDocument);
 
-// Admin routes
-router.patch('/bookings/:bookingId/documents/:documentId/review', authorize('admin'), reviewBookingDocument);
-router.patch('/border-status/:countryCode/:borderPostName', authorize('admin'), updateBorderStatus);
-router.post('/seed', authorize('admin'), seedDestinations);
-router.get('/admin/destinations', authorize('admin'), adminListDestinations);
-router.patch('/admin/destinations/:countryCode', authorize('admin'), adminUpdateDestination);
+// Admin routes (clerks pass authorize('admin') but are depot agents only)
+router.patch('/bookings/:bookingId/documents/:documentId/review', authorize('admin'), requirePlatformAdmin, reviewBookingDocument);
+router.patch('/border-status/:countryCode/:borderPostName', authorize('admin'), requirePlatformAdmin, updateBorderStatus);
+router.post('/seed', authorize('admin'), requirePlatformAdmin, seedDestinations);
+router.get('/admin/destinations', authorize('admin'), requirePlatformAdmin, adminListDestinations);
+router.patch('/admin/destinations/:countryCode', authorize('admin'), requirePlatformAdmin, adminUpdateDestination);
 
 module.exports = router;

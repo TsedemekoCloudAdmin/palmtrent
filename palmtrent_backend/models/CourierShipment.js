@@ -82,7 +82,7 @@ const courierShipmentSchema = new mongoose.Schema({
     amountPaid: { type: Number, default: 0 },
     payments: [{
       _id: false,
-      kind: { type: String, enum: ['full', 'deposit', 'balance'] },
+      kind: { type: String, enum: ['full', 'deposit', 'balance', 'refund'] },
       amount: Number,
       method: String,
       reference: String,
@@ -90,6 +90,12 @@ const courierShipmentSchema = new mongoose.Schema({
       at: { type: Date, default: Date.now }
     }],
     paidAt: Date,
+    // Money taken at hand-in (full payment or pay-forward deposit) that is owed
+    // back when the parcel is cancelled, and whether it has been paid out
+    refundStatus: { type: String, enum: ['none', 'due', 'refunded'], default: 'none' },
+    refundAmount: { type: Number, default: 0 },
+    refundedAt: Date,
+    refundedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     paymentReference: String,
     receivedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
   },

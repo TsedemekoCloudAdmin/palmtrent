@@ -1,6 +1,7 @@
 jest.mock('../services/whatsappService', () => ({
   verifyWebhookSignature: jest.fn(),
   parseWebhookMessage: jest.fn(),
+  claimInboundMessage: jest.fn().mockResolvedValue(true),
   markAsRead: jest.fn(),
   recordInboundMessage: jest.fn(),
   loadSession: jest.fn(),

@@ -27,6 +27,7 @@ router.post('/shipments/:id/depart', courier.markDeparted);
 router.post('/shipments/:id/arrive', courier.markArrived);
 router.post('/shipments/:id/collect', courier.markCollected);
 router.post('/shipments/:id/cancel', courier.cancelShipment);
+router.post('/shipments/:id/refund', courier.recordRefund);
 router.post('/shipments/:id/payment', courier.recordPayment);
 router.post('/shipments/:id/dispatch-delivery', courier.dispatchDelivery);
 

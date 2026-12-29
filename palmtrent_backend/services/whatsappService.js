@@ -327,6 +327,50 @@ class WhatsAppService {
     }
   }
 
+  // ============ INBOUND IDEMPOTENCY ============
+
+  // Meta re-delivers a webhook when it does not see a fast 200 (and sometimes
+  // anyway), so the same message id can arrive more than once. Returns true the
+  // first time a message id is seen and false for a re-delivery, so a repeated
+  // "Confirm Booking" tap cannot create a second booking or payment.
+  async claimInboundMessage(phoneNumber, messageId) {
+    if (!messageId) return true;
+    if (!this.processedMessageIds) this.processedMessageIds = new Map();
+    const now = Date.now();
+    if (this.processedMessageIds.has(messageId)) return false;
+    this.processedMessageIds.set(messageId, now);
+    // Bound the warm cache; the DB record below is the cross-instance guard.
+    if (this.processedMessageIds.size > 5000) {
+      for (const [id, seenAt] of this.processedMessageIds) {
+        if (now - seenAt > CUSTOMER_SERVICE_WINDOW_MS || this.processedMessageIds.size > 5000) {
+          this.processedMessageIds.delete(id);
+        } else {
+          break;
+        }
+      }
+    }
+
+    try {
+      const WhatsappSession = require('../models/WhatsappSession');
+      const key = this.formatPhoneNumber(String(phoneNumber || ''));
+      // Only matches when the id is not recorded yet; an existing document that
+      // already holds it fails the filter, the upsert then collides on the
+      // unique phoneNumber and we know it is a duplicate.
+      await WhatsappSession.updateOne(
+        { phoneNumber: key, recentMessageIds: { $ne: messageId } },
+        { $push: { recentMessageIds: { $each: [messageId], $slice: -50 } } },
+        { upsert: true }
+      );
+      return true;
+    } catch (error) {
+      if (error?.code === 11000) return false;
+      // Storage trouble should not silence the bot; the warm cache still guards
+      // re-deliveries to this instance.
+      console.error('WhatsApp message de-duplication error:', error.message);
+      return true;
+    }
+  }
+
   // ============ 24-HOUR CUSTOMER-SERVICE WINDOW ============
 
   // Record that the customer messaged us; opens/extends the 24h free-form window.

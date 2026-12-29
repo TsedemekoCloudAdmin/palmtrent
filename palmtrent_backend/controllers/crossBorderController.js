@@ -3,6 +3,7 @@ const Booking = require('../models/Booking');
 const { recordAudit } = require('../services/auditService');
 const pricingService = require('../services/pricingService');
 const distanceService = require('../services/distanceService');
+const { isUploadOwnedByUser } = require('../services/resourceAccessService');
 
 const locationAddress = (location) => location?.address || (typeof location === 'string' ? location : '');
 
@@ -22,8 +23,19 @@ function documentKey(document) {
   return LEGACY_DOCUMENT_KEYS[key] || key;
 }
 
+// A document URL that points at one of our private uploads may only be attached
+// by the user who uploaded it: attaching it to a booking makes the file readable
+// by every party to that booking (see privateUploadAccessService).
+function isAttachableUpload(url, user) {
+  const match = String(url || '').match(/\/uploads\/([^/?#]+)\/([^/?#]+)/);
+  if (!match) return true; // external storage link, not a private local upload
+  if (!user) return false;
+  return isUploadOwnedByUser(decodeURIComponent(match[2]), user);
+}
+
 const looseKey = (value) => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const cleanText = (value, max = 500) => (value === undefined || value === null ? undefined : String(value).trim().slice(0, max));
+const BORDER_POST_STATUSES = ['open', 'congested', 'limited', 'closed'];
 const isBorderPostOpen = (borderPost) => Boolean(borderPost) && borderPost.currentStatus !== 'closed';
 
 // Distance for pricing: road distance when both ends are known, otherwise the
@@ -87,7 +99,8 @@ async function resolveCrossBorderSelection(payload = {}) {
 // Booking.crossBorder from a validated selection and the server-side quote.
 // Destination, border post and checklist come from the catalogue; only the
 // shipper's declaration, preferences and checklist ticks come from the request.
-function buildCrossBorderRecord({ destination, borderPost, details = {} }, pricing) {
+// Pass the booking user so private uploads they do not own are not attached.
+function buildCrossBorderRecord({ destination, borderPost, details = {} }, pricing, user) {
   const checklist = details.documentChecklist || details.requiredDocuments || {};
   const confirmed = new Set(Object.entries(checklist)
     .filter(([, value]) => value === true || value?.confirmed === true)
@@ -140,6 +153,7 @@ function buildCrossBorderRecord({ destination, borderPost, details = {} }, prici
     // creation through POST /cross-border/bookings/:bookingId/documents.
     documents: Array.isArray(details.documents) ? details.documents
       .filter(document => document?.url && (document.type || document.name))
+      .filter(document => user === undefined || isAttachableUpload(document.url, user))
       .map(document => ({
         type: document.type || documentKey(document),
         name: cleanText(document.name || document.type, 200),
@@ -444,6 +458,13 @@ exports.updateBorderStatus = async (req, res) => {
       });
     }
 
+    if (currentStatus && !BORDER_POST_STATUSES.includes(currentStatus)) {
+      return res.status(400).json({
+        success: false,
+        message: `currentStatus must be one of: ${BORDER_POST_STATUSES.join(', ')}`
+      });
+    }
+
     if (currentStatus) {
       borderPost.currentStatus = currentStatus;
     }
@@ -532,8 +553,10 @@ exports.getMyCrossBorderBookings = async (req, res) => {
     }
 
     const bookings = await Booking.find(query)
-      .populate('transporter', 'name phone')
-      .populate('vehicle')
+      .populate('transporter', 'fullName phone')
+      // Vehicles live on vehicles[].vehicle; populating a top-level 'vehicle'
+      // path that is not in the schema throws (strictPopulate) and broke this list
+      .populate('vehicles.vehicle')
       .sort({ createdAt: -1 });
 
     res.status(200).json({
@@ -570,6 +593,9 @@ exports.uploadBookingDocument = async (req, res) => {
       req.user.userType === 'admin';
     if (!canAccess) {
       return res.status(403).json({ success: false, message: 'Not authorized' });
+    }
+    if (!isAttachableUpload(url, req.user)) {
+      return res.status(403).json({ success: false, message: 'You can only attach files you uploaded yourself.' });
     }
 
     // A re-upload replaces a pending or rejected copy so it goes back for review
@@ -704,7 +730,7 @@ exports.adminListDestinations = async (req, res) => {
   try {
     const destinations = await CrossBorderDestination.find()
       .sort({ countryName: 1 })
-      .select('countryCode countryName flag currency pricing isActive borderPosts.name borderPosts.status updatedAt');
+      .select('countryCode countryName flag currency pricing isActive borderPosts.name borderPosts.currentStatus updatedAt');
     res.status(200).json({ success: true, count: destinations.length, data: destinations });
   } catch (error) {
     console.error('Error listing destinations:', error);

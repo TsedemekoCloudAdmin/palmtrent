@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const VehicleMake = require('../models/VehicleMake');
 const VehicleModel = require('../models/VehicleModel');
 const VehicleType = require('../models/VehicleType');
@@ -179,6 +180,10 @@ exports.getVehicleMakes = async (req, res) => {
 exports.getVehicleModels = async (req, res) => {
   try {
     const { makeId } = req.params;
+    // The default makes have codes, not ids; an unknown id has no models (not a 500)
+    if (!mongoose.Types.ObjectId.isValid(makeId)) {
+      return res.status(200).json({ success: true, count: 0, data: [] });
+    }
 
     const models = await VehicleModel.find({ make: makeId })
       .select('name yearRange variants specifications compatibleVehicleTypes')
@@ -288,13 +293,13 @@ exports.recommendVehicleType = async (req, res) => {
     }
 
     // Filter by weight capacity if provided
-    if (weight) {
-      const weightNum = parseFloat(weight);
+    const weightNum = parseFloat(weight);
+    if (Number.isFinite(weightNum) && weightNum > 0) {
       query['capacity.weight.max'] = { $gte: weightNum };
     }
 
     // If cargo type provided, find vehicles suitable for that cargo
-    if (cargoTypeId) {
+    if (cargoTypeId && mongoose.Types.ObjectId.isValid(cargoTypeId)) {
       query.suitableForCargoTypes = cargoTypeId;
     }
 
@@ -441,7 +446,7 @@ exports.getInsuranceOptions = async (req, res) => {
     if (category) {
       query.category = category;
     }
-    if (cargoTypeId) {
+    if (cargoTypeId && mongoose.Types.ObjectId.isValid(cargoTypeId)) {
       query.applicableCargoTypes = cargoTypeId;
     }
 

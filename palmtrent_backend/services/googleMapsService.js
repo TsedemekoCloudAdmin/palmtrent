@@ -4,11 +4,17 @@
  * Provides location services through Google Maps Platform:
  * - Geocoding (address to coordinates)            Geocoding API
  * - Reverse geocoding (coordinates to address)    Geocoding API
- * - Location search / autocomplete                 Geocoding + Places Autocomplete
- * - Place details (coordinates for a place id)     Places Details API
- * - Route calculation with distance and duration   Directions API
- * - Distance matrix                                 Distance Matrix API
- * - Multi-stop route optimisation                   Directions API (optimize:true)
+ * - Location search / autocomplete                 Geocoding + Places API (New) autocomplete
+ * - Place details (coordinates for a place id)     Places API (New) place details
+ * - Route calculation with distance and duration   Routes API computeRoutes
+ * - Distance matrix                                 Routes API computeRouteMatrix
+ * - Multi-stop route optimisation                   Routes API (optimizeWaypointOrder)
+ *
+ * The legacy Places / Directions / Distance Matrix web services cannot be
+ * enabled on new Google Cloud projects, so the current APIs are called first
+ * and the legacy endpoint is only a fallback for older projects. An API that
+ * answers "not enabled" is skipped for a few minutes. When Google cannot answer
+ * at all, callers fall back to OpenStreetMap / estimates where allowed.
  *
  * Google was chosen over Mapbox because Mapbox's address layer barely covers
  * Zimbabwe; Google resolves street addresses in Harare's high-density suburbs.
@@ -95,6 +101,13 @@ const isInitialized = () => activeApiKey !== null;
  * treat those as provider failures rather than "no results".
  */
 const callGoogle = async (url, params, key) => {
+  const api = LEGACY_API_NAMES[url];
+  if (api && isApiBlocked(api)) {
+    const blocked = new Error(`Google Maps ${api} API is not enabled for this key`);
+    blocked.status = 'REQUEST_DENIED';
+    throw blocked;
+  }
+
   const response = await axios.get(url, {
     params: { ...params, key },
     timeout: REQUEST_TIMEOUT_MS
@@ -105,9 +118,195 @@ const callGoogle = async (url, params, key) => {
     return body;
   }
 
+  // REQUEST_DENIED is what a legacy API returns when it is not enabled on the
+  // project (new Google Cloud projects cannot enable legacy Places, Directions
+  // or Distance Matrix). Stop asking for a while rather than paying a round
+  // trip on every request.
+  if (api && body.status === 'REQUEST_DENIED') blockApi(api);
+
   const error = new Error(`Google Maps ${body.status || 'error'}: ${body.error_message || 'request failed'}`);
   error.status = body.status;
   throw error;
+};
+
+// ---- Routes API / Places API (New) ----
+//
+// The current Google APIs. Unlike the legacy web services they take a JSON body
+// (or path), the key in X-Goog-Api-Key and a required response field mask, and
+// they report errors with HTTP status codes. They are tried first; the legacy
+// endpoint is the fallback for projects that only have those enabled.
+
+const ROUTES_URL = 'https://routes.googleapis.com/directions/v2:computeRoutes';
+const ROUTE_MATRIX_URL = 'https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix';
+const PLACES_AUTOCOMPLETE_URL = 'https://places.googleapis.com/v1/places:autocomplete';
+const PLACES_BASE_URL = 'https://places.googleapis.com/v1/places';
+
+const ROUTES_FIELD_MASK = [
+  'routes.distanceMeters',
+  'routes.duration',
+  'routes.staticDuration',
+  'routes.polyline.encodedPolyline',
+  'routes.description',
+  'routes.optimizedIntermediateWaypointIndex',
+  'routes.legs.distanceMeters',
+  'routes.legs.duration',
+  'routes.legs.staticDuration',
+  'routes.legs.steps.distanceMeters',
+  'routes.legs.steps.staticDuration',
+  'routes.legs.steps.navigationInstruction'
+].join(',');
+const ROUTE_MATRIX_FIELD_MASK = 'originIndex,destinationIndex,distanceMeters,duration,condition,status';
+const AUTOCOMPLETE_FIELD_MASK = [
+  'suggestions.placePrediction.placeId',
+  'suggestions.placePrediction.text',
+  'suggestions.placePrediction.structuredFormat',
+  'suggestions.placePrediction.types'
+].join(',');
+const PLACE_DETAILS_FIELD_MASK = 'id,formattedAddress,displayName,location,addressComponents';
+
+// APIs found disabled for the key are skipped until this much time has passed.
+const API_BLOCK_MS = 10 * 60 * 1000;
+const apiBlockedUntil = new Map();
+const isApiBlocked = (api) => (apiBlockedUntil.get(api) || 0) > Date.now();
+const blockApi = (api) => {
+  if (!isApiBlocked(api)) {
+    console.warn(`Google Maps ${api} API is not enabled for this key; using the fallback for ${API_BLOCK_MS / 60000} minutes.`);
+  }
+  apiBlockedUntil.set(api, Date.now() + API_BLOCK_MS);
+};
+
+const LEGACY_API_NAMES = {
+  [DIRECTIONS_URL]: 'directions',
+  [DISTANCE_MATRIX_URL]: 'distanceMatrix',
+  [AUTOCOMPLETE_URL]: 'placesAutocomplete',
+  [PLACE_DETAILS_URL]: 'placeDetails'
+};
+
+/**
+ * Call a Routes / Places (New) endpoint. Throws on HTTP errors; a 403 /
+ * PERMISSION_DENIED (API not enabled on the project, or the key restricted
+ * away from it) also marks the API as unavailable for a while.
+ */
+const callGoogleNew = async (api, { method = 'post', url, body, params, key, fieldMask }) => {
+  if (isApiBlocked(api)) {
+    const blocked = new Error(`Google ${api} API is not enabled for this key`);
+    blocked.status = 'PERMISSION_DENIED';
+    throw blocked;
+  }
+  const config = {
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Key': key,
+      'X-Goog-FieldMask': fieldMask
+    },
+    params,
+    timeout: REQUEST_TIMEOUT_MS
+  };
+
+  try {
+    const response = method === 'get'
+      ? await axios.get(url, config)
+      : await axios.post(url, body, config);
+    return response.data;
+  } catch (error) {
+    const httpStatus = error.response?.status;
+    const apiStatus = error.response?.data?.error?.status;
+    if (httpStatus === 403 || apiStatus === 'PERMISSION_DENIED') blockApi(api);
+    const wrapped = new Error(`Google ${api} ${apiStatus || httpStatus || 'error'}: ${error.response?.data?.error?.message || error.message}`);
+    wrapped.status = apiStatus || httpStatus;
+    wrapped.httpStatus = httpStatus;
+    throw wrapped;
+  }
+};
+
+// "1234s" / "12.5s" -> seconds
+const protoSeconds = (value) => {
+  const seconds = parseFloat(String(value || '0').replace(/s$/, ''));
+  return Number.isFinite(seconds) ? Math.round(seconds) : 0;
+};
+
+const isCoordinate = (value) => value !== undefined && value !== null && value !== '' && Number.isFinite(Number(value));
+const hasLatLng = (point) => Boolean(point) && typeof point === 'object' &&
+  isCoordinate(point.latitude ?? point.lat) && isCoordinate(point.longitude ?? point.lng);
+
+// A Routes API waypoint from { latitude, longitude } / { lat, lng }, or an
+// address string ({ address } or a plain string) when no coordinates are known.
+const routesWaypoint = (point) => {
+  if (typeof point === 'string') return { address: point };
+  if (hasLatLng(point)) {
+    return {
+      location: {
+        latLng: {
+          latitude: Number(point.latitude ?? point.lat),
+          longitude: Number(point.longitude ?? point.lng)
+        }
+      }
+    };
+  }
+  return { address: String(point?.address || '') };
+};
+
+const parseNewRoute = (route) => {
+  const legs = (route.legs || []).map((leg) => {
+    const steps = (leg.steps || []).map((step) => {
+      const instruction = stripHtml(step.navigationInstruction?.instructions);
+      return {
+        instruction,
+        distance: step.distanceMeters || 0,
+        duration: protoSeconds(step.staticDuration),
+        // TURN_LEFT -> turn-left, as the legacy API spells it
+        maneuver: step.navigationInstruction?.maneuver
+          ? String(step.navigationInstruction.maneuver).toLowerCase().replace(/_/g, '-')
+          : undefined,
+        name: instruction.split(' onto ').pop()
+      };
+    });
+    return {
+      distance: leg.distanceMeters || 0,
+      duration: protoSeconds(leg.staticDuration || leg.duration),
+      durationInTraffic: leg.duration ? protoSeconds(leg.duration) : undefined,
+      summary: '',
+      steps
+    };
+  });
+
+  const distance = route.distanceMeters ?? legs.reduce((sum, leg) => sum + leg.distance, 0);
+  const duration = protoSeconds(route.staticDuration || route.duration);
+  return {
+    distance,
+    duration,
+    trafficDuration: route.duration ? protoSeconds(route.duration) : duration,
+    summary: route.description,
+    geometry: {
+      type: 'LineString',
+      coordinates: decodePolyline(route.polyline?.encodedPolyline)
+    },
+    legs,
+    waypointOrder: route.optimizedIntermediateWaypointIndex || []
+  };
+};
+
+/**
+ * Routes API computeRoutes. Resolves to parsed routes (possibly empty when no
+ * route exists); throws when the API is unavailable so the caller can fall back.
+ */
+const computeRoutesNew = async (origin, destination, waypoints, options, key) => {
+  const body = {
+    origin: routesWaypoint(origin),
+    destination: routesWaypoint(destination),
+    travelMode: 'DRIVE',
+    // Live traffic, as the legacy call asked for with departure_time=now
+    routingPreference: options.profile !== 'driving' && !options.optimizeWaypointOrder ? 'TRAFFIC_AWARE' : 'TRAFFIC_UNAWARE',
+    languageCode: 'en',
+    regionCode: REGION_BIAS,
+    units: 'METRIC'
+  };
+  if (waypoints.length) body.intermediates = waypoints.map(routesWaypoint);
+  else if (options.alternatives) body.computeAlternativeRoutes = true;
+  if (options.optimizeWaypointOrder && waypoints.length) body.optimizeWaypointOrder = true;
+
+  const data = await callGoogleNew('routes', { url: ROUTES_URL, body, key, fieldMask: ROUTES_FIELD_MASK });
+  return (data?.routes || []).map(parseNewRoute);
 };
 
 const countryList = (countries) =>
@@ -272,7 +471,12 @@ const durationObject = (seconds) => ({
   formatted: formatDuration(seconds)
 });
 
-const latLngParam = (point) => `${Number(point.latitude ?? point.lat)},${Number(point.longitude ?? point.lng)}`;
+// "lat,lng" for a point; the address itself when only an address is known
+const latLngParam = (point) => {
+  if (typeof point === 'string') return point;
+  if (hasLatLng(point)) return `${Number(point.latitude ?? point.lat)},${Number(point.longitude ?? point.lng)}`;
+  return String(point?.address || '');
+};
 
 // ============ Geocoding ============
 
@@ -454,6 +658,47 @@ const autocomplete = async (input, options = {}) => {
     return fallbackOrUnavailable('Location autocomplete', () => ({ success: true, data: [] }));
   }
 
+  // Places API (New) first
+  try {
+    const body = {
+      input,
+      languageCode: 'en',
+      regionCode: REGION_BIAS,
+      includedRegionCodes: countryList(options.countries).slice(0, 15).map((code) => code.toLowerCase())
+    };
+    if (options.proximity?.latitude && options.proximity?.longitude) {
+      body.locationBias = {
+        circle: {
+          center: { latitude: Number(options.proximity.latitude), longitude: Number(options.proximity.longitude) },
+          radius: Math.min(50000, options.radiusMeters || 50000)
+        }
+      };
+    }
+    if (options.sessionToken) body.sessionToken = options.sessionToken;
+
+    const data = await callGoogleNew('places', {
+      url: PLACES_AUTOCOMPLETE_URL, body, key, fieldMask: AUTOCOMPLETE_FIELD_MASK
+    });
+    return {
+      success: true,
+      data: (data?.suggestions || [])
+        .map((suggestion) => suggestion.placePrediction)
+        .filter((prediction) => prediction?.placeId)
+        .slice(0, options.limit || 8)
+        .map((prediction) => ({
+          id: prediction.placeId,
+          placeId: prediction.placeId,
+          address: prediction.text?.text || '',
+          placeName: prediction.structuredFormat?.mainText?.text || prediction.text?.text || '',
+          secondaryText: prediction.structuredFormat?.secondaryText?.text || '',
+          type: prediction.types?.[0] || 'location',
+          coordinates: null
+        }))
+    };
+  } catch (error) {
+    console.error('Places (New) autocomplete error, trying the legacy API:', error.message);
+  }
+
   try {
     const params = {
       input,
@@ -501,6 +746,44 @@ const autocomplete = async (input, options = {}) => {
 const getPlaceDetails = async (placeId, options = {}) => {
   const key = await getApiKey();
   if (!key || !placeId) return null;
+
+  // Places API (New) first
+  try {
+    const params = { languageCode: 'en' };
+    if (options.sessionToken) params.sessionToken = options.sessionToken;
+    const place = await callGoogleNew('places', {
+      method: 'get',
+      url: `${PLACES_BASE_URL}/${encodeURIComponent(placeId)}`,
+      params,
+      key,
+      fieldMask: PLACE_DETAILS_FIELD_MASK
+    });
+    const latitude = Number(place?.location?.latitude);
+    const longitude = Number(place?.location?.longitude);
+    if (Number.isFinite(latitude) && Number.isFinite(longitude) && place.location) {
+      const context = parseContext((place.addressComponents || []).map((component) => ({
+        long_name: component.longText,
+        short_name: component.shortText,
+        types: component.types
+      })));
+      const name = place.displayName?.text;
+      return {
+        placeId: place.id || placeId,
+        address: place.formattedAddress,
+        name,
+        placeName: name || placeNameFor({ formatted_address: place.formattedAddress }, context),
+        lat: latitude,
+        lng: longitude,
+        coordinates: { latitude, longitude },
+        context
+      };
+    }
+    return null;
+  } catch (error) {
+    // 404: unknown place id — the legacy API would not know it either
+    if (error.httpStatus === 404 || error.httpStatus === 400) return null;
+    console.error('Places (New) details error, trying the legacy API:', error.message);
+  }
 
   try {
     const params = {
@@ -580,10 +863,59 @@ const parseRoute = (route) => {
  * @param {object} options - Route options
  * @returns {Promise<object>} - Route information with distance and duration
  */
+const routeResponse = (parsedRoutes, options) => {
+  const [route, ...alternatives] = parsedRoutes;
+  return {
+    success: true,
+    data: {
+      distance: distanceObject(route.distance),
+      duration: durationObject(route.duration),
+      geometry: route.geometry,
+      legs: route.legs.map((leg) => ({
+        distance: leg.distance,
+        duration: leg.duration,
+        summary: leg.summary,
+        steps: options.steps === false ? undefined : leg.steps
+      })),
+      trafficDuration: route.trafficDuration,
+      alternatives: alternatives.map((alt) => ({
+        distance: alt.distance,
+        duration: alt.duration
+      })),
+      isFallback: false
+    }
+  };
+};
+
+// Provider failure (not "no route"): an estimate where estimates are allowed,
+// otherwise the failure, so the caller can try another provider.
+const routeFailure = (origin, destination, error) => {
+  if (allowLocationFallback() && hasLatLng(origin) && hasLatLng(destination)) {
+    return getFallbackRoute(
+      { latitude: Number(origin.latitude ?? origin.lat), longitude: Number(origin.longitude ?? origin.lng) },
+      { latitude: Number(destination.latitude ?? destination.lat), longitude: Number(destination.longitude ?? destination.lng) }
+    );
+  }
+  return {
+    success: false,
+    message: 'Route calculation failed',
+    error: error?.message
+  };
+};
+
 const calculateRoute = async (origin, destination, waypoints = [], options = {}) => {
   const key = await getApiKey();
   if (!key) {
     return fallbackOrUnavailable('Route calculation', () => getFallbackRoute(origin, destination));
+  }
+
+  // Routes API first; the legacy Directions API only if it is unavailable
+  try {
+    const routes = await computeRoutesNew(origin, destination, waypoints, options, key);
+    if (routes.length) return routeResponse(routes, options);
+    return { success: false, message: 'No route found between the given points' };
+  } catch (error) {
+    console.error('Routes API error, trying the legacy Directions API:', error.message);
   }
 
   try {
@@ -607,28 +939,7 @@ const calculateRoute = async (origin, destination, waypoints = [], options = {})
     const body = await callGoogle(DIRECTIONS_URL, params, key);
 
     if (body.routes && body.routes.length > 0) {
-      const [route, ...alternatives] = body.routes.map(parseRoute);
-
-      return {
-        success: true,
-        data: {
-          distance: distanceObject(route.distance),
-          duration: durationObject(route.duration),
-          geometry: route.geometry,
-          legs: route.legs.map((leg) => ({
-            distance: leg.distance,
-            duration: leg.duration,
-            summary: leg.summary,
-            steps: options.steps === false ? undefined : leg.steps
-          })),
-          trafficDuration: route.trafficDuration,
-          alternatives: alternatives.map((alt) => ({
-            distance: alt.distance,
-            duration: alt.duration
-          })),
-          isFallback: false
-        }
-      };
+      return routeResponse(body.routes.map(parseRoute), options);
     }
 
     return {
@@ -637,11 +948,7 @@ const calculateRoute = async (origin, destination, waypoints = [], options = {})
     };
   } catch (error) {
     console.error('Route calculation error:', error.message);
-    return {
-      success: false,
-      message: 'Route calculation failed',
-      error: error.message
-    };
+    return routeFailure(origin, destination, error);
   }
 };
 
@@ -723,6 +1030,41 @@ const getDistanceMatrix = async (origins, destinations) => {
     return fallbackOrUnavailable('Distance matrix calculation', () => getFallbackDistanceMatrix(origins, destinations));
   }
 
+  // Routes API computeRouteMatrix first
+  try {
+    const elements = await callGoogleNew('routes', {
+      url: ROUTE_MATRIX_URL,
+      body: {
+        origins: origins.map((point) => ({ waypoint: routesWaypoint(point) })),
+        destinations: destinations.map((point) => ({ waypoint: routesWaypoint(point) })),
+        travelMode: 'DRIVE',
+        routingPreference: 'TRAFFIC_UNAWARE',
+        languageCode: 'en',
+        regionCode: REGION_BIAS,
+        units: 'METRIC'
+      },
+      key,
+      fieldMask: ROUTE_MATRIX_FIELD_MASK
+    });
+
+    const matrix = origins.map(() => destinations.map(() => null));
+    (Array.isArray(elements) ? elements : []).forEach((element) => {
+      const row = matrix[element.originIndex || 0];
+      const column = element.destinationIndex || 0;
+      if (!row || column >= row.length) return;
+      if (element.condition !== 'ROUTE_EXISTS' || (element.status && element.status.code)) return;
+      row[column] = {
+        // Zero values are omitted from the JSON (origin == destination)
+        distance: distanceObject(element.distanceMeters || 0),
+        duration: durationObject(protoSeconds(element.duration))
+      };
+    });
+
+    return { success: true, data: { matrix, origins, destinations } };
+  } catch (error) {
+    console.error('Route matrix error, trying the legacy Distance Matrix API:', error.message);
+  }
+
   try {
     const body = await callGoogle(DISTANCE_MATRIX_URL, {
       origins: origins.map(latLngParam).join('|'),
@@ -753,6 +1095,9 @@ const getDistanceMatrix = async (origins, destinations) => {
     };
   } catch (error) {
     console.error('Distance matrix error:', error.message);
+    if (allowLocationFallback() && [...origins, ...destinations].every(hasLatLng)) {
+      return getFallbackDistanceMatrix(origins.map(toLatLngPoint), destinations.map(toLatLngPoint));
+    }
     return {
       success: false,
       message: 'Distance matrix calculation failed',
@@ -760,6 +1105,11 @@ const getDistanceMatrix = async (origins, destinations) => {
     };
   }
 };
+
+const toLatLngPoint = (point) => ({
+  latitude: Number(point.latitude ?? point.lat),
+  longitude: Number(point.longitude ?? point.lng)
+});
 
 /**
  * Optimize the visiting order of multiple stops.
@@ -785,6 +1135,16 @@ const optimizeRoute = async (origin, stops, options = {}) => {
     const destination = roundTrip ? origin : stops[stops.length - 1];
     const reorderable = roundTrip ? stops : stops.slice(0, -1);
 
+    // Routes API first (optimizeWaypointOrder), the legacy Directions API after
+    let route = null;
+    try {
+      const routes = await computeRoutesNew(origin, destination, reorderable, { optimizeWaypointOrder: true }, key);
+      if (!routes.length) return { success: false, message: 'Could not optimize route' };
+      route = routes[0];
+    } catch (error) {
+      console.error('Routes API optimisation error, trying the legacy Directions API:', error.message);
+    }
+
     const params = {
       origin: latLngParam(origin),
       destination: latLngParam(destination),
@@ -797,10 +1157,12 @@ const optimizeRoute = async (origin, stops, options = {}) => {
       params.waypoints = `optimize:true|${reorderable.map(latLngParam).join('|')}`;
     }
 
-    const body = await callGoogle(DIRECTIONS_URL, params, key);
+    if (!route) {
+      const body = await callGoogle(DIRECTIONS_URL, params, key);
+      if (body.routes && body.routes.length > 0) route = parseRoute(body.routes[0]);
+    }
 
-    if (body.routes && body.routes.length > 0) {
-      const route = parseRoute(body.routes[0]);
+    if (route) {
       const order = route.waypointOrder.length
         ? route.waypointOrder
         : reorderable.map((_, index) => index);
@@ -1006,6 +1368,7 @@ module.exports = {
   getApiKey,
   isInitialized,
   // Exported for tests.
+  resetApiAvailability: () => apiBlockedUntil.clear(),
   decodePolyline,
   parseContext,
   isPlusCode

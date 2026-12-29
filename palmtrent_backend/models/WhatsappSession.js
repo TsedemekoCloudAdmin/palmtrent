@@ -26,6 +26,12 @@ const whatsappSessionSchema = new mongoose.Schema({
   // allowed within 24h of this; outside it we must send approved templates.
   lastInboundAt: {
     type: Date
+  },
+  // Ids of the latest inbound messages, so a webhook Meta re-delivers is not
+  // processed twice (bounded to the last 50 by the writer).
+  recentMessageIds: {
+    type: [String],
+    default: []
   }
 }, {
   timestamps: true

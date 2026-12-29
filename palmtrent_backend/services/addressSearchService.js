@@ -90,6 +90,10 @@ const cached = async (provider, query, loader) => {
 
   const data = await loader();
 
+  // null means the provider failed (quota, denied key, timeout): answer with
+  // nothing now, but do not remember it as 'no such address' for ten minutes
+  if (data === null || data === undefined) return [];
+
   if (cache.size >= CACHE_MAX_ENTRIES) {
     // Map preserves insertion order, so the first key is the oldest entry.
     cache.delete(cache.keys().next().value);
@@ -219,7 +223,7 @@ const searchWithGoogle = async (query, countryCode) => {
       limit: 8
     });
 
-    if (!result || !result.success || !Array.isArray(result.data)) return [];
+    if (!result || !result.success || !Array.isArray(result.data)) return null;
 
     return result.data
       .map((feature) => {
@@ -248,7 +252,7 @@ const searchWithGoogle = async (query, countryCode) => {
       .filter(Boolean);
   } catch (error) {
     console.error('Google address search error:', error.message);
-    return [];
+    return null;
   }
 };
 
@@ -263,7 +267,7 @@ const autocompleteWithGoogle = async (query, countryCode) => {
       limit: 6
     });
 
-    if (!result || !result.success || !Array.isArray(result.data)) return [];
+    if (!result || !result.success || !Array.isArray(result.data)) return null;
 
     return result.data
       .filter((prediction) => prediction.placeId && prediction.address)
@@ -284,7 +288,7 @@ const autocompleteWithGoogle = async (query, countryCode) => {
       }));
   } catch (error) {
     console.error('Google autocomplete error:', error.message);
-    return [];
+    return null;
   }
 };
 
@@ -354,7 +358,7 @@ const searchWithNominatim = async (query, countryCode) =>
         .filter(Boolean);
     } catch (error) {
       console.error('Nominatim address search error:', error.message);
-      return [];
+      return null;
     }
   });
 

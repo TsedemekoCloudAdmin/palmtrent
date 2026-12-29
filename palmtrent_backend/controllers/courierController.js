@@ -13,6 +13,7 @@ const {
   payForwardDepositFor,
   balanceDueOf,
   round2,
+  normalizePhone,
   pushHistory,
   notifyCourierParties,
   createLastMileJob,
@@ -142,6 +143,22 @@ function sendRawToPrinter(host, port, data) {
   });
 }
 
+// Extra SMS contacts the sender may add to one shipment
+const MAX_ALTERNATE_CONTACTS = 5;
+
+// Label printers listen on the raw-print ports; anything else (or a hostname,
+// loopback or cloud metadata address) would let the server be used to reach
+// arbitrary internal services.
+function printerTargetError(host, port) {
+  if (!net.isIP(String(host || ''))) return 'printerIp must be an IP address';
+  if (!(Number.isInteger(port) && port >= 9100 && port <= 9109)) return 'port must be a raw print port (9100-9109)';
+  const ip = String(host);
+  if (/^(127\.|0\.|169\.254\.)/.test(ip) || ip === '::1' || /^fe80:/i.test(ip) || ip === '::') {
+    return 'printerIp is not an allowed printer address';
+  }
+  return null;
+}
+
 function canAgentManage(user) {
   return ['clerk', 'admin'].includes(user.userType);
 }
@@ -208,9 +225,19 @@ exports.createShipment = async (req, res) => {
     if (deliveryPreference === 'delivery' && !deliveryAddress?.address) {
       return res.status(400).json({ success: false, message: 'A delivery address is required for delivery shipments' });
     }
-    if (!items.length) {
+    if (!Array.isArray(items) || !items.length) {
       return res.status(400).json({ success: false, message: 'At least one item is required' });
     }
+    // Weights and quantities drive the charge: no negative or nonsense values
+    const badItem = items.find(it => !it || !String(it.description || '').trim() ||
+      (it.weight != null && !(Number(it.weight) >= 0)) ||
+      (it.quantity != null && !(Number.isInteger(Number(it.quantity)) && Number(it.quantity) >= 1)));
+    if (badItem) {
+      return res.status(400).json({ success: false, message: 'Each item needs a description, a weight of 0 kg or more and a whole quantity of at least 1' });
+    }
+
+    sender.phone = normalizePhone(sender.phone);
+    recipient.phone = normalizePhone(recipient.phone);
 
     // Link a registered sender by phone so they can track in-app.
     let senderUser = null;
@@ -314,7 +341,7 @@ exports.createShipment = async (req, res) => {
     res.status(201).json({ success: true, data: shipment, label: buildLabel(shipment) });
   } catch (error) {
     console.error('createShipment error:', error);
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error.name === 'ValidationError' ? 400 : 500).json({ success: false, message: error.message });
   }
 };
 
@@ -361,6 +388,8 @@ exports.printZpl = async (req, res) => {
     const printerIp = req.body.printerIp;
     const port = Number(req.body.port) || 9100;
     if (!printerIp) return res.status(400).json({ success: false, message: 'printerIp is required' });
+    const targetError = printerTargetError(printerIp, port);
+    if (targetError) return res.status(400).json({ success: false, message: targetError });
     const copies = req.body.copies ? Number(req.body.copies) : (shipment.packageCount || 1);
     try {
       await sendRawToPrinter(printerIp, port, buildZpl(shipment, copies));
@@ -392,15 +421,19 @@ exports.listShipments = async (req, res) => {
       start.setHours(0, 0, 0, 0);
       query.createdAt = { $gte: start };
     }
-    if (depot) query.$or = [{ originDepot: depot }, { destinationDepot: depot }];
+    // Depot and search filters both use $or, so combine them rather than let the
+    // search silently drop the depot restriction
+    const conditions = [];
+    if (depot) conditions.push({ $or: [{ originDepot: depot }, { destinationDepot: depot }] });
     if (search) {
       const pattern = new RegExp(escapeRegex(search), 'i');
-      query.$or = [
+      conditions.push({ $or: [
         { reference: pattern },
         { 'recipient.phone': pattern },
         { 'sender.phone': pattern }
-      ];
+      ] });
     }
+    if (conditions.length) query.$and = conditions;
     const shipments = await CourierShipment.find(query)
       .sort({ createdAt: -1 })
       .limit(200)
@@ -408,7 +441,9 @@ exports.listShipments = async (req, res) => {
 
     const summary = {
       count: shipments.length,
-      totalCollected: round2(shipments.reduce((sum, s) => sum + (Number(s.pricing?.amount || 0) - balanceDueOf(s)), 0)),
+      // Money actually held: what was taken, less refunds paid on cancelled parcels
+      totalCollected: round2(shipments.reduce((sum, s) => sum + amountPaidOf(s) -
+        (s.pricing?.refundStatus === 'refunded' ? Number(s.pricing.refundAmount || 0) : 0), 0)),
       outstanding: round2(shipments.reduce((sum, s) => sum + (s.status === 'cancelled' ? 0 : balanceDueOf(s)), 0))
     };
     res.json({ success: true, data: shipments, summary });
@@ -419,8 +454,13 @@ exports.listShipments = async (req, res) => {
 
 exports.getShipment = async (req, res) => {
   try {
-    const byRef = req.params.id && req.params.id.startsWith('CR-');
-    let shipment = await CourierShipment.findOne(byRef ? { reference: req.params.id.toUpperCase() } : { _id: req.params.id })
+    const id = String(req.params.id || '');
+    const byRef = /^CR-/i.test(id);
+    // Neither a reference nor an ObjectId: not found, rather than a CastError 500
+    if (!byRef && !mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ success: false, message: 'Shipment not found' });
+    }
+    let shipment = await CourierShipment.findOne(byRef ? { reference: id.toUpperCase() } : { _id: id })
       .populate('originDepot destinationDepot', 'name city code phone')
       .populate('agent', 'fullName phone');
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
@@ -673,12 +713,87 @@ exports.cancelShipment = async (req, res) => {
     if (['delivered', 'collected', 'cancelled'].includes(shipment.status)) {
       return res.status(400).json({ success: false, message: `Cannot cancel a ${shipment.status} shipment` });
     }
+    // Once a transporter has the goods for the last mile, cancelling the parcel
+    // would leave their job (and its escrowed fee) running against nothing
+    if (shipment.status === 'out_for_delivery') {
+      return res.status(409).json({ success: false, message: 'This parcel is out for delivery with a transporter. Resolve the delivery job before cancelling.' });
+    }
+    if (shipment.deliveryBooking) {
+      const job = await Booking.findById(shipment.deliveryBooking).select('status transporter');
+      if (job && job.status !== 'cancelled') {
+        if (job.transporter || !['pending', 'pending_payment', 'finding_transporter'].includes(job.status)) {
+          return res.status(409).json({ success: false, message: 'A transporter has taken the delivery job for this parcel. Resolve the delivery job before cancelling.' });
+        }
+        job.status = 'cancelled';
+        await job.save();
+      }
+    }
+
     shipment.status = 'cancelled';
     shipment.cancelledReason = req.body.reason || 'Cancelled by agent';
     pushHistory(shipment, 'cancelled', req.user.id, shipment.cancelledReason);
+
+    // Whatever was taken at hand-in (full payment or the pay-forward deposit) is
+    // owed back; record it so the till reconciles and it is not forgotten
+    const paid = amountPaidOf(shipment);
+    if (paid > 0) {
+      shipment.pricing.refundAmount = paid;
+      if (req.body.refundIssued === true) {
+        recordRefund(shipment, req.user, req.body);
+      } else {
+        shipment.pricing.refundStatus = 'due';
+        pushHistory(shipment, 'cancelled', req.user.id,
+          `Refund of ${shipment.pricing.currency || 'USD'} ${paid.toFixed(2)} due to the sender`);
+      }
+    }
+
     await shipment.save();
-    await notifyCourierParties(shipment, 'Shipment cancelled', `Shipment ${shipment.reference} was cancelled.`);
+    await notifyCourierParties(shipment, 'Shipment cancelled', `Shipment ${shipment.reference} was cancelled.` +
+      (paid > 0 ? ` A refund of ${shipment.pricing.currency || 'USD'} ${paid.toFixed(2)} ${shipment.pricing.refundStatus === 'refunded' ? 'has been paid' : 'is due'} to the sender.` : ''));
     res.json({ success: true, data: shipment });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// What was actually taken for a parcel (older records only carry a 'paid' flag)
+function amountPaidOf(shipment) {
+  const pricing = shipment.pricing || {};
+  if (pricing.paymentStatus === 'paid' && !pricing.amountPaid) return round2(pricing.amount);
+  return round2(pricing.amountPaid);
+}
+
+function recordRefund(shipment, user, { refundMethod, refundReference } = {}) {
+  const amount = round2(shipment.pricing.refundAmount);
+  const method = refundMethod ? String(refundMethod).slice(0, 40) : (shipment.pricing.paymentMethod || 'cash');
+  shipment.pricing.payments = shipment.pricing.payments || [];
+  shipment.pricing.payments.push({
+    kind: 'refund',
+    amount,
+    method,
+    reference: refundReference ? String(refundReference).slice(0, 100) : undefined,
+    receivedBy: user.id,
+    at: new Date()
+  });
+  shipment.pricing.refundStatus = 'refunded';
+  shipment.pricing.refundedAt = new Date();
+  shipment.pricing.refundedBy = user.id;
+  pushHistory(shipment, shipment.status, user.id,
+    `Refund of ${shipment.pricing.currency || 'USD'} ${amount.toFixed(2)} paid to the sender (${method})`);
+}
+
+// Record that the refund owed on a cancelled parcel was paid out.
+exports.recordRefund = async (req, res) => {
+  try {
+    if (!canAgentManage(req.user)) return res.status(403).json({ success: false, message: 'Agents only' });
+    const shipment = await CourierShipment.findById(req.params.id);
+    if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (shipment.status !== 'cancelled' || shipment.pricing?.refundStatus !== 'due') {
+      return res.status(409).json({ success: false, message: 'There is no refund due on this shipment' });
+    }
+    recordRefund(shipment, req.user, req.body);
+    await shipment.save();
+    res.json({ success: true, data: shipment, message: 'Refund recorded' });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -707,9 +822,25 @@ exports.addContact = async (req, res) => {
     if (String(shipment.sender?.user || '') !== uid && !canAgentManage(req.user)) {
       return res.status(403).json({ success: false, message: 'Only the sender can add contacts' });
     }
-    const { name, phone } = req.body;
-    if (!phone) return res.status(400).json({ success: false, message: 'A phone number is required' });
-    shipment.alternateContacts.push({ name, phone });
+    if (['delivered', 'collected', 'cancelled'].includes(shipment.status)) {
+      return res.status(400).json({ success: false, message: `This shipment is already ${shipment.status}` });
+    }
+    const { name } = req.body;
+    const phone = normalizePhone(req.body.phone);
+    if (!phone || !/^\+\d{9,15}$/.test(phone)) {
+      return res.status(400).json({ success: false, message: 'A valid phone number is required (e.g. +263771234567)' });
+    }
+    // Every contact gets an SMS on each status change, so keep the list short
+    // and free of repeats
+    const known = [shipment.sender?.phone, shipment.recipient?.phone, ...(shipment.alternateContacts || []).map(c => c?.phone)]
+      .filter(Boolean).map(normalizePhone);
+    if (known.includes(phone)) {
+      return res.json({ success: true, data: shipment, message: 'This number already receives updates' });
+    }
+    if ((shipment.alternateContacts || []).length >= MAX_ALTERNATE_CONTACTS) {
+      return res.status(400).json({ success: false, message: `At most ${MAX_ALTERNATE_CONTACTS} extra contacts can receive updates for a shipment` });
+    }
+    shipment.alternateContacts.push({ name: name ? String(name).slice(0, 80) : undefined, phone });
     await shipment.save();
     await Promise.allSettled([sendSMS(phone, `You'll now receive PalmTrent updates for shipment ${shipment.reference}.`)]);
     res.json({ success: true, data: shipment });
@@ -728,7 +859,10 @@ exports.shareShipment = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Only the sender can share this shipment' });
     }
     const { phone, email } = req.body;
-    const target = await User.findOne(phone ? { phone } : { email });
+    if (!phone && !email) {
+      return res.status(400).json({ success: false, message: 'A phone number or email is required' });
+    }
+    const target = await User.findOne(phone ? { phone: normalizePhone(phone) } : { email: String(email).toLowerCase().trim() });
     if (!target) return res.status(404).json({ success: false, message: 'No PalmTrent user found with those details' });
     if (!shipment.sharedWith.some(id => String(id) === String(target._id))) {
       shipment.sharedWith.push(target._id);

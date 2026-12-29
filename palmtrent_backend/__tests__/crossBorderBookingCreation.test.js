@@ -257,14 +257,14 @@ describe('cross-border document upload', () => {
     await uploadBookingDocument({
       user,
       params: { bookingId: 'booking-xb' },
-      body: { type: 'commercialInvoice', url: '/api/v1/uploads/documents/file.jpg' }
+      body: { type: 'commercialInvoice', url: '/api/v1/uploads/documents/shipper-1-file.jpg' }
     }, res);
 
     expect(res.status).toHaveBeenCalledWith(201);
     expect(booking.crossBorder.documents).toEqual([expect.objectContaining({
       type: 'commercialInvoice',
       name: 'Commercial Invoice',
-      url: '/api/v1/uploads/documents/file.jpg',
+      url: '/api/v1/uploads/documents/shipper-1-file.jpg',
       status: 'uploaded'
     })]);
   });

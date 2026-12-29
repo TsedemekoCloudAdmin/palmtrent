@@ -184,27 +184,24 @@ class DistanceService {
         : destination.address;
       if (!originStr || !destStr) return null;
 
-      const response = await axios.get('https://maps.googleapis.com/maps/api/distancematrix/json', {
-        params: {
-          origins: originStr,
-          destinations: destStr,
-          key: apiKey,
-          units: 'metric',
-          mode: 'driving',
-          region: 'zw'
-        },
-        timeout: 10000
-      });
+      // Routes API route matrix, with the legacy Distance Matrix API as its
+      // fallback (legacy-only calls fail on new Google Cloud projects)
+      const point = (location, text) => (location.lat && location.lng
+        ? { latitude: Number(location.lat), longitude: Number(location.lng) }
+        : { address: text });
+      const result = await googleMapsService.getDistanceMatrix(
+        [point(origin, originStr)],
+        [point(destination, destStr)]
+      );
+      const element = result?.success && !result.data?.isFallback ? result.data?.matrix?.[0]?.[0] : null;
 
-      if (response.data.status === 'OK' &&
-          response.data.rows[0]?.elements[0]?.status === 'OK') {
-        const element = response.data.rows[0].elements[0];
-        const distanceKm = element.distance.value / 1000;
-        const durationSeconds = element.duration.value;
+      if (element) {
+        const distanceKm = element.distance.meters / 1000;
+        const durationSeconds = element.duration.seconds;
 
         return {
           distance: Math.round(distanceKm),
-          distanceText: element.distance.text,
+          distanceText: `${Math.round(distanceKm)} km`,
           duration: this.formatDuration(durationSeconds),
           durationMinutes: Math.round(durationSeconds / 60),
           route: `${origin.address || originStr} → ${destination.address || destStr}`,

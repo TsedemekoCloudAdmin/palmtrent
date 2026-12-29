@@ -2,6 +2,10 @@ const distanceService = require('../services/distanceService');
 const googleMapsService = require('../services/googleMapsService');
 const addressSearchService = require('../services/addressSearchService');
 
+const MAX_MATRIX_SIDE = 25;
+const MAX_MATRIX_ELEMENTS = 100;
+const MAX_OPTIMIZE_STOPS = 25;
+
 const allowLocationFallback = () => process.env.NODE_ENV !== 'production' ||
   process.env.ALLOW_LOCATION_FALLBACK_IN_PRODUCTION === 'true';
 
@@ -56,9 +60,11 @@ exports.calculateRoute = async (req, res) => {
     });
   } catch (error) {
     console.error('Route calculation error:', error);
-    res.status(500).json({
+    // No distance provider could answer (production does not guess): the
+    // service is unavailable, not broken
+    res.status(503).json({
       success: false,
-      message: 'Error calculating route'
+      message: 'Route distance is temporarily unavailable. Please try again shortly.'
     });
   }
 };
@@ -150,6 +156,13 @@ exports.reverseGeocode = async (req, res) => {
 
     const latitude = parseFloat(lat);
     const longitude = parseFloat(lng);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude) ||
+        Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
+      return res.status(400).json({
+        success: false,
+        message: 'Latitude and longitude must be valid coordinates'
+      });
+    }
 
     // Prefers whichever provider can name the actual street at these
     // coordinates, so "use my current location" yields a usable pickup address.
@@ -303,6 +316,13 @@ exports.optimizeRoute = async (req, res) => {
       });
     }
 
+    if (stops.length > MAX_OPTIMIZE_STOPS) {
+      return res.status(400).json({
+        success: false,
+        message: `At most ${MAX_OPTIMIZE_STOPS} stops can be optimised at once`
+      });
+    }
+
     const result = await googleMapsService.optimizeRoute(origin, stops, options || {});
 
     if (result.success) {
@@ -338,6 +358,15 @@ exports.getDistanceMatrix = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: 'Origins and destinations arrays are required'
+      });
+    }
+
+    // Every element is billed by Google; keep requests to a sensible size
+    if (!origins.length || !destinations.length || origins.length > MAX_MATRIX_SIDE ||
+        destinations.length > MAX_MATRIX_SIDE || origins.length * destinations.length > MAX_MATRIX_ELEMENTS) {
+      return res.status(400).json({
+        success: false,
+        message: `Use 1-${MAX_MATRIX_SIDE} origins and destinations, and at most ${MAX_MATRIX_ELEMENTS} pairs`
       });
     }
 

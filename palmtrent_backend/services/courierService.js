@@ -58,9 +58,24 @@ function payForwardDepositFor(amount, rates) {
 
 // What is still owed on a parcel
 function balanceDueOf(shipment) {
+  // Nothing more is collected on a cancelled parcel (money taken is refunded instead)
+  if (shipment?.status === 'cancelled') return 0;
   const pricing = shipment?.pricing || {};
   const paid = pricing.paymentStatus === 'paid' && !pricing.amountPaid ? Number(pricing.amount || 0) : Number(pricing.amountPaid || 0);
   return Math.max(0, round2(Number(pricing.amount || 0) - paid));
+}
+
+// Counter staff type numbers as 0771..., 263771... or +263 77 ...; accounts and
+// the SMS gateway use E.164 (+263771...). Anything else is returned trimmed.
+function normalizePhone(phone) {
+  if (phone == null) return phone;
+  const raw = String(phone).trim();
+  const digits = raw.replace(/\D/g, '');
+  if (/^263\d{9}$/.test(digits)) return `+${digits}`;
+  if (/^0\d{9}$/.test(digits)) return `+263${digits.slice(1)}`;
+  if (/^7\d{8}$/.test(digits)) return `+263${digits}`;
+  if (raw.startsWith('+') && digits) return `+${digits}`;
+  return raw;
 }
 
 function pushHistory(shipment, status, userId, note, location) {
@@ -79,9 +94,11 @@ async function notifyCourierParties(shipment, title, body, extraData = {}) {
     notificationService.notify(id, 'courier_update', title, body, data)
   ));
 
+  // Normalised so "0771..." and "+263771..." are one recipient (one SMS) and in
+  // the format the SMS gateway accepts
   const phones = new Set();
-  [shipment.sender?.phone, shipment.recipient?.phone].forEach(p => p && phones.add(p));
-  (shipment.alternateContacts || []).forEach(c => c?.phone && phones.add(c.phone));
+  [shipment.sender?.phone, shipment.recipient?.phone].forEach(p => p && phones.add(normalizePhone(p)));
+  (shipment.alternateContacts || []).forEach(c => c?.phone && phones.add(normalizePhone(c.phone)));
   await Promise.allSettled([...phones].map(phone =>
     sendSMS(phone, `PalmTrent ${shipment.reference}: ${body}`)
   ));
@@ -227,6 +244,7 @@ module.exports = {
   payForwardDepositFor,
   balanceDueOf,
   round2,
+  normalizePhone,
   pushHistory,
   notifyCourierParties,
   createLastMileJob,
