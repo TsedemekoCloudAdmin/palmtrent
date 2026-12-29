@@ -64,7 +64,7 @@ Booking flow
 Cross-border
 - Driver passport and cross-border experience checks, Phase 2 countries, add-ons
   (broker, express lane), duty estimates, FX.
-- Document attachments are photos only (no PDF picker); failed uploads cannot be retried.
+- Failed cross-border document uploads cannot be retried from the app.
 
 Verification and safety
 - Automatic fatigue and speed detection from tracking data; three-strike/blacklist rules,
@@ -72,8 +72,7 @@ Verification and safety
 - Driver licence expiry alerts; police clearance renewal tracking.
 
 Insurance and disputes
-- No insurer webhook (decisions are recorded by admins); no claim withdraw button;
-  attachments are photos only.
+- No insurer webhook (decisions are recorded by admins); no claim withdraw button.
 - Annual transporter policies, quote comparison on mobile, certificates.
 - Dispute severity triage, case assignment, "My disputes" screen, appeals.
 
