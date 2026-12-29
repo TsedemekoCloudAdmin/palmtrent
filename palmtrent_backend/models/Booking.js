@@ -223,7 +223,10 @@ const bookingSchema = new mongoose.Schema({
       crossBorderFees: {
         baseSurcharge: { type: Number, default: 0 },
         documentationFee: { type: Number, default: 0 },
+        customsClearanceFee: { type: Number, default: 0 },
+        transitPermitFee: { type: Number, default: 0 },
         insurancePremium: { type: Number, default: 0 },
+        platformTotal: { type: Number, default: 0 },
         total: { type: Number, default: 0 }
       },
       platformFee: {
@@ -295,7 +298,8 @@ const bookingSchema = new mongoose.Schema({
         description: { type: String, default: '' },
         breakdown: {
           platformFee: { type: Number, default: 0 },
-          transporterCommission: { type: Number, default: 0 }
+          transporterCommission: { type: Number, default: 0 },
+          crossBorderFees: { type: Number, default: 0 }
         }
       },
       transporter: {
@@ -306,7 +310,12 @@ const bookingSchema = new mongoose.Schema({
       },
       insurance: {
         amount: { type: Number, default: 0 },
-        description: { type: String, default: '' }
+        description: { type: String, default: '' },
+        type: { type: String },
+        breakdown: {
+          cargoInsurance: { type: Number, default: 0 },
+          yellowCardPremium: { type: Number, default: 0 }
+        }
       }
     },
     
@@ -417,6 +426,13 @@ const bookingSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Escrow'
   },
+
+  // Set by month-end corporate invoicing so a booking is billed only once
+  corporateInvoice: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Invoice'
+  },
+  corporateInvoicedAt: Date,
 
   roadsideAssistanceAllocations: [{
     emergency: {

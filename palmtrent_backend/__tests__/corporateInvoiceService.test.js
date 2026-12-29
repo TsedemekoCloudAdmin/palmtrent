@@ -161,8 +161,7 @@ describe('corporateInvoiceService month-end consolidation', () => {
 
     expect(Booking.updateMany).toHaveBeenCalledWith(
       { _id: { $in: ['b1', 'b2', 'b3'] } },
-      { $set: { corporateInvoice: 'new-invoice', corporateInvoicedAt: RUN_AT } },
-      { strict: false }
+      { $set: { corporateInvoice: 'new-invoice', corporateInvoicedAt: RUN_AT } }
     );
   });
 
@@ -212,8 +211,7 @@ describe('corporateInvoiceService month-end consolidation', () => {
     // Re-stamps the bookings in case the first run stopped before doing so.
     expect(Booking.updateMany).toHaveBeenCalledWith(
       { _id: { $in: ['b1'] } },
-      expect.any(Object),
-      { strict: false }
+      expect.any(Object)
     );
   });
 

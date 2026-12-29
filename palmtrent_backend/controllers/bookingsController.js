@@ -629,10 +629,13 @@ exports.updateBooking = async (req, res) => {
 
     // Money, payment, assignment and status are owned by the server; status
     // changes go through their dedicated endpoints (payment, cancel, accept).
+    // The cross-border selection is validated when the booking is created and
+    // its documents go through the cross-border document endpoints.
     const SERVER_OWNED_FIELDS = [
       'status', 'pricing', 'totalAmount', 'payment', 'paymentStatus', 'paymentConfirmedAt',
       'escrow', 'commission', 'transporter', 'driver', 'user', 'shipper', 'corporateAccount',
-      'bookingReference', 'matchResults'
+      'bookingReference', 'matchResults', 'crossBorder', 'isCrossBorder', 'corporateInvoice',
+      'corporateInvoicedAt'
     ];
     SERVER_OWNED_FIELDS.forEach(field => delete req.body[field]);
 

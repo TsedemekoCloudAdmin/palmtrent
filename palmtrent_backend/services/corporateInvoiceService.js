@@ -173,11 +173,9 @@ function buildInvoiceDraft(account, bookings, { now, settings }) {
 async function markBookingsInvoiced(invoice) {
   const ids = (invoice.items || []).map(item => item.booking).filter(Boolean);
   if (!ids.length) return;
-  // corporateInvoice is not on the Booking schema, hence strict: false.
   await Booking.updateMany(
     { _id: { $in: ids } },
-    { $set: { corporateInvoice: invoice._id, corporateInvoicedAt: invoice.issuedAt || new Date() } },
-    { strict: false }
+    { $set: { corporateInvoice: invoice._id, corporateInvoicedAt: invoice.issuedAt || new Date() } }
   );
 }
 
@@ -187,8 +185,7 @@ async function releaseInvoiceBookings(invoice) {
   if (!ids.length) return;
   await Booking.updateMany(
     { _id: { $in: ids }, corporateInvoice: invoice._id },
-    { $unset: { corporateInvoice: 1, corporateInvoicedAt: 1 } },
-    { strict: false }
+    { $unset: { corporateInvoice: 1, corporateInvoicedAt: 1 } }
   );
 }
 
