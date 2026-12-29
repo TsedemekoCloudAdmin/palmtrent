@@ -22,7 +22,7 @@ const requestedTasks = process.argv
 // daily or late); corporate-invoice-reminders handles due and overdue invoices.
 // offers moves job offers on to the next transporters; it also needs its own
 // 5-minute schedule because offer windows are 30 minutes.
-const defaultTasks = ['offers', 'escrow', 'payouts', 'documents', 'shipments', 'corporate-reports', 'corporate-invoices', 'corporate-invoice-reminders', 'payments', 'ecocash-agent', 'expire-payments'];
+const defaultTasks = ['offers', 'escrow', 'complete-bookings', 'payouts', 'documents', 'shipments', 'corporate-reports', 'corporate-invoices', 'corporate-invoice-reminders', 'payments', 'ecocash-agent', 'expire-payments'];
 
 const runMaintenanceJobs = async () => {
   if (!process.env.MONGODB_URI) {
@@ -36,6 +36,8 @@ const runMaintenanceJobs = async () => {
     payouts: () => escrowService.backfillReleasedEscrowPayouts(),
     documents: () => documentExpiryService.checkAllDocuments(),
     shipments: () => shipmentMaintenanceService.backfillShipmentBookingLinks(),
+    // Delivered bookings complete once escrow is released (unlocks ratings and earnings)
+    'complete-bookings': () => shipmentMaintenanceService.completeSettledBookings(),
     'corporate-reports': () => corporateReportService.processDueSchedules(),
     'corporate-invoices': () => corporateInvoiceService.runMonthEndInvoicing(),
     'corporate-invoice-reminders': () => corporateInvoiceService.processInvoiceReminders(),

@@ -522,6 +522,8 @@ async function getAvailableJobsForTransporter(transporterId) {
     // Find bookings in 'finding_transporter' status
     const availableBookings = await Booking.find({
       status: 'finding_transporter',
+      // A job this transporter declined is not offered to them again
+      'declines.transporter': { $ne: transporter._id },
       $and: [
         broadcastablePaymentQuery(),
         ...excludeUserOwnedBookingsQuery(transporter._id).$and
@@ -534,6 +536,12 @@ async function getAvailableJobsForTransporter(transporterId) {
     // Calculate match scores for each booking
     const jobsWithScores = [];
 
+    // The transporter's fleet is the same for every booking: load it once
+    const vehicles = await Vehicle.find({
+      owner: transporterId,
+      status: 'available'
+    }).populate('vehicleType', 'name code').lean();
+
     for (const booking of availableBookings) {
       if (bookingBelongsToUser(booking, transporterId)) {
         continue;
@@ -541,10 +549,6 @@ async function getAvailableJobsForTransporter(transporterId) {
 
       // Get transporter's vehicles matching booking requirements
       const requiredVehicleType = booking.vehicleType || booking.vehicles?.[0]?.vehicleType;
-      const vehicles = await Vehicle.find({
-        owner: transporterId,
-        status: 'available'
-      }).populate('vehicleType', 'name code').lean();
 
       const matchingVehicles = vehicles.filter(vehicle => {
         if (getVehicleComplianceIssues(vehicle).length > 0) return false;

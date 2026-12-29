@@ -213,8 +213,16 @@ ratingSchema.statics.getRatingDistribution = async function(userId) {
   return distribution;
 };
 
+// Hours after delivery during which the shipper and transporter may rate each other
+const RATING_WINDOW_HOURS = 48;
+const RATEABLE_BOOKING_STATUSES = ['delivered', 'completed'];
+
 // Static: Check if user can rate for a booking
 ratingSchema.statics.canRate = async function(bookingId, userId) {
+  if (!mongoose.Types.ObjectId.isValid(String(bookingId || ''))) {
+    return { canRate: false, reason: 'Booking not found' };
+  }
+
   // Check if rating already exists
   const existing = await this.findOne({
     booking: bookingId,
@@ -233,18 +241,31 @@ ratingSchema.statics.canRate = async function(bookingId, userId) {
     return { canRate: false, reason: 'Booking not found' };
   }
 
-  if (booking.status !== 'completed') {
-    return { canRate: false, reason: 'Booking not completed yet' };
+  // Only the shipper and the transporter who did the job rate each other
+  const idOf = value => (value?._id || value)?.toString?.();
+  const raterId = idOf(userId);
+  const isShipper = [booking.user, booking.shipper].some(party => idOf(party) === raterId);
+  const isTransporter = idOf(booking.transporter) === raterId;
+  if (!isShipper && !isTransporter) {
+    return { canRate: false, reason: 'You are not a party to this booking' };
+  }
+  if (!booking.transporter) {
+    return { canRate: false, reason: 'No transporter to rate on this booking' };
   }
 
-  const completedAt = booking.timeline?.completedAt || booking.updatedAt;
-  const hoursSinceCompletion = (Date.now() - new Date(completedAt)) / (1000 * 60 * 60);
-
-  if (hoursSinceCompletion > 48) {
-    return { canRate: false, reason: 'Rating window has expired (48 hours)' };
+  // Ratings open once the cargo is delivered (completion waits for escrow release)
+  if (!RATEABLE_BOOKING_STATUSES.includes(booking.status)) {
+    return { canRate: false, reason: 'Booking not delivered yet' };
   }
 
-  return { canRate: true };
+  const deliveredAt = booking.timeline?.deliveredAt || booking.timeline?.completedAt || booking.updatedAt;
+  const hoursSinceDelivery = (Date.now() - new Date(deliveredAt)) / (1000 * 60 * 60);
+
+  if (hoursSinceDelivery > RATING_WINDOW_HOURS) {
+    return { canRate: false, reason: `Rating window has expired (${RATING_WINDOW_HOURS} hours)` };
+  }
+
+  return { canRate: true, role: isShipper ? 'shipper' : 'transporter' };
 };
 
 // Static: Get recent reviews for a user

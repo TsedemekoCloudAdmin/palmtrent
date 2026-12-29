@@ -8,6 +8,8 @@ const Shipment = require('../models/Shipment');
 const Driver = require('../models/Driver');
 const chatService = require('../services/chatService');
 const notificationService = require('../services/notificationService');
+const { assertBookingTransition } = require('../services/flowControlService');
+const { isTokenIssuedBeforePasswordChange } = require('../middleware/auth');
 
 // Store active connections
 const connections = new Map();
@@ -15,6 +17,17 @@ const transporterLocations = new Map();
 let ioInstance = null;
 
 const isObjectId = (value) => /^[a-f\d]{24}$/i.test(String(value || ''));
+
+const validCoordinates = (latitude, longitude) => {
+  if ([latitude, longitude].some(value => value === undefined || value === null || value === '')) return false;
+  const lat = Number(latitude);
+  const lng = Number(longitude);
+  return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+};
+
+// Statuses a transporter may push over the socket. Pickup and delivery need their
+// checklists (REST), cancelling and completion run refunds and settlement.
+const SOCKET_BOOKING_STATUSES = ['en_route_pickup', 'in_transit', 'arrived_delivery'];
 
 // Resolve (and cache on the socket) the Driver record id for a 'driver' user.
 const getSocketDriverId = async (socket) => {
@@ -91,6 +104,14 @@ const setupSocketHandler = (io) => {
         return next(new Error('User not found'));
       }
 
+      // Suspended accounts and tokens issued before a password change get no live socket
+      if (user.status && user.status !== 'active') {
+        return next(new Error('Account is not active'));
+      }
+      if (isTokenIssuedBeforePasswordChange(decoded, user)) {
+        return next(new Error('Token is no longer valid; please sign in again'));
+      }
+
       socket.user = user;
       next();
     } catch (error) {
@@ -118,10 +139,14 @@ const setupSocketHandler = (io) => {
     // ============ LOCATION UPDATES (Transporter or assigned Driver) ============
     socket.on('location:update', async (data) => {
       try {
-        const { latitude, longitude, bookingId, heading, speed } = data;
+        const { latitude, longitude, bookingId, heading, speed } = data || {};
 
         if (userRole !== 'transporter' && userRole !== 'driver') {
           return socket.emit('error', { message: 'Only transporters or drivers can update location' });
+        }
+
+        if (!validCoordinates(latitude, longitude)) {
+          return socket.emit('error', { message: 'latitude and longitude must be valid coordinates' });
         }
 
         // Resolve the booking/shipment up front so we can authorize drivers and
@@ -130,6 +155,15 @@ const setupSocketHandler = (io) => {
         let shipment = null;
         if (bookingId) {
           ({ booking, shipment } = await resolveTrackingTarget(bookingId));
+        }
+
+        // A transporter may only push location for its own job
+        if (bookingId && userRole === 'transporter') {
+          const ownsJob = shipment?.transporter?.toString() === userId ||
+            (!shipment && booking?.transporter?.toString() === userId);
+          if (!ownsJob) {
+            return socket.emit('error', { message: 'You are not assigned to this shipment' });
+          }
         }
 
         // A driver may only push location for a shipment they are assigned to.
@@ -148,8 +182,8 @@ const setupSocketHandler = (io) => {
           : userId;
 
         const locationData = {
-          latitude,
-          longitude,
+          latitude: Number(latitude),
+          longitude: Number(longitude),
           heading: heading || 0,
           speed: speed || 0,
           timestamp: new Date(),
@@ -165,11 +199,11 @@ const setupSocketHandler = (io) => {
           Shipment.updateOne(
             { _id: shipment._id },
             {
-              currentLocation: { type: 'Point', coordinates: [longitude, latitude] },
+              currentLocation: { type: 'Point', coordinates: [locationData.longitude, locationData.latitude] },
               $push: {
                 tracking: {
                   $each: [{
-                    location: { type: 'Point', coordinates: [longitude, latitude] },
+                    location: { type: 'Point', coordinates: [locationData.longitude, locationData.latitude] },
                     timestamp: new Date(),
                     event: 'location_updated',
                     note: 'Live location update'
@@ -282,7 +316,11 @@ const setupSocketHandler = (io) => {
     // ============ BOOKING STATUS UPDATES ============
     socket.on('booking:statusUpdate', async (data) => {
       try {
-        const { bookingId, status, notes } = data;
+        const { bookingId, status, notes } = data || {};
+
+        if (!isObjectId(bookingId)) {
+          return socket.emit('error', { message: 'Booking not found' });
+        }
 
         const booking = await Booking.findById(bookingId);
 
@@ -295,17 +333,16 @@ const setupSocketHandler = (io) => {
           return socket.emit('error', { message: 'Not authorized' });
         }
 
-        // Update booking status
-        booking.status = status;
-        if (notes) {
-          booking.timeline = booking.timeline || [];
-          booking.timeline.push({
-            status,
-            notes,
-            timestamp: new Date(),
-            updatedBy: userId
+        if (!SOCKET_BOOKING_STATUSES.includes(status)) {
+          return socket.emit('error', {
+            message: 'Use the pickup, delivery or cancel screens for this step'
           });
         }
+        // Forward only: a socket message cannot move a booking back or skip steps
+        assertBookingTransition(booking.status, status);
+
+        // Update booking status
+        booking.status = status;
         await booking.save();
 
         // Push a lifecycle notification (fire-and-forget). booking.shipper/user is
@@ -316,7 +353,7 @@ const setupSocketHandler = (io) => {
         ).catch((err) => console.error('Socket status notification failed:', err.message));
 
         // Notify shipper
-        io.to(`user:${booking.shipper.toString()}`).emit('booking:statusChanged', {
+        io.to(`user:${(booking.shipper || booking.user).toString()}`).emit('booking:statusChanged', {
           bookingId,
           status,
           notes,
@@ -401,7 +438,7 @@ const setupSocketHandler = (io) => {
     // ============ SOS/EMERGENCY ============
     socket.on('sos:trigger', async (data) => {
       try {
-        const { bookingId, latitude, longitude, type, description } = data;
+        const { bookingId, latitude, longitude, type, description } = data || {};
 
         const sosAlert = {
           userId,
@@ -417,13 +454,20 @@ const setupSocketHandler = (io) => {
         // Notify admin room
         io.to('role:admin').emit('sos:alert', sosAlert);
 
-        // If booking exists, notify the other party
-        if (bookingId) {
-          const booking = await Booking.findById(bookingId).select('shipper transporter');
-          if (booking) {
-            const otherPartyId = userRole === 'shipper'
+        // If the user is on this booking, notify the other party
+        if (isObjectId(bookingId)) {
+          const booking = await Booking.findById(bookingId).select('user shipper transporter');
+          let isParty = booking && [booking.user, booking.shipper, booking.transporter]
+            .some(party => party?.toString() === userId);
+          if (booking && !isParty && userRole === 'driver') {
+            const driverId = await getSocketDriverId(socket);
+            isParty = Boolean(driverId && await Shipment.exists({ booking: booking._id, assignedDriver: driverId }));
+          }
+          if (isParty) {
+            const callerIsShipper = [booking.user, booking.shipper].some(party => party?.toString() === userId);
+            const otherPartyId = callerIsShipper
               ? booking.transporter?.toString()
-              : booking.shipper?.toString();
+              : (booking.shipper || booking.user)?.toString();
 
             if (otherPartyId) {
               io.to(`user:${otherPartyId}`).emit('sos:alert', sosAlert);
@@ -440,8 +484,11 @@ const setupSocketHandler = (io) => {
 
     // ============ TYPING INDICATORS ============
     socket.on('chat:typing', (data) => {
-      const { bookingId, isTyping } = data;
-      socket.to(chatRoomFor(bookingId)).emit('chat:userTyping', {
+      const { bookingId, isTyping } = data || {};
+      const room = chatRoomFor(bookingId);
+      // Only a socket that joined the chat (chat:join checks booking access) may type in it
+      if (!socket.rooms?.has(room)) return;
+      socket.to(room).emit('chat:userTyping', {
         userId,
         userName: socket.user.fullName,
         isTyping

@@ -5,6 +5,12 @@ const Shipment = require('../models/Shipment');
 const CourierShipment = require('../models/CourierShipment');
 const { protect } = require('../middleware/auth');
 
+const getDriverIdForUser = async (user) => {
+  const Driver = require('../models/Driver');
+  const driver = await Driver.findOne({ user: user._id || user.id }).select('_id');
+  return driver?._id || null;
+};
+
 const getIdentifierCandidates = (identifier) => {
   const raw = String(identifier || '').trim();
   const upper = raw.toUpperCase();
@@ -128,12 +134,16 @@ router.get('/:trackingId', protect, async (req, res) => {
     const booking = data.booking;
     const shipment = data.shipment;
     const userId = req.user.id;
-    const hasAccess = req.user.userType === 'admin' ||
+    let hasAccess = req.user.userType === 'admin' ||
       booking?.shipper?.toString?.() === userId ||
       booking?.user?.toString?.() === userId ||
       booking?.transporter?._id?.toString?.() === userId ||
       shipment?.shipper?.toString?.() === userId ||
       shipment?.transporter?._id?.toString?.() === userId;
+    if (!hasAccess && req.user.userType === 'driver' && shipment?.assignedDriver) {
+      const driverId = await getDriverIdForUser(req.user);
+      hasAccess = Boolean(driverId && driverId.toString() === shipment.assignedDriver.toString());
+    }
 
     if (!hasAccess) {
       return res.status(403).json({ success: false, message: 'Not authorized to track this shipment' });
@@ -158,29 +168,47 @@ router.post('/location', protect, async (req, res) => {
     if (!bookingId || latitude == null || longitude == null) {
       return res.status(400).json({ success: false, message: 'bookingId, latitude and longitude are required' });
     }
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+      return res.status(400).json({ success: false, message: 'latitude and longitude must be valid coordinates' });
+    }
 
     if (req.user.userType !== 'transporter' && req.user.userType !== 'driver') {
       return res.status(403).json({ success: false, message: 'Only transporters or drivers can submit location updates' });
     }
 
     const isObjectId = (v) => /^[a-f\d]{24}$/i.test(String(v));
-    const shipment = await Shipment.findOne({
-      $or: [
-        { bookingReference: bookingId },
-        ...(isObjectId(bookingId) ? [{ _id: bookingId }, { booking: bookingId }] : [])
-      ]
-    }).select('_id booking bookingReference transporter shipper assignedDriver');
+    // Only shipments this transporter (or the driver assigned to them) is carrying.
+    // On a multi-vehicle booking that picks the caller's own truck.
+    const operatorFilter = req.user.userType === 'driver'
+      ? { assignedDriver: await getDriverIdForUser(req.user) }
+      : { transporter: req.user._id || userId };
+    const shipment = operatorFilter.assignedDriver === null
+      ? null
+      : await Shipment.findOne({
+          $or: [
+            { bookingReference: bookingId },
+            ...(isObjectId(bookingId) ? [{ _id: bookingId }, { booking: bookingId }] : [])
+          ],
+          ...operatorFilter,
+          status: { $nin: ['delivered', 'completed', 'cancelled'] }
+        }).select('_id booking bookingReference transporter shipper assignedDriver');
+
+    if (!shipment) {
+      return res.status(404).json({ success: false, message: 'No active shipment of yours matches this booking' });
+    }
 
     if (shipment) {
       // Persist latest position.
       await Shipment.updateOne(
         { _id: shipment._id },
         {
-          currentLocation: { type: 'Point', coordinates: [longitude, latitude] },
+          currentLocation: { type: 'Point', coordinates: [lng, lat] },
           $push: {
             tracking: {
               $each: [{
-                location: { type: 'Point', coordinates: [longitude, latitude] },
+                location: { type: 'Point', coordinates: [lng, lat] },
                 timestamp: new Date(),
                 event: 'location_updated',
                 note: 'Background location update'
@@ -198,8 +226,8 @@ router.post('/location', protect, async (req, res) => {
         if (io && shipment.shipper) {
           const payload = {
             bookingId,
-            latitude,
-            longitude,
+            latitude: lat,
+            longitude: lng,
             heading,
             speed,
             timestamp: new Date(),

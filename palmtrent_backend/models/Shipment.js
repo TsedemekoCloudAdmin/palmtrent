@@ -148,13 +148,15 @@ const shipmentSchema = new mongoose.Schema({
 
   // Enhanced payment - UPDATED with paymentStatus
   payment: {
+    // Same methods a Booking accepts: the shipment created at payment copies the
+    // booking's payment, and a narrower list made that create fail validation
     method: {
       type: String,
-      enum: ['ecocash', 'onemoney', 'bank_transfer', 'cash_on_pickup', 'cash_on_delivery', 'corporate']
+      enum: ['', 'digital', 'openapi_africa', 'clicknpay', 'ecocash', 'onemoney', 'card', 'bank_transfer', 'cashViaAgent', 'cash_agent', 'cashOnPickup', 'cash_on_pickup', 'cashOnDelivery', 'cash_on_delivery', 'corporate', 'courier_prepaid']
     },
     status: {
       type: String,
-      enum: ['pending', 'confirmed', 'failed', 'refunded'],
+      enum: ['pending', 'confirmed', 'escrowed', 'released', 'failed', 'refunded', 'partially_refunded'],
       default: 'pending'
     },
     reference: String,
@@ -187,6 +189,19 @@ const shipmentSchema = new mongoose.Schema({
     event: String,
     note: String
   }],
+
+  // Lifecycle timestamps written by the transporter/driver steps (earnings, POD
+  // duration and dashboards read them)
+  timeline: {
+    assignedAt: Date,
+    enRoutePickupAt: Date,
+    pickedUpAt: Date,
+    inTransitAt: Date,
+    arrivedDeliveryAt: Date,
+    deliveredAt: Date,
+    completedAt: Date,
+    cancelledAt: Date
+  },
 
   // Status history
   statusHistory: [{

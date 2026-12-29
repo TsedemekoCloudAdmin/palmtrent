@@ -26,7 +26,7 @@ const {
   acceptJob,
   declineJob
 } = require('../controllers/matchingController');
-const { protect, authorize, requireVerified } = require('../middleware/auth');
+const { protect, authorize, requireVerified, requirePlatformAdmin } = require('../middleware/auth');
 
 // All routes require authentication
 router.use(protect);
@@ -40,7 +40,8 @@ router.get('/my-bookings', getAllBookings);
 router.post('/calculate-pricing', calculatePricing);
 
 // POST /api/v1/bookings/update-pricing-config - Update pricing config (MUST be before /:id)
-router.post('/update-pricing-config', authorize('admin'), updatePricingConfig);
+// Clerks pass authorize('admin'); only platform admins may change pricing
+router.post('/update-pricing-config', authorize('admin'), requirePlatformAdmin, updatePricingConfig);
 
 // POST /api/v1/bookings/create-with-payment - Create booking with payment (MUST be before /:id)
 router.post('/create-with-payment', createBookingWithPayment);

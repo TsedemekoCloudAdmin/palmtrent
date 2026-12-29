@@ -53,8 +53,34 @@ function assertTransition(map, currentStatus, nextStatus, entityName) {
   if (currentStatus === nextStatus) return;
   const allowed = map[currentStatus] || [];
   if (!allowed.includes(nextStatus)) {
-    throw new Error(`Invalid ${entityName} status transition from '${currentStatus}' to '${nextStatus}'`);
+    const error = new Error(`Invalid ${entityName} status transition from '${currentStatus}' to '${nextStatus}'`);
+    error.statusCode = 409;
+    error.code = 'INVALID_STATUS_TRANSITION';
+    throw error;
   }
+}
+
+// Trip progress of an assigned booking, in order
+const BOOKING_TRIP_PROGRESS = [
+  'transporter_assigned', 'confirmed', 'en_route_pickup', 'pickup_started', 'picked_up',
+  'in_progress', 'in_transit', 'arrived_delivery', 'delivered', 'completed'
+];
+
+// Assigned-booking statuses earlier in the trip than nextStatus. Shipment steps
+// update their booking only from these, so a booking only ever moves forward: on
+// a multi-vehicle booking the second truck starting pickup must not pull the
+// booking back from 'picked_up' to 'en_route_pickup', and a cancelled or
+// disputed booking is never revived by a late shipment update.
+function bookingStatusesLeadingTo(nextStatus) {
+  const index = BOOKING_TRIP_PROGRESS.indexOf(nextStatus);
+  return index > 0 ? BOOKING_TRIP_PROGRESS.slice(0, index) : [];
+}
+
+function createRequestError(message, statusCode = 400, code) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  if (code) error.code = code;
+  return error;
 }
 
 function assertBookingTransition(currentStatus, nextStatus) {
@@ -437,16 +463,24 @@ async function assertVehicleAssignable(vehicleId, ownerId) {
   }).select('_id bookingReference status');
   if (activeShipment) issues.push(`Vehicle is already assigned to active shipment ${activeShipment.bookingReference}`);
 
-  if (issues.length) throw new Error(`Vehicle cannot be assigned: ${issues.join('; ')}`);
+  if (issues.length) throw createRequestError(`Vehicle cannot be assigned: ${issues.join('; ')}`, 400, 'VEHICLE_NOT_ASSIGNABLE');
   return vehicle;
 }
 
 // Used when a job is accepted without a vehicle selection: returns the owner's first
 // approved, compliant vehicle that is not on another trip, or explains why none qualify.
-async function findAssignableVehicle(ownerId) {
-  const vehicles = await Vehicle.find({ owner: ownerId });
+// excludeIds skips vehicles already picked for other slots of the same job.
+async function findAssignableVehicle(ownerId, { excludeIds = [] } = {}) {
+  const excluded = new Set(excludeIds.filter(Boolean).map(id => id.toString()));
+  const vehicles = (await Vehicle.find({ owner: ownerId }))
+    .filter(vehicle => !excluded.has(vehicle._id?.toString()));
   if (!vehicles.length) {
-    throw createEligibilityError('Add a vehicle and get it approved before accepting jobs', 'VEHICLE_REQUIRED');
+    throw createEligibilityError(
+      excluded.size
+        ? 'Not enough approved vehicles for every truck this job needs'
+        : 'Add a vehicle and get it approved before accepting jobs',
+      'VEHICLE_REQUIRED'
+    );
   }
 
   const busyShipments = await require('../models/Shipment').find({
@@ -485,17 +519,37 @@ async function assertDriverAssignable(driverId, ownerId) {
   const issues = getDriverComplianceIssues(driver);
   if (driver?.owner?.toString() !== ownerId.toString()) issues.push('Driver does not belong to this account');
   if (driver?.assignedVehicle) issues.push('Driver is already assigned to a vehicle');
-  if (issues.length) throw new Error(`Driver cannot be assigned: ${issues.join('; ')}`);
+  if (issues.length) throw createRequestError(`Driver cannot be assigned: ${issues.join('; ')}`, 400, 'DRIVER_NOT_ASSIGNABLE');
   return driver;
+}
+
+// A vehicle goes 'in_use' when a job is accepted; once it carries no active
+// shipment (delivered, cancelled or reassigned) it is available for the next job.
+// Vehicles an owner put into maintenance or deactivated are left alone.
+async function releaseIdleVehicles(vehicleIds = []) {
+  const ids = [...new Set(vehicleIds.filter(Boolean).map(id => (id._id || id).toString()))];
+  if (!ids.length) return [];
+
+  const Shipment = require('../models/Shipment');
+  const busy = await Shipment.find({
+    vehicle: { $in: ids },
+    status: { $in: ACTIVE_VEHICLE_SHIPMENT_STATUSES }
+  }).select('vehicle');
+  const busyIds = new Set(busy.map(shipment => shipment.vehicle?.toString()).filter(Boolean));
+  const idle = ids.filter(id => !busyIds.has(id));
+  if (idle.length) {
+    await Vehicle.updateMany({ _id: { $in: idle }, status: 'in_use' }, { status: 'available' });
+  }
+  return idle;
 }
 
 async function assertBookingReadyForMatching(booking) {
   const isCashCollection = require('./cashCommissionService').isCashCollectionBooking(booking);
   if (!isPaymentConfirmed(booking) && !isCashCollection) {
-    throw new Error('Payment must be confirmed before matching or broadcasting');
+    throw createRequestError('Payment must be confirmed before matching or broadcasting');
   }
   if (!['payment_confirmed', 'pending', 'finding_transporter'].includes(booking.status)) {
-    throw new Error(`Booking cannot be matched from status '${booking.status}'`);
+    throw createRequestError(`Booking cannot be matched from status '${booking.status}'`, 409);
   }
 }
 
@@ -510,23 +564,23 @@ async function assertCorporateCanBook(user, amount = 0) {
     ]
   });
 
-  if (!account) throw new Error('Corporate account was not found');
+  if (!account) throw createRequestError('Corporate account was not found', 403);
   if (account.status === 'suspended' && account.billingHold?.suspendedForNonPayment) {
-    throw new Error('Corporate account is suspended for an unpaid invoice. Settle it to resume bookings.');
+    throw createRequestError('Corporate account is suspended for an unpaid invoice. Settle it to resume bookings.', 403);
   }
-  if (account.status !== 'active') throw new Error('Corporate account must be active before booking shipments');
+  if (account.status !== 'active') throw createRequestError('Corporate account must be active before booking shipments', 403);
 
   // Overdue month-end invoices pause new bookings (How it works §4.4).
   const { getBookingRestriction } = require('./corporateInvoiceService');
   const restriction = await getBookingRestriction(account);
-  if (restriction.restricted) throw new Error(restriction.reason);
+  if (restriction.restricted) throw createRequestError(restriction.reason, 403);
 
   const maxBookingValue = account.settings?.maxBookingValue || Number.MAX_SAFE_INTEGER;
-  if (amount > maxBookingValue) throw new Error(`Booking value exceeds corporate max booking value of ${maxBookingValue}`);
+  if (amount > maxBookingValue) throw createRequestError(`Booking value exceeds corporate max booking value of ${maxBookingValue}`);
 
   const availableCredit = (account.creditLimit || 0) - (account.currentBalance || 0);
   if (account.preferredPaymentMethod !== 'bank_transfer' && amount > availableCredit) {
-    throw new Error(`Booking value exceeds available corporate credit of ${availableCredit}`);
+    throw createRequestError(`Booking value exceeds available corporate credit of ${availableCredit}`);
   }
 
   return account;
@@ -548,6 +602,8 @@ module.exports = {
   isPaymentConfirmed,
   assertBookingTransition,
   assertShipmentTransition,
+  bookingStatusesLeadingTo,
+  releaseIdleVehicles,
   getUserVerificationIssues,
   getMissingVerificationDocuments,
   getVehicleDocumentGaps,

@@ -24,7 +24,8 @@ const {
   assertBookingTransition,
   assertCorporateCanBook,
   reserveCorporateCredit,
-  releaseCorporateCredit
+  releaseCorporateCredit,
+  releaseIdleVehicles
 } = require('../services/flowControlService');
 
 // Get all bookings for current user - Merged
@@ -110,7 +111,7 @@ exports.getBookingById = async (req, res) => {
     });
   } catch (error) {
     console.error('Error fetching booking:', error);
-    res.status(500).json({
+    res.status(error.name === 'CastError' ? 404 : 500).json({
       success: false,
       message: 'Error fetching booking details',
       error: error.message
@@ -153,7 +154,7 @@ exports.payBookingCommission = async (req, res) => {
     if (!isCashCollectionBooking(booking)) {
       return res.status(400).json({ success: false, message: 'Commission remittance only applies to cash bookings.' });
     }
-    if (booking.transporter && String(booking.transporter) !== String(req.user._id || req.user.id)) {
+    if (!booking.transporter || String(booking.transporter) !== String(req.user._id || req.user.id)) {
       return res.status(403).json({ success: false, message: 'Only the assigned transporter remits commission for this job.' });
     }
     if (booking.commission?.status === 'paid') {
@@ -165,11 +166,17 @@ exports.payBookingCommission = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Commission amount could not be determined for this booking.' });
     }
 
+    // Methods the Payment model accepts for a remittance (the field is paymentMethod;
+    // writing it as 'method' failed validation, so commission could never be paid)
+    const COMMISSION_PAYMENT_METHODS = ['cash_agent', 'ecocash', 'onemoney', 'cash', 'cash_on_pickup', 'cash_on_delivery'];
+    const method = COMMISSION_PAYMENT_METHODS.includes(paymentMethod) ? paymentMethod : 'cash_agent';
+    const paymentService = require('../services/paymentService');
     const payment = await Payment.create({
       booking: booking._id,
       amount,
       currency: booking.pricing?.currency || 'USD',
-      method: ['cash_agent', ...CASH_COLLECTION_METHODS].includes(paymentMethod) ? paymentMethod : 'cash_agent',
+      paymentMethod: method,
+      gateway: paymentService.getGatewayForMethod(method),
       status: 'pending',
       customer: { phone: req.user.phone, email: req.user.email },
       metadata: { purpose: 'commission', transporter: String(req.user.id || req.user._id) }
@@ -191,7 +198,7 @@ exports.payBookingCommission = async (req, res) => {
         paymentReference: payment.paymentReference,
         amount,
         currency: payment.currency,
-        paymentMethod: payment.method
+        paymentMethod: payment.paymentMethod
       }
     });
   } catch (error) {
@@ -203,9 +210,12 @@ exports.payBookingCommission = async (req, res) => {
 // Expose commission status/amount so the mobile app can prompt the transporter.
 exports.getBookingCommission = async (req, res) => {
   try {
-    const booking = await Booking.findById(req.params.id).select('payment paymentMethod pricing commission');
+    const booking = await Booking.findById(req.params.id).select('user shipper transporter corporateAccount payment paymentMethod pricing commission');
     if (!booking) {
       return res.status(404).json({ success: false, message: 'Booking not found' });
+    }
+    if (!userOwnsBooking(booking, req.user)) {
+      return res.status(403).json({ success: false, message: 'Not authorized to view this commission' });
     }
     const required = isCashCollectionBooking(booking);
     res.json({
@@ -378,9 +388,9 @@ exports.createBooking = async (req, res) => {
     });
   } catch (error) {
     console.error('Error creating booking:', error);
-    res.status(500).json({
+    res.status(error.statusCode || (error.name === 'ValidationError' ? 400 : 500)).json({
       success: false,
-      message: 'Error creating booking',
+      message: error.statusCode ? error.message : 'Error creating booking',
       error: error.message
     });
   }
@@ -525,7 +535,7 @@ function transformFrontendToBackend(frontendData, user, routeCoordinates = null)
     // Cross-border structure: destination, border post, declaration, checklist
     // and fee split, validated against CrossBorderDestination
     crossBorder: crossBorderSelection
-      ? buildCrossBorderRecord(crossBorderSelection, pricing)
+      ? buildCrossBorderRecord(crossBorderSelection, pricing, user)
       : { enabled: false },
     
     // Payment structure
@@ -631,11 +641,15 @@ exports.updateBooking = async (req, res) => {
     // changes go through their dedicated endpoints (payment, cancel, accept).
     // The cross-border selection is validated when the booking is created and
     // its documents go through the cross-border document endpoints.
+    // The route is priced on the server from its addresses, so it cannot be
+    // edited here either: a changed route needs a new booking.
     const SERVER_OWNED_FIELDS = [
       'status', 'pricing', 'totalAmount', 'payment', 'paymentStatus', 'paymentConfirmedAt',
       'escrow', 'commission', 'transporter', 'driver', 'user', 'shipper', 'corporateAccount',
       'bookingReference', 'matchResults', 'crossBorder', 'isCrossBorder', 'corporateInvoice',
-      'corporateInvoicedAt'
+      'corporateInvoicedAt', 'route', 'origin', 'destination', 'shipments', 'cancellation',
+      'timeline', 'declines', 'serviceType', 'courierShipment', 'deliveryBatch', 'matchedAt',
+      'roadsideAssistanceAllocations', '_id', 'createdAt', 'updatedAt'
     ];
     SERVER_OWNED_FIELDS.forEach(field => delete req.body[field]);
 
@@ -684,7 +698,7 @@ exports.updateBooking = async (req, res) => {
     });
   } catch (error) {
     console.error('Error updating booking:', error);
-    res.status(500).json({
+    res.status(error.name === 'ValidationError' || error.name === 'CastError' ? 400 : 500).json({
       success: false,
       message: 'Error updating booking',
       error: error.message
@@ -864,7 +878,7 @@ exports.createBookingWithPayment = async (req, res) => {
     res.status(201).json(response);
   } catch (error) {
     console.error('Error creating booking with payment:', error);
-    res.status(500).json({
+    res.status(error.statusCode || (error.name === 'ValidationError' ? 400 : 500)).json({
       success: false,
       message: 'Error creating booking',
       error: error.message
@@ -914,11 +928,90 @@ async function buildAgentPaymentDetails(payment) {
     }
   };
 }
+// Cancelling after a transporter has been assigned keeps this share of the
+// escrowed fare (escrowService.cancelAfterMatch); before that the refund is full.
+const LATE_CANCELLATION_FEE_PERCENT = 20;
+const SHIPMENT_FINAL_STATUSES = ['delivered', 'completed', 'cancelled'];
+
+// Refund a paid booking's escrow when it is cancelled. Admin cancellations and
+// cancellations before a transporter was assigned are refunded in full.
+async function refundCancelledBooking(booking, { hadTransporter, isAdmin, reason }) {
+  const Escrow = require('../models/Escrow');
+  const escrowService = require('../services/escrowService');
+  const escrow = await Escrow.findOne({ booking: booking._id });
+  if (!escrow || !['held', 'pending_release'].includes(escrow.status)) return null;
+
+  if (!hadTransporter || isAdmin) {
+    const refunded = await escrowService.processRefund(escrow._id, escrow.amount, reason || 'Booking cancelled');
+    booking.paymentStatus = 'refunded';
+    return refunded;
+  }
+  const refunded = await escrowService.cancelAfterMatch(booking._id, LATE_CANCELLATION_FEE_PERCENT);
+  booking.paymentStatus = 'partially_refunded';
+  return refunded;
+}
+
+// The assigned transporter backed out before pickup: the shipper keeps their
+// (paid) booking and it goes back to other transporters.
+async function releaseBookingToOtherTransporters(booking, req, reason) {
+  const transporterId = String(booking.transporter);
+  const shipments = await Shipment.find({ booking: booking._id, status: { $nin: SHIPMENT_FINAL_STATUSES } }).select('vehicle');
+
+  booking.transporter = undefined;
+  booking.status = 'finding_transporter';
+  booking.declines = booking.declines || [];
+  booking.declines.push({ transporter: transporterId, reason: reason || 'Withdrew after accepting', declinedAt: new Date() });
+  await booking.save();
+
+  await Shipment.updateMany(
+    { booking: booking._id, status: { $nin: SHIPMENT_FINAL_STATUSES } },
+    {
+      $set: { status: 'payment_confirmed' },
+      $unset: { transporter: 1, vehicle: 1, assignedDriver: 1 },
+      $push: { statusHistory: { status: 'payment_confirmed', timestamp: new Date(), notes: 'Transporter withdrew; job offered again' } }
+    }
+  );
+  await releaseIdleVehicles(shipments.map(shipment => shipment.vehicle));
+
+  try {
+    const notificationService = require('../services/notificationService');
+    const recipientId = booking.user || booking.shipper;
+    if (recipientId) {
+      await notificationService.notify(
+        recipientId,
+        'system_message',
+        'Transporter withdrew',
+        `The transporter for booking ${booking.bookingReference} withdrew. We are finding you another transporter.${reason ? ` Reason: ${reason}` : ''}`,
+        { bookingId: booking._id.toString(), bookingReference: booking.bookingReference }
+      );
+    }
+  } catch (notifyErr) {
+    console.error('Transporter withdrawal notification error:', notifyErr);
+  }
+
+  try {
+    await require('../services/matchingService').findAndNotifyTransporters(booking._id);
+  } catch (matchError) {
+    console.error('Re-broadcast after transporter withdrawal failed:', matchError);
+  }
+
+  await recordAudit({
+    actor: req.user,
+    action: 'booking.transporter_withdrew',
+    entityType: 'Booking',
+    entityId: booking._id,
+    entityRef: booking.bookingReference,
+    after: { status: booking.status, reason, transporter: transporterId },
+    req
+  });
+}
+
 // Cancel booking — accessible by the booking owner (shipper/corporate) at any
-// pre-delivery status, and by the assigned transporter before pickup starts.
+// pre-pickup status, and by an admin. The assigned transporter may withdraw
+// before pickup starts: the booking is then offered to other transporters.
 exports.cancelBooking = async (req, res) => {
   try {
-    const { reason } = req.body;
+    const { reason } = req.body || {};
 
     const booking = await Booking.findById(req.params.id);
 
@@ -936,14 +1029,14 @@ exports.cancelBooking = async (req, res) => {
     ].includes(requesterId);
     const isAdmin = req.user.userType === 'admin';
 
-    // Transporters can cancel before they have physically started pickup.
+    // Transporters can withdraw before they have physically started pickup.
     const transporterCancellableStatuses = [
       'transporter_assigned', 'confirmed', 'matched'
     ];
     const isAssignedTransporter =
+      !isOwner && !isAdmin &&
       req.user.userType === 'transporter' &&
-      String(booking.transporter || '') === requesterId &&
-      transporterCancellableStatuses.includes(booking.status);
+      String(booking.transporter || '') === requesterId;
 
     if (!isOwner && !isAdmin && !isAssignedTransporter) {
       return res.status(403).json({
@@ -952,8 +1045,6 @@ exports.cancelBooking = async (req, res) => {
       });
     }
 
-    // Owners can cancel up to (but not including) delivered/completed; transporters
-    // can only cancel before en-route to pickup.
     if (['delivered', 'completed', 'cancelled'].includes(booking.status)) {
       return res.status(400).json({
         success: false,
@@ -961,15 +1052,25 @@ exports.cancelBooking = async (req, res) => {
       });
     }
 
-    if (isAssignedTransporter && !transporterCancellableStatuses.includes(booking.status)) {
-      return res.status(400).json({
-        success: false,
-        message: 'You can only cancel a job before you have started en-route to pickup'
+    if (isAssignedTransporter) {
+      if (!transporterCancellableStatuses.includes(booking.status)) {
+        return res.status(400).json({
+          success: false,
+          message: 'You can only cancel a job before you have started en-route to pickup'
+        });
+      }
+      await releaseBookingToOtherTransporters(booking, req, reason);
+      return res.status(200).json({
+        success: true,
+        message: 'You have withdrawn from this job. It has been offered to other transporters.',
+        data: booking
       });
     }
 
+    // Owners can cancel until the cargo is loaded (see bookingTransitions)
     assertBookingTransition(booking.status, 'cancelled');
 
+    const hadTransporter = Boolean(booking.transporter);
     booking.status = 'cancelled';
     booking.cancellation = {
       cancelled: true,
@@ -978,53 +1079,48 @@ exports.cancelBooking = async (req, res) => {
       reason: reason || 'No reason provided',
       cancelledAt: new Date()
     };
-
-    // If a transporter cancels, free the booking up for re-matching.
-    if (isAssignedTransporter) {
-      booking.transporter = undefined;
-      // Don't re-open for finding — just cancel cleanly. The shipper can rebook.
-    }
+    booking.timeline = { ...(booking.timeline?.toObject ? booking.timeline.toObject() : booking.timeline || {}), cancelledAt: new Date() };
 
     await booking.save();
 
+    const openShipments = await Shipment.find({ booking: booking._id, status: { $nin: SHIPMENT_FINAL_STATUSES } }).select('vehicle');
     await Shipment.updateMany(
-      { booking: booking._id, status: { $nin: ['delivered', 'completed', 'cancelled'] } },
+      { booking: booking._id, status: { $nin: SHIPMENT_FINAL_STATUSES } },
       { status: 'cancelled', 'timeline.cancelledAt': new Date() }
     );
+    try {
+      await releaseIdleVehicles(openShipments.map(shipment => shipment.vehicle));
+    } catch (vehicleError) {
+      console.error('Vehicle release after cancellation failed:', vehicleError);
+    }
 
-    if (booking.corporateAccount) {
+    // Only credit that was reserved (corporate account billing) is released
+    if (booking.corporateAccount && booking.payment?.method === 'corporate') {
       await releaseCorporateCredit(
         booking.corporateAccount,
         booking.totalAmount || booking.pricing?.totals?.total || 0
       );
     }
 
-    // Notify the other party about the cancellation.
+    // Paid bookings: return the escrowed fare to the shipper
+    let refund = null;
+    try {
+      refund = await refundCancelledBooking(booking, { hadTransporter, isAdmin, reason });
+    } catch (refundError) {
+      console.error(`Refund for cancelled booking ${booking.bookingReference} failed:`, refundError);
+    }
+
+    // Notify the transporter (if assigned) that the booking was cancelled.
     try {
       const notificationService = require('../services/notificationService');
-      if (isAssignedTransporter) {
-        // Notify the shipper that the transporter cancelled.
-        const recipientId = booking.user || booking.shipper;
-        if (recipientId) {
-          await notificationService.notify(
-            recipientId,
-            'system_message',
-            'Job Cancelled by Transporter',
-            `Booking ${booking.bookingReference} has been cancelled by the assigned transporter. ${reason ? `Reason: ${reason}` : ''}`,
-            { bookingId: booking._id.toString(), bookingReference: booking.bookingReference }
-          );
-        }
-      } else {
-        // Notify the transporter (if assigned) that the shipper cancelled.
-        if (booking.transporter) {
-          await notificationService.notify(
-            booking.transporter,
-            'system_message',
-            'Booking Cancelled',
-            `Booking ${booking.bookingReference} has been cancelled by the shipper. ${reason ? `Reason: ${reason}` : ''}`,
-            { bookingId: booking._id.toString(), bookingReference: booking.bookingReference }
-          );
-        }
+      if (booking.transporter) {
+        await notificationService.notify(
+          booking.transporter,
+          'system_message',
+          'Booking Cancelled',
+          `Booking ${booking.bookingReference} has been cancelled by the ${isAdmin ? 'Palmtrent team' : 'shipper'}. ${reason ? `Reason: ${reason}` : ''}`,
+          { bookingId: booking._id.toString(), bookingReference: booking.bookingReference }
+        );
       }
     } catch (notifyErr) {
       console.error('Cancel notification error:', notifyErr);
@@ -1036,20 +1132,27 @@ exports.cancelBooking = async (req, res) => {
       entityType: 'Booking',
       entityId: booking._id,
       entityRef: booking.bookingReference,
-      after: { status: booking.status, reason, cancelledByRole: req.user.userType },
+      after: {
+        status: booking.status,
+        reason,
+        cancelledByRole: req.user.userType,
+        refundStatus: refund?.status,
+        refundAmount: refund?.refund?.amount
+      },
       req
     });
 
     res.status(200).json({
       success: true,
       message: 'Booking cancelled successfully',
-      data: booking
+      data: booking,
+      refund: refund ? { status: refund.status, amount: refund.refund?.amount } : null
     });
   } catch (error) {
     console.error('Error cancelling booking:', error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
-      message: 'Error cancelling booking',
+      message: error.statusCode ? error.message : 'Error cancelling booking',
       error: error.message
     });
   }
@@ -1106,7 +1209,7 @@ exports.confirmBooking = async (req, res) => {
     });
   } catch (error) {
     console.error('Error confirming booking:', error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: 'Error confirming booking',
       error: error.message

@@ -2,6 +2,29 @@
 const Rating = require('../models/Rating');
 const Booking = require('../models/Booking');
 const User = require('../models/User');
+const mongoose = require('mongoose');
+
+const isValidId = (value) => mongoose.Types.ObjectId.isValid(String(value || ''));
+const idOf = (value) => (value?._id || value)?.toString?.();
+
+// Booking parties (shipper/owner and transporter) and admins may read its ratings
+const isBookingParty = (booking, user) => {
+  const userId = String(user.id || user._id);
+  return user.userType === 'admin' ||
+    [booking.user, booking.shipper, booking.transporter].some(party => idOf(party) === userId);
+};
+
+// Reviews the author kept private still count towards the average, but only
+// the rated user and admins see their text
+const hidePrivateReviewText = (rating, viewer) => {
+  const plain = rating.toObject ? rating.toObject() : { ...rating };
+  const viewerId = String(viewer.id || viewer._id);
+  const canSee = viewer.userType === 'admin' || idOf(plain.ratee?.user) === viewerId || idOf(plain.rater?.user) === viewerId;
+  if (plain.review && plain.review.isPublic === false && !canSee) {
+    plain.review = { ...plain.review, text: '' };
+  }
+  return plain;
+};
 
 // Submit a rating
 exports.submitRating = async (req, res) => {
@@ -40,15 +63,16 @@ exports.submitRating = async (req, res) => {
 
     // Determine rater and ratee
     let rater, ratee;
-    const isShipper = booking.user._id.toString() === userId;
-    const isTransporter = booking.transporter?._id?.toString() === userId;
+    const shipperId = idOf(booking.user) || idOf(booking.shipper);
+    const isShipper = [idOf(booking.user), idOf(booking.shipper)].includes(userId);
+    const isTransporter = idOf(booking.transporter) === userId;
 
-    if (isShipper) {
+    if (isShipper && booking.transporter) {
       rater = { user: userId, role: 'shipper' };
-      ratee = { user: booking.transporter._id, role: 'transporter' };
-    } else if (isTransporter) {
+      ratee = { user: idOf(booking.transporter), role: 'transporter' };
+    } else if (isTransporter && shipperId) {
       rater = { user: userId, role: 'transporter' };
-      ratee = { user: booking.user._id, role: 'shipper' };
+      ratee = { user: shipperId, role: 'shipper' };
     } else {
       return res.status(403).json({
         success: false,
@@ -82,8 +106,26 @@ exports.submitRating = async (req, res) => {
     if (!overallRating && categories) {
       rating.calculateOverall();
     }
+    if (!(Number(rating.overallRating) >= 1 && Number(rating.overallRating) <= 5)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Give an overall rating (or category ratings) from 1 to 5'
+      });
+    }
 
     await rating.save();
+
+    // Transporter dashboards average the shipper's score kept on each shipment
+    if (rater.role === 'shipper') {
+      try {
+        await require('../models/Shipment').updateMany(
+          { booking: booking._id },
+          { rating: rating.overallRating, ratedAt: new Date() }
+        );
+      } catch (shipmentError) {
+        console.error('Shipment rating sync error:', shipmentError);
+      }
+    }
 
     // Update user's average rating
     await updateUserRating(ratee.user);
@@ -99,7 +141,10 @@ exports.submitRating = async (req, res) => {
 
   } catch (error) {
     console.error('Error submitting rating:', error);
-    res.status(500).json({
+    if (error?.code === 11000) {
+      return res.status(409).json({ success: false, message: 'Already rated this booking' });
+    }
+    res.status(error?.name === 'ValidationError' || error?.name === 'CastError' ? 400 : 500).json({
       success: false,
       message: error.message || 'Failed to submit rating'
     });
@@ -110,6 +155,9 @@ exports.submitRating = async (req, res) => {
 exports.getUserRating = async (req, res) => {
   try {
     const { userId } = req.params;
+    if (!isValidId(userId)) {
+      return res.status(400).json({ success: false, message: 'Invalid user id' });
+    }
 
     const ratingData = await Rating.getUserRating(userId);
     const distribution = await Rating.getRatingDistribution(userId);
@@ -135,7 +183,11 @@ exports.getUserRating = async (req, res) => {
 exports.getUserReviews = async (req, res) => {
   try {
     const { userId } = req.params;
-    const { page = 1, limit = 10 } = req.query;
+    if (!isValidId(userId)) {
+      return res.status(400).json({ success: false, message: 'Invalid user id' });
+    }
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 10));
 
     const reviews = await Rating.find({
       'ratee.user': userId,
@@ -154,7 +206,7 @@ exports.getUserReviews = async (req, res) => {
     res.json({
       success: true,
       data: {
-        reviews,
+        reviews: reviews.map(review => hidePrivateReviewText(review, req.user)),
         pagination: {
           page: parseInt(page),
           limit: parseInt(limit),
@@ -177,6 +229,17 @@ exports.getUserReviews = async (req, res) => {
 exports.getBookingRatings = async (req, res) => {
   try {
     const { bookingId } = req.params;
+    if (!isValidId(bookingId)) {
+      return res.status(404).json({ success: false, message: 'Booking not found' });
+    }
+
+    const booking = await Booking.findById(bookingId).select('user shipper transporter');
+    if (!booking) {
+      return res.status(404).json({ success: false, message: 'Booking not found' });
+    }
+    if (!isBookingParty(booking, req.user)) {
+      return res.status(403).json({ success: false, message: 'Not authorized to view ratings for this booking' });
+    }
 
     const ratings = await Rating.find({ booking: bookingId })
       .populate('rater.user', 'name')
@@ -210,6 +273,13 @@ exports.respondToRating = async (req, res) => {
     const { responseText } = req.body;
     const userId = req.user.id;
 
+    if (!String(responseText || '').trim()) {
+      return res.status(400).json({ success: false, message: 'Response text is required' });
+    }
+    if (!isValidId(ratingId)) {
+      return res.status(404).json({ success: false, message: 'Rating not found' });
+    }
+
     const rating = await Rating.findById(ratingId);
 
     if (!rating) {
@@ -236,7 +306,7 @@ exports.respondToRating = async (req, res) => {
     }
 
     rating.response = {
-      text: responseText,
+      text: String(responseText).trim().slice(0, 1000),
       respondedAt: new Date()
     };
 
@@ -264,7 +334,7 @@ exports.flagRating = async (req, res) => {
     const { reason } = req.body;
     const userId = req.user.id;
 
-    const rating = await Rating.findById(ratingId);
+    const rating = isValidId(ratingId) ? await Rating.findById(ratingId) : null;
 
     if (!rating) {
       return res.status(404).json({
@@ -273,15 +343,27 @@ exports.flagRating = async (req, res) => {
       });
     }
 
+    // Only the two parties (or staff) may flag; a flag from a party queues the
+    // rating for review but does not hide it, or a rated user could remove
+    // every bad review of themselves by flagging it
+    const isAdmin = req.user.userType === 'admin';
+    const isParty = [idOf(rating.rater?.user), idOf(rating.ratee?.user)].includes(String(userId));
+    if (!isAdmin && !isParty) {
+      return res.status(403).json({ success: false, message: 'Only the people on this booking can flag its rating' });
+    }
+
     rating.flagged = {
+      ...(rating.flagged?.toObject ? rating.flagged.toObject() : rating.flagged || {}),
       isFlagged: true,
       reason,
       flaggedAt: new Date(),
-      flaggedBy: userId
+      flaggedBy: userId,
+      resolved: false
     };
-    rating.visibility = 'flagged';
+    if (isAdmin) rating.visibility = 'flagged';
 
     await rating.save();
+    if (isAdmin) await updateUserRating(rating.ratee.user);
 
     res.json({
       success: true,
@@ -350,7 +432,8 @@ exports.getMyRatings = async (req, res) => {
 exports.getMyGivenRatings = async (req, res) => {
   try {
     const userId = req.user.id;
-    const { page = 1, limit = 10 } = req.query;
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 10));
 
     const ratings = await Rating.find({ 'rater.user': userId })
       .populate('ratee.user', 'name')
@@ -397,5 +480,7 @@ async function updateUserRating(userId) {
     console.error('Error updating user rating cache:', error);
   }
 }
+
+exports.updateUserRating = updateUserRating;
 
 module.exports = exports;

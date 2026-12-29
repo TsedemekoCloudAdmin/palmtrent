@@ -24,7 +24,9 @@ const {
   assertLicenceCoversVehicles,
   assertPreTripChecklistPassed,
   getMissingVerificationDocuments,
-  isPaymentConfirmed
+  isPaymentConfirmed,
+  bookingStatusesLeadingTo,
+  releaseIdleVehicles
 } = require('../services/flowControlService');
 const { claimBookingForTransporter } = require('../services/jobClaimService');
 const { syncCourierFromBooking } = require('../services/courierService');
@@ -76,6 +78,42 @@ function parseDateInput(value) {
     ? new Date(Date.UTC(Number(match[3]), Number(match[2]) - 1, Number(match[1])))
     : new Date(value);
   return Number.isNaN(date.getTime()) ? null : date;
+}
+
+// Move the shipment's booking forward to nextStatus. The booking follows its most
+// advanced shipment and never moves backwards (see bookingStatusesLeadingTo).
+// Resolves to the updated booking, or null when the booking is already past it.
+async function advanceBookingForShipment(shipment, nextStatus, timelineField) {
+  const update = { status: nextStatus };
+  if (timelineField) update[`timeline.${timelineField}`] = new Date();
+  return Booking.findOneAndUpdate(
+    {
+      bookingReference: shipment.bookingReference,
+      status: { $in: bookingStatusesLeadingTo(nextStatus) }
+    },
+    update,
+    { new: true }
+  );
+}
+
+// Rejects missing, non-numeric or out-of-range GPS coordinates
+function invalidCoordinates(latitude, longitude) {
+  if (latitude === undefined || latitude === null || latitude === '' ||
+    longitude === undefined || longitude === null || longitude === '') {
+    return 'latitude and longitude are required';
+  }
+  const lat = Number(latitude);
+  const lng = Number(longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return 'latitude and longitude must be valid coordinates';
+  }
+  return null;
+}
+
+function errorStatus(error) {
+  if (error?.statusCode) return error.statusCode;
+  if (error?.name === 'ValidationError' || error?.name === 'CastError') return 400;
+  return 500;
 }
 
 function parseJsonList(value) {
@@ -379,6 +417,8 @@ exports.getAvailableJobs = async (req, res) => {
     const query = {
       status: 'finding_transporter',
       transporter: { $exists: false },
+      // A job this transporter declined is not offered to them again
+      'declines.transporter': { $ne: req.user._id },
       $and: [
         broadcastablePaymentQuery(),
         ...matchingService.excludeUserOwnedBookingsQuery(req.user._id).$and
@@ -493,9 +533,13 @@ exports.getJobDetails = async (req, res) => {
     if (!job) {
       // Try to find in bookings (available job)
       job = await Booking.findById(jobId)
-        .populate('user', 'name email phone');
+        .populate('user', 'fullName rating');
 
-      if (!job) {
+      // A booking is only a job to view while it is open, or for the transporter
+      // who took it; other bookings (and their cargo and route) stay private.
+      const isOpenJob = job?.status === 'finding_transporter' && !job.transporter;
+      const isMyJob = job?.transporter && job.transporter.toString() === String(req.user.id);
+      if (!job || (!isOpenJob && !isMyJob)) {
         return res.status(404).json({
           success: false,
           message: 'Job not found'
@@ -604,31 +648,43 @@ exports.acceptJob = async (req, res) => {
     const transporter = await assertTransporterEligible(transporterId);
     assertBookingTransition(booking.status, 'transporter_assigned');
 
-    const requestedVehicleIds = vehicleAssignments
-      .map(item => item.vehicle || item.vehicleId || item)
-      .filter(Boolean);
+    // Multi-vehicle bookings need one vehicle per truck slot (one shipment each)
+    const slotCount = bookingVehicleSlots(booking).length;
+    const rawVehicleIds = (Array.isArray(vehicleAssignments) ? vehicleAssignments : [])
+      .map(item => item?.vehicle || item?.vehicleId || item)
+      .filter(Boolean)
+      .map(id => id.toString());
+    const requestedVehicleIds = [...new Set(rawVehicleIds)];
+    if (requestedVehicleIds.length !== rawVehicleIds.length) {
+      return res.status(400).json({ success: false, message: 'The same vehicle cannot be assigned to two trucks on one job' });
+    }
+    if (requestedVehicleIds.length > slotCount) {
+      return res.status(400).json({ success: false, message: `This job needs ${slotCount} vehicle(s); ${requestedVehicleIds.length} were selected` });
+    }
 
     const assignedVehicles = [];
     for (const vehicleId of requestedVehicleIds) {
       assignedVehicles.push(await assertVehicleAssignable(vehicleId, transporterId));
     }
-    // Every job needs an approved, compliant vehicle. When the app did not choose one,
-    // take the transporter's first vehicle that qualifies (or explain why none does).
-    if (!assignedVehicles.length) {
-      const vehicle = await findAssignableVehicle(transporterId);
+    // Every job needs an approved, compliant vehicle. When the app did not choose
+    // enough, take the transporter's next vehicles that qualify (or explain why none does).
+    while (assignedVehicles.length < slotCount) {
+      const vehicle = await findAssignableVehicle(transporterId, { excludeIds: [...requestedVehicleIds] });
       assignedVehicles.push(vehicle);
-      requestedVehicleIds.push(vehicle._id);
+      requestedVehicleIds.push(vehicle._id.toString());
     }
     await assertLicenceCoversVehicles(transporter, assignedVehicles);
 
-    const linkedRentals = await Rental.find({
-      _id: { $in: linkedRentalIds },
-      renter: transporterId,
-      status: { $in: ['confirmed', 'active'] }
-    }).populate('trailer');
+    const linkedRentals = linkedRentalIds.length
+      ? await Rental.find({
+          _id: { $in: linkedRentalIds },
+          renter: transporterId,
+          status: { $in: ['confirmed', 'active'] }
+        }).populate('trailer')
+      : [];
 
     if (linkedRentalIds.length !== linkedRentals.length) {
-      throw new Error('All linked rentals must be paid and confirmed before accepting the job');
+      return res.status(400).json({ success: false, message: 'All linked rentals must be paid and confirmed before accepting the job' });
     }
 
     // Update booking (atomic, so only one transporter can win the job)
@@ -637,93 +693,11 @@ exports.acceptJob = async (req, res) => {
       try { await syncCourierFromBooking(booking); } catch (e) { console.error('Courier sync error:', e.message); }
     }
 
-    // Create or update shipment(s). Multiple-vehicle bookings create one shipment per vehicle.
-    let shipments = await Shipment.find({ booking: booking._id });
-    const earningsSplit = await calculateEarningsSplit(booking, linkedRentals);
-    const selectedVehicles = requestedVehicleIds.length
-      ? await Vehicle.find({ _id: { $in: requestedVehicleIds }, owner: transporterId }).select('_id assignedDriver')
-      : [];
-    const assignedDriverByVehicle = new Map(
-      selectedVehicles
-        .filter(vehicle => vehicle.assignedDriver)
-        .map(vehicle => [vehicle._id.toString(), vehicle.assignedDriver])
-    );
-    const getAssignedDriverForVehicle = (vehicleId) => (
-      vehicleId ? assignedDriverByVehicle.get(vehicleId.toString()) : undefined
-    );
-
-    if (shipments.length > 0) {
-      shipments = await Promise.all(shipments.map(async (shipment, index) => {
-        const assignedVehicle = requestedVehicleIds[index] || shipment.vehicle;
-        assertShipmentTransition(shipment.status, 'assigned');
-        shipment.transporter = transporterId;
-        if (assignedVehicle) shipment.vehicle = assignedVehicle;
-        shipment.assignedDriver = getAssignedDriverForVehicle(assignedVehicle) || shipment.assignedDriver;
-        shipment.rentedAssets = linkedRentals.map(rental => ({
-          rental: rental._id,
-          asset: rental.trailer?._id,
-          assetType: rental.itemType,
-          role: rental.linkedShipment?.role || 'supporting_trailer',
-          owner: rental.owner,
-          amount: rental.pricing?.total || 0
-        }));
-        shipment.earningsSplit = earningsSplit;
-        shipment.status = 'assigned';
-        await shipment.save();
-        return shipment;
-      }));
-    } else {
-      const vehicleRows = booking.bookingType === 'multiple' && booking.vehicles?.length > 0
-        ? booking.vehicles
-        : [null];
-
-      shipments = await Promise.all(vehicleRows.map((vehicleRow, index) => Shipment.create({
-        bookingReference: booking.bookingReference,
-        booking: booking._id,
-        shipper: booking.user,
-        transporter: transporterId,
-        vehicle: requestedVehicleIds[index] || vehicleRow?.vehicle,
-        assignedDriver: getAssignedDriverForVehicle(requestedVehicleIds[index] || vehicleRow?.vehicle),
-        status: 'assigned',
-        cargoDetails: vehicleRow ? {
-          type: booking.cargoDetails?.type || vehicleRow.vehicleType || 'cargo',
-          weight: vehicleRow.weight || booking.cargoDetails?.weight || 0,
-          value: booking.cargoDetails?.value,
-          description: vehicleRow.description || booking.cargoDetails?.description,
-          specialInstructions: booking.cargoDetails?.specialInstructions,
-          photos: booking.cargoDetails?.photos
-        } : booking.cargoDetails,
-        route: booking.route,
-        pricing: {
-          total: booking.pricing?.totals?.total,
-          platformFee: booking.pricing?.totals?.platformTotal,
-          insurance: booking.pricing?.totals?.insuranceTotal,
-          currency: booking.pricing?.currency || 'USD'
-        },
-        insurance: booking.insurance,
-        origin: booking.origin,
-        destination: booking.destination,
-        amount: booking.totalAmount,
-        transporterEarnings: booking.pricing?.totals?.transporterTotal,
-        rentedAssets: linkedRentals.map(rental => ({
-          rental: rental._id,
-          asset: rental.trailer?._id,
-          assetType: rental.itemType,
-          role: rental.linkedShipment?.role || 'supporting_trailer',
-          owner: rental.owner,
-          amount: rental.pricing?.total || 0
-        })),
-        earningsSplit,
-        schedule: {
-          pickupDate: booking.route?.pickup?.date,
-          deliveryDate: booking.route?.delivery?.date
-        },
-        statusHistory: [{
-          status: 'assigned',
-          notes: vehicleRow ? `Vehicle slot ${index + 1} assigned` : 'Shipment assigned'
-        }]
-      })));
-    }
+    // Create or update shipment(s): one shipment per vehicle slot
+    const shipments = await assignBookingShipments(booking, transporterId, {
+      vehicleIds: requestedVehicleIds,
+      linkedRentals
+    });
 
     if (requestedVehicleIds.length > 0) {
       await require('../models/Vehicle').updateMany(
@@ -965,6 +939,149 @@ exports.acceptCourierBatch = async (req, res) => {
   }
 };
 
+// One slot per truck: multi-vehicle bookings carry one row per vehicle, every
+// other booking is a single slot.
+function bookingVehicleSlots(booking) {
+  return booking?.bookingType === 'multiple' && booking.vehicles?.length > 0
+    ? [...booking.vehicles]
+    : [null];
+}
+
+// Split a money amount across n shipments in cents, the remainder on the first,
+// so the shipments of one booking add up to the booking (not n times it).
+function splitAmount(total, count) {
+  const value = Number(total);
+  if (!Number.isFinite(value)) return Array(count).fill(undefined);
+  const cents = Math.round(value * 100);
+  const share = Math.floor(cents / count);
+  return Array.from({ length: count }, (_, index) =>
+    (share + (index === 0 ? cents - share * count : 0)) / 100);
+}
+
+function splitEarnings(earningsSplit, count) {
+  if (count <= 1) return earningsSplit;
+  const fields = ['shipmentTotal', 'platformFee', 'rentalCosts', 'trailerOwnerEarnings', 'transporterEarnings', 'driverEarnings'];
+  const shares = Object.fromEntries(fields.map(field => [field, splitAmount(earningsSplit[field] || 0, count)]));
+  return Array.from({ length: count }, (_, index) => ({
+    ...earningsSplit,
+    ...Object.fromEntries(fields.map(field => [field, shares[field][index]]))
+  }));
+}
+
+/**
+ * Put the accepting transporter on every shipment of a booking: one shipment per
+ * vehicle slot, reusing the shipment created at payment and creating the rest.
+ * Each shipment carries its vehicle, the vehicle's driver and its share of the
+ * booking's money, so dashboards and earnings add up to the booking once.
+ */
+async function assignBookingShipments(booking, transporterId, { vehicleIds = [], linkedRentals = [] } = {}) {
+  const slots = bookingVehicleSlots(booking);
+  const existing = (await Shipment.find({ booking: booking._id }))
+    .filter(shipment => shipment.status !== 'cancelled');
+
+  const earningsSplit = await calculateEarningsSplit(booking, linkedRentals);
+  const earningsShares = slots.length > 1 ? splitEarnings(earningsSplit, slots.length) : [earningsSplit];
+  const amountShares = splitAmount(booking.totalAmount || booking.pricing?.totals?.total, slots.length);
+  const platformShares = splitAmount(booking.pricing?.totals?.platformTotal, slots.length);
+  const insuranceShares = splitAmount(booking.pricing?.totals?.insuranceTotal, slots.length);
+
+  const selectedVehicles = vehicleIds.length
+    ? await Vehicle.find({ _id: { $in: vehicleIds }, owner: transporterId }).select('_id assignedDriver')
+    : [];
+  const driverByVehicle = new Map(selectedVehicles
+    .filter(vehicle => vehicle.assignedDriver)
+    .map(vehicle => [vehicle._id.toString(), vehicle.assignedDriver]));
+
+  const rentedAssets = linkedRentals.map(rental => ({
+    rental: rental._id,
+    asset: rental.trailer?._id,
+    assetType: rental.itemType,
+    role: rental.linkedShipment?.role || 'supporting_trailer',
+    owner: rental.owner,
+    amount: rental.pricing?.total || 0
+  }));
+  const now = new Date();
+
+  const shipments = [];
+  for (let index = 0; index < slots.length; index += 1) {
+    const vehicleRow = slots[index];
+    const vehicleId = vehicleIds[index] || vehicleRow?.vehicle;
+    const pricing = {
+      total: amountShares[index],
+      platformFee: platformShares[index],
+      insurance: insuranceShares[index],
+      currency: booking.pricing?.currency || 'USD'
+    };
+    const assignment = {
+      transporter: transporterId,
+      vehicle: vehicleId || undefined,
+      assignedDriver: vehicleId ? driverByVehicle.get(vehicleId.toString()) : undefined,
+      // Trailer rentals travel with the first truck
+      rentedAssets: index === 0 ? rentedAssets : [],
+      earningsSplit: earningsShares[index],
+      pricing,
+      amount: amountShares[index],
+      transporterEarnings: earningsShares[index].transporterEarnings
+    };
+
+    const shipment = existing[index];
+    if (shipment) {
+      assertShipmentTransition(shipment.status, 'assigned');
+      Object.assign(shipment, assignment);
+      if (!assignment.assignedDriver) shipment.assignedDriver = undefined;
+      shipment.status = 'assigned';
+      shipment.timeline = { ...(shipment.timeline || {}), assignedAt: now };
+      if (Array.isArray(shipment.statusHistory)) {
+        shipment.statusHistory.push({ status: 'assigned', notes: slots.length > 1 ? `Vehicle slot ${index + 1} assigned` : 'Shipment assigned' });
+      }
+      await shipment.save();
+      shipments.push(shipment);
+      continue;
+    }
+
+    shipments.push(await Shipment.create({
+      bookingReference: booking.bookingReference,
+      booking: booking._id,
+      shipper: booking.shipper || booking.user,
+      ...assignment,
+      status: 'assigned',
+      bookingType: booking.bookingType,
+      cargoDetails: vehicleRow ? {
+        type: booking.cargoDetails?.type || vehicleRow.vehicleType || 'cargo',
+        weight: vehicleRow.weight || booking.cargoDetails?.weight || 0,
+        value: booking.cargoDetails?.value,
+        description: vehicleRow.description || booking.cargoDetails?.description,
+        specialInstructions: booking.cargoDetails?.specialInstructions,
+        photos: booking.cargoDetails?.photos
+      } : booking.cargoDetails,
+      route: booking.route,
+      insurance: booking.insurance,
+      origin: booking.origin,
+      destination: booking.destination,
+      schedule: {
+        pickupDate: booking.route?.pickup?.date,
+        deliveryDate: booking.route?.delivery?.date
+      },
+      timeline: { assignedAt: now },
+      statusHistory: [{
+        status: 'assigned',
+        notes: vehicleRow ? `Vehicle slot ${index + 1} assigned` : 'Shipment assigned'
+      }]
+    }));
+  }
+
+  try {
+    await Booking.updateOne(
+      { _id: booking._id },
+      { $addToSet: { shipments: { $each: shipments.map(shipment => shipment._id) } } }
+    );
+  } catch (linkError) {
+    console.error('Booking shipment link error:', linkError);
+  }
+
+  return shipments;
+}
+
 async function calculateEarningsSplit(booking, rentals = []) {
   const shipmentTotal = Number(booking.pricing?.totals?.total || booking.totalAmount || 0);
   const calculatedFees = booking.pricing?.totals?.platformTotal
@@ -1107,14 +1224,8 @@ exports.startPickup = async (req, res) => {
     };
     await shipment.save();
 
-    // Update booking
-    await Booking.findOneAndUpdate(
-      { bookingReference: shipment.bookingReference },
-      {
-        status: 'en_route_pickup',
-        'timeline.enRoutePickupAt': new Date()
-      }
-    );
+    // Update booking (forward only: another truck may already be further along)
+    await advanceBookingForShipment(shipment, 'en_route_pickup', 'enRoutePickupAt');
 
     await recordAudit({
       actor: req.user,
@@ -1133,9 +1244,9 @@ exports.startPickup = async (req, res) => {
     });
   } catch (error) {
     console.error('Start pickup error:', error);
-    res.status(500).json({
+    res.status(errorStatus(error)).json({
       success: false,
-      message: 'Failed to start pickup'
+      message: error.statusCode ? error.message : 'Failed to start pickup'
     });
   }
 };
@@ -1189,15 +1300,9 @@ exports.confirmPickup = async (req, res) => {
     };
     await shipment.save();
 
-    // Update booking
-    const booking = await Booking.findOneAndUpdate(
-      { bookingReference: shipment.bookingReference },
-      {
-        status: 'picked_up',
-        'timeline.pickedUpAt': new Date()
-      },
-      { new: true }
-    );
+    // Update booking (forward only). On a multi-vehicle booking only the first
+    // truck to load moves it, so the shipper is told once.
+    const booking = await advanceBookingForShipment(shipment, 'picked_up', 'pickedUpAt');
 
     // Send WhatsApp notification to shipper
     try {
@@ -1259,14 +1364,8 @@ exports.startTransit = async (req, res) => {
     };
     await shipment.save();
 
-    // Update booking
-    await Booking.findOneAndUpdate(
-      { bookingReference: shipment.bookingReference },
-      {
-        status: 'in_transit',
-        'timeline.inTransitAt': new Date()
-      }
-    );
+    // Update booking (forward only)
+    await advanceBookingForShipment(shipment, 'in_transit', 'inTransitAt');
 
     await recordAudit({
       actor: req.user,
@@ -1285,9 +1384,9 @@ exports.startTransit = async (req, res) => {
     });
   } catch (error) {
     console.error('Start transit error:', error);
-    res.status(500).json({
+    res.status(errorStatus(error)).json({
       success: false,
-      message: 'Failed to start transit'
+      message: error.statusCode ? error.message : 'Failed to start transit'
     });
   }
 };
@@ -1298,6 +1397,11 @@ exports.updateLocation = async (req, res) => {
     const { shipmentId } = req.params;
     const { latitude, longitude, address } = req.body;
     const transporterId = req.user.id;
+
+    const coordinatesError = invalidCoordinates(latitude, longitude);
+    if (coordinatesError) {
+      return res.status(400).json({ success: false, message: coordinatesError });
+    }
 
     const shipment = await Shipment.findOne({
       _id: shipmentId,
@@ -1369,6 +1473,9 @@ exports.arriveAtDelivery = async (req, res) => {
     };
     await shipment.save();
 
+    // Keep the booking in step with its shipment (forward only)
+    await advanceBookingForShipment(shipment, 'arrived_delivery', 'arrivedDeliveryAt');
+
     await recordAudit({
       actor: req.user,
       action: 'shipment.arrived_delivery',
@@ -1386,7 +1493,7 @@ exports.arriveAtDelivery = async (req, res) => {
     });
   } catch (error) {
     console.error('Arrive at delivery error:', error);
-    res.status(500).json({
+    res.status(errorStatus(error)).json({
       success: false,
       message: 'Failed to update status'
     });
@@ -1440,15 +1547,26 @@ exports.confirmDelivery = async (req, res) => {
     };
     await shipment.save();
 
-    // Update booking
-    const booking = await Booking.findOneAndUpdate(
-      { bookingReference: shipment.bookingReference },
-      {
-        status: 'delivered',
-        'timeline.deliveredAt': new Date()
-      },
-      { new: true }
-    );
+    // The vehicle is free for the next job once it carries nothing else
+    try {
+      await releaseIdleVehicles([shipment.vehicle]);
+    } catch (vehicleError) {
+      console.error('Vehicle release error:', vehicleError);
+    }
+
+    // A multi-vehicle booking is delivered when its last truck delivers; until
+    // then escrow, cash commission and the shipper's "delivered" notice wait.
+    const otherTrucksStillMoving = shipment.booking
+      ? await Shipment.countDocuments({
+          booking: shipment.booking._id || shipment.booking,
+          _id: { $ne: shipment._id },
+          status: { $nin: ['delivered', 'completed', 'cancelled'] }
+        })
+      : 0;
+
+    const booking = otherTrucksStillMoving
+      ? null
+      : await advanceBookingForShipment(shipment, 'delivered', 'deliveredAt');
 
     // Start escrow grace period
     if (booking) {
@@ -1482,10 +1600,12 @@ exports.confirmDelivery = async (req, res) => {
       }
     }
 
+    // Every truck gets its own POD
     let podDocument = null;
     try {
-      if (booking) {
-        podDocument = await podService.ensurePDFFromShipment(shipment, booking);
+      const podBooking = booking || shipment.booking;
+      if (podBooking?._id) {
+        podDocument = await podService.ensurePDFFromShipment(shipment, podBooking);
       }
     } catch (podError) {
       console.error('POD document generation error:', podError);
@@ -1493,7 +1613,7 @@ exports.confirmDelivery = async (req, res) => {
 
     // Notify shipper via push notification
     try {
-      await notificationService.notifyDeliveryCompleted(booking);
+      if (booking) await notificationService.notifyDeliveryCompleted(booking);
     } catch (notifyError) {
       console.error('Push notification error:', notifyError);
     }
@@ -1527,7 +1647,9 @@ exports.confirmDelivery = async (req, res) => {
       success: true,
       data: {
         status: shipment.status,
-        bookingId: booking?._id,
+        bookingId: booking?._id || shipment.booking?._id || shipment.booking,
+        bookingStatus: booking?.status,
+        remainingShipments: otherTrucksStillMoving,
         podReference: podDocument?.podReference,
         podDocumentReady: Boolean(podDocument?.pdfUrl)
       },
@@ -1535,9 +1657,9 @@ exports.confirmDelivery = async (req, res) => {
     });
   } catch (error) {
     console.error('Confirm delivery error:', error);
-    res.status(500).json({
+    res.status(errorStatus(error)).json({
       success: false,
-      message: 'Failed to confirm delivery'
+      message: error.statusCode ? error.message : 'Failed to confirm delivery'
     });
   }
 };
@@ -1670,3 +1792,6 @@ exports.getPerformance = async (req, res) => {
     res.status(500).json({ success: false, message: 'Failed to fetch performance', error: error.message });
   }
 };
+
+exports.assignBookingShipments = assignBookingShipments;
+exports.bookingVehicleSlots = bookingVehicleSlots;

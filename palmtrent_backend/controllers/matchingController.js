@@ -2,7 +2,7 @@
 // API endpoints for transporter-booking matching
 
 const Booking = require('../models/Booking');
-const Shipment = require('../models/Shipment');
+const Vehicle = require('../models/Vehicle');
 const Escrow = require('../models/Escrow');
 const matchingService = require('../services/matchingService');
 const offerCascadeService = require('../services/offerCascadeService');
@@ -19,6 +19,10 @@ const {
 } = require('../services/flowControlService');
 const { claimBookingForTransporter } = require('../services/jobClaimService');
 const { isCashCollectionBooking } = require('../services/cashCommissionService');
+
+// The booking's owner (shipper/user) or an admin may run matching on it
+const canManageMatching = (booking, user) =>
+  user.userType === 'admin' || matchingService.bookingBelongsToUser(booking, user._id || user.id);
 
 /**
  * Manually trigger transporter matching for a booking
@@ -39,7 +43,7 @@ exports.findTransporters = async (req, res) => {
     }
 
     // Authorization check - only shipper or admin can trigger matching
-    if (booking.shipper.toString() !== req.user.id && req.user.userType !== 'admin') {
+    if (!canManageMatching(booking, req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Not authorized to trigger matching for this booking'
@@ -72,7 +76,7 @@ exports.findTransporters = async (req, res) => {
 
   } catch (error) {
     console.error('Error finding transporters:', error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: 'Error finding transporters',
       error: error.message
@@ -90,7 +94,7 @@ exports.getMatches = async (req, res) => {
 
     const booking = await Booking.findById(bookingId)
       .populate('matchResults.topMatches.transporter', 'fullName phone rating avatar')
-      .select('bookingReference status matchResults');
+      .select('bookingReference status matchResults user shipper');
 
     if (!booking) {
       return res.status(404).json({
@@ -100,7 +104,7 @@ exports.getMatches = async (req, res) => {
     }
 
     // Authorization check
-    if (booking.shipper && booking.shipper.toString() !== req.user.id && req.user.userType !== 'admin') {
+    if (!canManageMatching(booking, req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Not authorized to view matches for this booking'
@@ -151,7 +155,7 @@ exports.broadcastToTransporters = async (req, res) => {
     }
 
     // Authorization check
-    if (booking.shipper.toString() !== req.user.id && req.user.userType !== 'admin') {
+    if (!canManageMatching(booking, req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Not authorized'
@@ -186,7 +190,7 @@ exports.broadcastToTransporters = async (req, res) => {
 
   } catch (error) {
     console.error('Error broadcasting to transporters:', error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: 'Error broadcasting booking',
       error: error.message
@@ -328,66 +332,39 @@ exports.acceptJob = async (req, res) => {
     const transporter = await assertTransporterEligible(transporterId);
     assertBookingTransition(booking.status, 'transporter_assigned');
 
-    // Every job needs an approved, compliant vehicle the licence covers
-    const vehicle = req.body?.vehicleId
-      ? await assertVehicleAssignable(req.body.vehicleId, transporterId)
-      : await findAssignableVehicle(transporterId);
-    await assertLicenceCoversVehicles(transporter, [vehicle]);
+    // Every job needs an approved, compliant vehicle the licence covers; a
+    // multi-vehicle booking needs one per truck slot (one shipment each)
+    const { assignBookingShipments, bookingVehicleSlots } = require('./transporterController');
+    const slotCount = bookingVehicleSlots(booking).length;
+    const requested = [
+      ...(Array.isArray(req.body?.vehicleIds) ? req.body.vehicleIds : []),
+      ...(req.body?.vehicleId ? [req.body.vehicleId] : [])
+    ].filter(Boolean).map(id => id.toString());
+    const vehicleIds = [...new Set(requested)];
+    if (vehicleIds.length !== requested.length || vehicleIds.length > slotCount) {
+      return res.status(400).json({
+        success: false,
+        message: `This job needs ${slotCount} different vehicle(s)`
+      });
+    }
+    const vehicles = [];
+    for (const vehicleId of vehicleIds) {
+      vehicles.push(await assertVehicleAssignable(vehicleId, transporterId));
+    }
+    while (vehicles.length < slotCount) {
+      const vehicle = await findAssignableVehicle(transporterId, { excludeIds: [...vehicleIds] });
+      vehicles.push(vehicle);
+      vehicleIds.push(vehicle._id.toString());
+    }
+    await assertLicenceCoversVehicles(transporter, vehicles);
 
     // Assign transporter to booking (atomic, so only one transporter can win the job)
     await claimBookingForTransporter(booking, transporterId, { matchedAt: new Date() });
 
-    let shipments = await Shipment.find({ booking: booking._id });
-    if (shipments.length > 0) {
-      shipments = await Promise.all(shipments.map(async shipment => {
-        shipment.transporter = transporterId;
-        shipment.status = 'assigned';
-        await shipment.save();
-        return shipment;
-      }));
-    } else {
-      const vehicleRows = booking.bookingType === 'multiple' && booking.vehicles?.length > 0
-        ? booking.vehicles
-        : [null];
-
-      shipments = await Promise.all(vehicleRows.map((vehicleRow, index) => Shipment.create({
-        bookingReference: booking.bookingReference,
-        booking: booking._id,
-        shipper: booking.shipper || booking.user,
-        transporter: transporterId,
-        vehicle: vehicleRow?.vehicle || vehicle._id,
-        assignedDriver: vehicleRow?.vehicle ? undefined : vehicle.assignedDriver,
-        status: 'assigned',
-        cargoDetails: vehicleRow ? {
-          type: booking.cargoDetails?.type || vehicleRow.vehicleType || 'cargo',
-          weight: vehicleRow.weight || booking.cargoDetails?.weight || 0,
-          value: booking.cargoDetails?.value,
-          description: vehicleRow.description || booking.cargoDetails?.description,
-          specialInstructions: booking.cargoDetails?.specialInstructions,
-          photos: booking.cargoDetails?.photos
-        } : booking.cargoDetails,
-        route: booking.route,
-        pricing: {
-          total: booking.pricing?.totals?.total,
-          platformFee: booking.pricing?.totals?.platformTotal,
-          insurance: booking.pricing?.totals?.insuranceTotal,
-          currency: booking.pricing?.currency || 'USD'
-        },
-        insurance: booking.insurance,
-        origin: booking.origin,
-        destination: booking.destination,
-        amount: booking.totalAmount,
-        transporterEarnings: booking.pricing?.totals?.transporterTotal,
-        schedule: {
-          pickupDate: booking.route?.pickup?.date,
-          deliveryDate: booking.route?.delivery?.date
-        },
-        statusHistory: [{
-          status: 'assigned',
-          notes: vehicleRow ? `Vehicle slot ${index + 1} assigned` : 'Shipment assigned'
-        }]
-      })));
-    }
+    // Same shipment assignment as the transporter app: vehicle, driver and money
+    // share on every shipment, the shipment from payment reused
+    const shipments = await assignBookingShipments(booking, transporterId, { vehicleIds });
+    await Vehicle.updateMany({ _id: { $in: vehicleIds } }, { status: 'in_use' });
 
     try {
       const escrow = await Escrow.findOne({ booking: booking._id });

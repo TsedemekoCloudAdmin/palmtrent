@@ -663,7 +663,23 @@ const bookingSchema = new mongoose.Schema({
     },
     cancelledAt: {
       type: Date
+    },
+    cancelledByRole: {
+      type: String
     }
+  },
+
+  // Lifecycle timestamps written by the accept, pickup, delivery and completion
+  // steps (ratings and POD duration read them).
+  timeline: {
+    transporterAssignedAt: Date,
+    enRoutePickupAt: Date,
+    pickedUpAt: Date,
+    inTransitAt: Date,
+    arrivedDeliveryAt: Date,
+    deliveredAt: Date,
+    completedAt: Date,
+    cancelledAt: Date
   },
 
   // Linked shipments
@@ -725,7 +741,7 @@ bookingSchema.pre('save', function(next) {
         this.paymentConfirmedAt;
 
       // Exception: Cash methods can proceed if status is explicitly set (manual approval)
-      const isCashMethod = ['cash_on_pickup', 'cashOnPickup', 'cash_on_delivery', 'cashOnDelivery'].includes(this.payment?.method);
+      const isCashMethod = ['cash', 'cash_on_pickup', 'cashOnPickup', 'cash_on_delivery', 'cashOnDelivery'].includes(this.payment?.method);
 
       if (!isPaymentConfirmed && !isCashMethod) {
         const error = new Error(

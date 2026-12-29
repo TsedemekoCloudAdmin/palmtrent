@@ -1,6 +1,9 @@
 jest.mock('../models/Shipment', () => ({
   findById: jest.fn()
 }));
+jest.mock('../models/Booking', () => ({
+  findOneAndUpdate: jest.fn().mockResolvedValue(null)
+}));
 jest.mock('../services/notificationService', () => ({
   notifyShipmentStatus: jest.fn().mockResolvedValue(undefined)
 }));

@@ -5,7 +5,11 @@ const User = require('../models/User');
 const Driver = require('../models/Driver');
 const Vehicle = require('../models/Vehicle');
 const { validationResult } = require('express-validator');
-const { assertShipmentTransition, assertVehicleAssignable } = require('../services/flowControlService');
+const {
+  assertShipmentTransition,
+  assertVehicleAssignable,
+  bookingStatusesLeadingTo
+} = require('../services/flowControlService');
 
 const ACTIVE_SHIPMENT_STATUSES = ['assigned', 'en_route_pickup', 'picked_up', 'in_transit', 'arrived_delivery'];
 const { recordAudit } = require('../services/auditService');
@@ -66,7 +70,7 @@ const canReadShipment = (shipment, user) => {
 const getReadablePODShipment = async (shipmentId, user) => {
   const shipment = await Shipment.findById(shipmentId).populate('booking');
   if (!shipment) return { shipment: null, status: 404, message: 'Shipment not found' };
-  if (!canReadShipment(shipment, user)) {
+  if (!canReadShipment(shipment, user) && !(await canAccessShipment(shipment, user))) {
     return { shipment: null, status: 403, message: 'Not authorized to access this shipment' };
   }
   if (!shipment.booking && shipment.bookingReference) {
@@ -79,6 +83,44 @@ const getReadablePODShipment = async (shipmentId, user) => {
     return { shipment: null, status: 409, message: 'Proof of delivery evidence has not been confirmed' };
   }
   return { shipment };
+};
+
+// Tracking progress (percent) for every shipment status
+const TRACKING_PROGRESS = {
+  pending_payment: 0,
+  payment_confirmed: 10,
+  matched: 20,
+  assigned: 25,
+  en_route_pickup: 35,
+  picked_up: 50,
+  in_transit: 65,
+  incident: 65,
+  arrived_delivery: 85,
+  delivered: 95,
+  completed: 100,
+  cancelled: 0
+};
+
+// Statuses the generic status endpoint may set. Pickup and delivery need their
+// checklists; cancelling goes through the booking (refund, re-matching) and
+// completion follows escrow settlement.
+const DIRECT_STATUS_UPDATES = ['en_route_pickup', 'in_transit', 'arrived_delivery', 'incident'];
+const BOOKING_TIMELINE_FIELD = {
+  en_route_pickup: 'enRoutePickupAt',
+  in_transit: 'inTransitAt',
+  arrived_delivery: 'arrivedDeliveryAt'
+};
+
+const invalidCoordinates = (latitude, longitude) => {
+  if ([latitude, longitude].some(value => value === undefined || value === null || value === '')) {
+    return 'latitude and longitude are required';
+  }
+  const lat = Number(latitude);
+  const lng = Number(longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return 'latitude and longitude must be valid coordinates';
+  }
+  return null;
 };
 
 // Get all active shipments for user
@@ -271,26 +313,7 @@ exports.trackShipment = async (req, res) => {
     }
 
     // Calculate progress based on status and tracking
-    let progress = 0;
-    switch (shipment.status) {
-      case 'payment_confirmed':
-        progress = 10;
-        break;
-      case 'matched':
-        progress = 30;
-        break;
-      case 'in_transit':
-        progress = 60;
-        break;
-      case 'delivered':
-        progress = 90;
-        break;
-      case 'completed':
-        progress = 100;
-        break;
-      default:
-        progress = 0;
-    }
+    const progress = TRACKING_PROGRESS[shipment.status] ?? 0;
 
     res.status(200).json({
       success: true,
@@ -323,6 +346,11 @@ exports.updateLocation = async (req, res) => {
   try {
     const { latitude, longitude, note } = req.body;
 
+    const coordinatesError = invalidCoordinates(latitude, longitude);
+    if (coordinatesError) {
+      return res.status(400).json({ success: false, message: coordinatesError });
+    }
+
     const shipment = await Shipment.findById(req.params.id);
 
     if (!shipment) {
@@ -340,17 +368,23 @@ exports.updateLocation = async (req, res) => {
       });
     }
 
+    if (['delivered', 'completed', 'cancelled'].includes(shipment.status)) {
+      return res.status(409).json({ success: false, message: 'This shipment is no longer being tracked' });
+    }
+
+    const coordinates = [Number(longitude), Number(latitude)];
+
     // Update current location
     shipment.currentLocation = {
       type: 'Point',
-      coordinates: [longitude, latitude]
+      coordinates
     };
 
     // Add to tracking history
     shipment.tracking.push({
       location: {
         type: 'Point',
-        coordinates: [longitude, latitude]
+        coordinates
       },
       timestamp: new Date(),
       event: 'location_updated',
@@ -411,15 +445,27 @@ exports.updateStatus = async (req, res) => {
       });
     }
 
+    if (!DIRECT_STATUS_UPDATES.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: status === 'cancelled'
+          ? 'Cancel the booking instead (POST /bookings/:id/cancel) so refunds and re-matching run.'
+          : `Status must be one of: ${DIRECT_STATUS_UPDATES.join(', ')}`
+      });
+    }
+
     const oldStatus = shipment.status;
     assertShipmentTransition(oldStatus, status);
     shipment.status = status;
     
     // Update specific timestamps based on status
-    if (status === 'in_transit') {
+    shipment.schedule = shipment.schedule || {};
+    if (status === 'in_transit' && !shipment.schedule.actualPickupTime) {
       shipment.schedule.actualPickupTime = new Date();
-    } else if (status === 'delivered') {
-      shipment.schedule.actualDeliveryTime = new Date();
+    }
+    const timelineField = BOOKING_TIMELINE_FIELD[status];
+    if (timelineField) {
+      shipment.timeline = { ...(shipment.timeline || {}), [timelineField]: new Date() };
     }
 
     // Add status history
@@ -430,6 +476,21 @@ exports.updateStatus = async (req, res) => {
     });
 
     await shipment.save();
+
+    // Keep the booking in step with its most advanced shipment (never backwards)
+    if (timelineField && oldStatus !== status) {
+      try {
+        await Booking.findOneAndUpdate(
+          {
+            bookingReference: shipment.bookingReference,
+            status: { $in: bookingStatusesLeadingTo(status) }
+          },
+          { status, [`timeline.${timelineField}`]: new Date() }
+        );
+      } catch (bookingError) {
+        console.error('Booking status sync error:', bookingError);
+      }
+    }
 
     // Push a lifecycle notification to the shipper (and transporter where relevant).
     // Fire-and-forget: a notification failure must not fail the status update.
@@ -446,7 +507,7 @@ exports.updateStatus = async (req, res) => {
     });
   } catch (error) {
     console.error('Error updating status:', error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: 'Error updating shipment status',
       error: error.message
@@ -532,10 +593,19 @@ exports.assignVehicle = async (req, res) => {
 exports.createShipment = async (req, res) => {
   try {
     const user = req.user;
-    const shipmentData = req.body;
+    const shipmentData = { ...(req.body || {}) };
+
+    // Shipments are created from paid or accepted bookings; this manual route is
+    // for Palmtrent staff only
+    if (user.userType !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Shipments are created from bookings. Create a booking instead.'
+      });
+    }
 
     // Add shipper to shipment data
-    shipmentData.shipper = user._id;
+    shipmentData.shipper = shipmentData.shipper || user._id;
 
     const shipment = await Shipment.create(shipmentData);
 
@@ -666,12 +736,26 @@ exports.rateShipment = async (req, res) => {
       return res.status(400).json({ success: false, message: 'No counterparty available to rate' });
     }
 
+    const score = Number(rating);
+    if (!Number.isFinite(score) || score < 1 || score > 5) {
+      return res.status(400).json({ success: false, message: 'Rating must be a number from 1 to 5' });
+    }
+
+    // Same rules as the ratings API: after delivery, once per booking, in the window
+    if (!shipment.booking) {
+      return res.status(409).json({ success: false, message: 'Only shipments that belong to a booking can be rated' });
+    }
+    const eligibility = await Rating.canRate(shipment.booking, userId);
+    if (!eligibility.canRate) {
+      return res.status(400).json({ success: false, message: eligibility.reason });
+    }
+
     const ratingDoc = await Rating.create({
       booking: shipment.booking,
       rater: { user: userId, role: isShipper ? 'shipper' : 'transporter' },
       ratee: { user: ratee, role: isShipper ? 'transporter' : 'shipper' },
-      overallRating: Number(rating),
-      review: { text: review || comment || '' },
+      overallRating: score,
+      review: { text: String(review || comment || '').slice(0, 1000) },
       tripDetails: {
         distance: shipment.route?.distance,
         origin: shipment.route?.pickup?.address || shipment.origin,
@@ -681,8 +765,14 @@ exports.rateShipment = async (req, res) => {
       }
     });
 
-    shipment.rating = Number(rating);
-    await shipment.save();
+    // The shipment's own score is the shipper's rating of the transporter
+    // (transporter dashboards average it)
+    if (isShipper) {
+      shipment.rating = score;
+      shipment.ratedAt = new Date();
+      await shipment.save();
+    }
+    await require('./ratingController').updateUserRating(ratee);
 
     await recordAudit({
       actor: req.user,
@@ -699,6 +789,12 @@ exports.rateShipment = async (req, res) => {
 
     res.status(201).json({ success: true, message: 'Rating submitted', data: ratingDoc });
   } catch (error) {
+    if (error?.code === 11000) {
+      return res.status(409).json({ success: false, message: 'Already rated this booking' });
+    }
+    if (error?.name === 'ValidationError') {
+      return res.status(400).json({ success: false, message: error.message });
+    }
     res.status(500).json({ success: false, message: 'Failed to submit rating', error: error.message });
   }
 };
