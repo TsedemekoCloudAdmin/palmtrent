@@ -23,7 +23,8 @@ jest.mock('../controllers/vehicleController', () => ({
   recommend: jest.fn(),
   uploadVehiclePhoto: jest.fn(),
   getVehiclePhotos: jest.fn(),
-  deleteVehiclePhoto: jest.fn()
+  deleteVehiclePhoto: jest.fn(),
+  addVehicleDocument: jest.fn()
 }));
 
 jest.mock('../controllers/trailerController', () => ({
@@ -65,6 +66,7 @@ jest.mock('../controllers/paymentController', () => ({
     handler: 'getPaymentByReference',
     reference: req.params.reference
   })),
+  getProofOfPayment: jest.fn(),
   checkPaymentExpiry: jest.fn(),
   initiateAgentPayment: jest.fn(),
   verifyAgentPayment: jest.fn(),

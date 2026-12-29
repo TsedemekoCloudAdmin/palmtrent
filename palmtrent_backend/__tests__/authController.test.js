@@ -75,7 +75,8 @@ test('register bypasses phone verification when SMS delivery is disabled for tes
     password: 'password123',
     userType: 'shipper',
     roles: ['shipper'],
-    isPhoneVerified: true
+    isPhoneVerified: true,
+    isEmailVerified: false
   });
   expect(res.status).toHaveBeenCalledWith(201);
   expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
