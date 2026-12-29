@@ -185,10 +185,20 @@ exports.getProfile = async (req, res) => {
 // Update corporate profile
 exports.updateProfile = async (req, res) => {
   try {
-    const updates = { ...req.body };
-    // Invoicing terms and billing holds are set by Palmtrent finance only.
-    delete updates.invoicing;
-    delete updates.billingHold;
+    // Company details only. Credit, terms, status, invoicing, verification, team
+    // and API access are set by Palmtrent or through their own endpoints.
+    const PROFILE_FIELDS = [
+      'companyName', 'registrationNumber', 'taxId', 'companyType', 'industry',
+      'yearEstablished', 'numberOfEmployees', 'billingAddress', 'contactPerson',
+      'billingContact', 'preferredPaymentMethod'
+    ];
+    const updates = {};
+    PROFILE_FIELDS.forEach(field => {
+      if (req.body[field] !== undefined) updates[field] = req.body[field];
+    });
+    if (req.body.settings?.autoApproveBookings !== undefined) {
+      updates['settings.autoApproveBookings'] = Boolean(req.body.settings.autoApproveBookings);
+    }
 
     const corporateAccount = await CorporateAccount.findOneAndUpdate(
       {
@@ -650,7 +660,8 @@ exports.updateBillingInfo = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Corporate account not found' });
     }
 
-    ['paymentTerms', 'creditLimit', 'billingAddress', 'billingContact', 'preferredPaymentMethod'].forEach(field => {
+    // Payment terms and credit limit are granted by Palmtrent finance, not self-set
+    ['billingAddress', 'billingContact', 'preferredPaymentMethod'].forEach(field => {
       if (req.body[field] !== undefined) corporateAccount[field] = req.body[field];
     });
 

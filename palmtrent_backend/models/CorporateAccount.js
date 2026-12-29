@@ -96,7 +96,8 @@ const corporateAccountSchema = new mongoose.Schema({
   },
   verification: {
     documents: [{
-      type: String, // URL to document
+      // URL to document; wrapped so Mongoose reads this as a field, not as an array of strings
+      type: { type: String },
       documentType: String,
       originalName: String,
       storageKey: String,
