@@ -99,7 +99,9 @@
       "Bash(node -e ' *)",
       "Bash(echo \"exit=$?\")",
       "Bash(MAPBOX_ACCESS_TOKEN=pk.eyJ1IjoicGFsbXRyZW50IiwiYSI6ImNtcHpwOTRmYjA3ZjMycHM5Z212dXFsYTkifQ.TvESEQoV3kXXBqxOzd_Wfw NOMINATIM_CONTACT_EMAIL=test@palmtrent.com node -e ' *)",
-      "Bash(git add *)"
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git push *)"
     ],
     "additionalDirectories": [
       "c:\\Users\\sethm\\ngrok\\logs\\palmtrent\\palmtrent_backend\\models",
