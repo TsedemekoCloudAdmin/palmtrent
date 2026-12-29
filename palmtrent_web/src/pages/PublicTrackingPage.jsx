@@ -87,14 +87,14 @@ const PublicTrackingPage = () => {
               <div className="route-summary-card">
                 <MapPin size={22} />
                 <div>
-                  <span>Pickup</span>
+                  <span>{tracking.kind === 'courier' ? 'From depot' : 'Pickup'}</span>
                   <strong>{getAddress(pickup)}</strong>
                 </div>
               </div>
               <div className="route-summary-card">
                 <Package size={22} />
                 <div>
-                  <span>Delivery</span>
+                  <span>{tracking.kind === 'courier' ? 'To depot' : 'Delivery'}</span>
                   <strong>{getAddress(delivery)}</strong>
                 </div>
               </div>
@@ -115,8 +115,8 @@ const PublicTrackingPage = () => {
                 <ol>
                   {events.map((event, index) => (
                     <li key={event._id || event.id || index}>
-                      <strong>{event.status || event.title || 'Update'}</strong>
-                      <span>{event.location?.address || event.description || event.notes || 'Shipment update recorded'}</span>
+                      <strong>{String(event.status || event.event || event.title || 'Update').replace(/_/g, ' ')}</strong>
+                      <span>{event.note || event.location?.address || event.description || event.notes || 'Shipment update recorded'}</span>
                       {(event.timestamp || event.createdAt) && (
                         <time>{new Date(event.timestamp || event.createdAt).toLocaleString()}</time>
                       )}

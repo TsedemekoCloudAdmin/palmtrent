@@ -375,7 +375,7 @@ const OverviewTab = ({ setActiveNav }) => {
                     <td><span className="booking-id">{booking.id}</span></td>
                     <td>{booking.route}</td>
                     <td>{booking.bookedBy}</td>
-                    <td><span className={`status-badge status-${booking.status.replace('_', '-')}`}>{booking.status.replace('_', ' ')}</span></td>
+                    <td><span className={`status-badge status-${booking.status.replace(/_/g, '-')}`}>{booking.status.replace(/_/g, ' ')}</span></td>
                     <td className="amount">${booking.amount}</td>
                   </tr>
                 ))}
@@ -611,7 +611,7 @@ const BookingsTab = () => {
                 <td>{booking.route}</td>
                 <td>{booking.bookedBy}</td>
                 <td>{booking.driver}</td>
-                <td><span className={`status-badge status-${booking.status.replace('_', '-')}`}>{booking.status.replace('_', ' ')}</span></td>
+                <td><span className={`status-badge status-${booking.status.replace(/_/g, '-')}`}>{booking.status.replace(/_/g, ' ')}</span></td>
                 <td className="amount">${booking.amount}</td>
                 <td>
                   <div className="action-btns">
@@ -699,8 +699,8 @@ const TeamTab = () => {
         const user = member.user || member;
         return {
           id: user._id,
-          name: user.fullName || user.email,
-          email: user.email,
+          name: user.fullName || user.email || user.phone || 'Team member',
+          email: user.email || '',
           role: member.role || user.corporateRole || 'viewer',
           permissions: member.permissions || TEAM_ROLE_DEFAULT_PERMISSIONS[member.role || 'viewer'] || [],
           bookings: user.bookingCount || 0,
@@ -831,7 +831,7 @@ const TeamTab = () => {
         {teamMembers.map(member => (
           <div key={member.id} className="team-card">
             <div className="team-card-header">
-              <div className="member-avatar">{member.name.split(' ').map(n => n[0]).join('')}</div>
+              <div className="member-avatar">{String(member.name || '').split(' ').filter(Boolean).map(n => n[0]).join('').slice(0, 2)}</div>
               <span className={`member-status ${member.status}`}>{member.status}</span>
             </div>
             <h3 className="member-name">{member.name}</h3>

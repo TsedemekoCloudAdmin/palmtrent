@@ -541,9 +541,10 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
         setUsers(response.data.map(u => ({
           id: u._id,
           fullName: u.fullName || u.companyName || 'N/A',
-          email: u.email,
+          // Phone-only accounts have no email; the search and list call string methods on it
+          email: u.email || '',
           phone: u.phone,
-          userType: u.userType,
+          userType: u.userType || '',
           roles: u.roles || (u.userType && !['admin', 'clerk'].includes(u.userType) ? [u.userType] : []),
           platformRole: u.platformRole || '',
           isPlatformStaff: u.isPlatformStaff || ['admin', 'clerk'].includes(u.userType),
@@ -554,7 +555,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
           verified: u.isVerified || false,
           verification: u.verification || {},
           governmentId: u.governmentId || u.verification?.personalInfo?.idNumber || '',
-          rating: u.rating?.average || 0,
+          rating: Number(u.rating?.average) || 0,
           totalBookings: u.totalBookings || 0,
           joinDate: u.createdAt,
           lastActive: u.lastLogin || u.updatedAt
@@ -846,6 +847,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
   };
 
   const updateSelectedUserStatus = async (status) => {
+    if (status !== 'active' && !window.confirm(`Mark ${selectedUser.fullName} ${status}? They will not be able to use their account.`)) return;
     try {
       await adminAPI.updateUser(selectedUser.id, { status });
       closeUserModal();
@@ -881,6 +883,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
   };
 
   const updateUserStatus = async (user, status) => {
+    if (status !== 'active' && !window.confirm(`Mark ${user.fullName} ${status}? They will not be able to use their account.`)) return;
     try {
       await adminAPI.updateUser(user.id, { status });
       await loadUsers();
@@ -993,7 +996,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
                       <div className="type-badge">
                         {getUserTypeIcon(user.userType)}
                         <span>
-                          {user.platformRole || user.userType.replace('_', ' ')}
+                          {user.platformRole || user.userType.replace(/_/g, ' ')}
                           {user.roles?.length ? ` (${user.roles.map(role => role.replace('_', ' ')).join(', ')})` : ''}
                         </span>
                       </div>
@@ -1079,7 +1082,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
                 </div>
                 <div className="user-profile-info">
                   <h3>{selectedUser.fullName}</h3>
-                  <p className="user-type-label">{selectedUser.userType.replace('_', ' ')}</p>
+                  <p className="user-type-label">{selectedUser.userType.replace(/_/g, ' ')}</p>
                   {getStatusBadge(selectedUser.status)}
                 </div>
               </div>
@@ -3284,7 +3287,7 @@ const DisputesView = ({ onDisputesChanged }) => {
               <div className="dispute-details">
                 <div className="dispute-type">
                   <AlertCircle className="icon" />
-                  <span>{dispute.type.replace('_', ' ')}</span>
+                  <span>{dispute.type.replace(/_/g, ' ')}</span>
                 </div>
                 {dispute.amount > 0 && (
                   <div className="dispute-amount">
@@ -3345,7 +3348,7 @@ const DisputesView = ({ onDisputesChanged }) => {
                 </div>
                 <div className="detail-row">
                   <label>Type:</label>
-                  <span>{selectedDispute.type.replace('_', ' ')}</span>
+                  <span>{selectedDispute.type.replace(/_/g, ' ')}</span>
                 </div>
                 <div className="detail-row">
                   <label>Claim Amount:</label>
@@ -3750,23 +3753,40 @@ const MonetizationView = () => {
     }
   };
 
-  const togglePlan = async (plan) => {
-    await adminAPI.updatePlan(plan._id, { active: !plan.active });
-    await loadMonetization();
+  // Shared by the one-click actions below: confirm, run, reload, report the outcome
+  const runMonetizationAction = async (confirmText, action, doneText) => {
+    if (confirmText && !window.confirm(confirmText)) return;
+    try {
+      setMonetizationMessage('');
+      await action();
+      await loadMonetization();
+      if (doneText) setMonetizationMessage(doneText);
+    } catch (error) {
+      setMonetizationMessage(error.message || 'Unable to update monetization settings.');
+    }
   };
 
-  const toggleRule = async (rule) => {
-    await adminAPI.updateCommissionRule(rule._id, { enabled: !rule.enabled });
-    await loadMonetization();
-  };
+  const togglePlan = (plan) => runMonetizationAction(
+    plan.active ? `Disable the ${plan.name || 'selected'} plan? New customers will no longer be able to choose it.` : null,
+    () => adminAPI.updatePlan(plan._id, { active: !plan.active }),
+    plan.active ? 'Plan disabled.' : 'Plan enabled.'
+  );
 
-  const updateSubscriptionStatus = async (subscription, status) => {
-    await adminAPI.updateSubscription(subscription._id, { status });
-    await loadMonetization();
-  };
+  const toggleRule = (rule) => runMonetizationAction(
+    rule.enabled ? `Disable the ${rule.name || 'selected'} commission rule?` : null,
+    () => adminAPI.updateCommissionRule(rule._id, { enabled: !rule.enabled }),
+    rule.enabled ? 'Commission rule disabled.' : 'Commission rule enabled.'
+  );
 
-  const markSubscriptionPaid = async (subscription) => {
-    await adminAPI.updateSubscription(subscription._id, {
+  const updateSubscriptionStatus = (subscription, status) => runMonetizationAction(
+    status === 'active' ? null : `Mark this subscription ${status}? The subscriber loses plan access.`,
+    () => adminAPI.updateSubscription(subscription._id, { status }),
+    `Subscription ${status}.`
+  );
+
+  const markSubscriptionPaid = (subscription) => runMonetizationAction(
+    'Record this subscription as paid and activate it? Only do this when the money has been received.',
+    () => adminAPI.updateSubscription(subscription._id, {
       status: 'active',
       payment: {
         ...(subscription.payment || {}),
@@ -3774,9 +3794,9 @@ const MonetizationView = () => {
         paidAt: new Date().toISOString(),
         reference: subscription.payment?.reference || `ADMIN-${Date.now()}`
       }
-    });
-    await loadMonetization();
-  };
+    }),
+    'Subscription marked paid.'
+  );
 
   const saveManagedSubscription = async () => {
     if (!subscriptionForm.user || !subscriptionForm.plan) {
@@ -4614,11 +4634,18 @@ const InsuranceView = () => {
   };
 
   const toggleProvider = async (provider) => {
-    await adminAPI.updateInsuranceProvider(provider._id, {
-      ...hydrateInsuranceProviderForm(provider),
-      active: provider.active === false
-    });
-    await loadProviders();
+    const disabling = provider.active !== false;
+    if (disabling && !window.confirm(`Disable ${provider.name || 'this insurer'}? Its cover will no longer be offered on new bookings.`)) return;
+    try {
+      await adminAPI.updateInsuranceProvider(provider._id, {
+        ...hydrateInsuranceProviderForm(provider),
+        active: provider.active === false
+      });
+      await loadProviders();
+      setMessage(disabling ? 'Insurer disabled.' : 'Insurer enabled.');
+    } catch (error) {
+      setMessage(error.message || 'Unable to update insurance provider.');
+    }
   };
 
   return (
@@ -6000,6 +6027,18 @@ const PricingSettings = () => {
   };
 
   const save = async () => {
+    // A cleared box would be saved as null and break quoting for that fee
+    const invalid = PRICING_SECTIONS.flatMap(section => section.fields)
+      .filter(([path]) => {
+        const value = getPath(config, path);
+        if (value === undefined || value === null) return false;
+        return value === '' || !Number.isFinite(Number(value)) || Number(value) < 0;
+      })
+      .map(([, label]) => label);
+    if (invalid.length) {
+      setMessage(`Enter a number (0 or more) for: ${invalid.join(', ')}`);
+      return;
+    }
     try {
       setSaving(true);
       setMessage('');

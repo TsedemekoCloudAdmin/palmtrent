@@ -32,6 +32,8 @@ const getRoleHomePath = (user) => {
   switch (user?.userType) {
     case 'admin':
       return '/admin';
+    case 'clerk':
+      return '/courier';
     case 'corporate':
       return '/corp';
     case 'trailer_owner':
@@ -52,7 +54,10 @@ const LandingPage = () => {
   const [isYearly, setIsYearly] = useState(false);
 
   // Modal states
-  const [showLoginModal, setShowLoginModal] = useState(false);
+  // An ended session sends people to /?login=1 so the sign-in form opens.
+  const [showLoginModal, setShowLoginModal] = useState(
+    () => typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('login')
+  );
   const [showRegisterModal, setShowRegisterModal] = useState(false);
   const [showTrackingModal, setShowTrackingModal] = useState(false);
 
@@ -136,7 +141,14 @@ const LandingPage = () => {
     setAuthLoading(true);
 
     try {
-      const response = await authAPI.login(loginForm.email, loginForm.password);
+      // Staff-created accounts (drivers, clerks) often sign in with a mobile number
+      const identifier = String(loginForm.email || '').trim();
+      const isPhone = !identifier.includes('@');
+      const response = await authAPI.login(
+        isPhone ? '' : identifier,
+        loginForm.password,
+        isPhone ? normalizeZimbabwePhone(identifier) : undefined
+      );
       if (response.token || response.data?.token) {
         setShowLoginModal(false);
         const currentUser = authAPI.getCurrentUser();
@@ -841,12 +853,13 @@ const LandingPage = () => {
 
             <form onSubmit={handleLogin} className="auth-form">
               <div className="form-group">
-                <label>Email Address</label>
+                <label>Email or Mobile Number</label>
                 <div className="input-with-icon">
                   <Mail className="icon" />
                   <input
-                    type="email"
-                    placeholder="Enter your email"
+                    type="text"
+                    autoComplete="username"
+                    placeholder="you@example.com or 077 123 4567"
                     value={loginForm.email}
                     onChange={(e) => setLoginForm(prev => ({ ...prev, email: e.target.value }))}
                     required

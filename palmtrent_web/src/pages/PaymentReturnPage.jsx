@@ -19,8 +19,12 @@ const PaymentReturnPage = () => {
         return '/admin';
       case 'corporate':
         return '/corp';
+      case 'clerk':
+        return '/courier';
       case 'trailer_owner':
+      case 'rental_owner':
       case 'transporter':
+      case 'driver':
         return '/fleet';
       case 'shipper':
       default:

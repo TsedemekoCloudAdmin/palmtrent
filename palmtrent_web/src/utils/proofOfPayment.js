@@ -12,8 +12,13 @@ const money = (amount, currency = 'USD') => {
   return `${currency} ${Number.isFinite(n) ? n.toFixed(2) : '0.00'}`;
 };
 
-const row = (label, value) => value
-  ? `<tr><td class="label">${label}</td><td class="value">${value}</td></tr>`
+// Names, emails and references come from user input. The receipt window shares
+// this origin (and its stored token), so everything printed is escaped.
+const esc = (value) => String(value == null ? '' : value)
+  .replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const row = (label, value, { html = false } = {}) => value
+  ? `<tr><td class="label">${label}</td><td class="value">${html ? value : esc(value)}</td></tr>`
   : '';
 
 export const buildProofOfPaymentHtml = (data = {}) => {
@@ -35,11 +40,11 @@ export const buildProofOfPaymentHtml = (data = {}) => {
     .amount { color: ${NAVY}; font-size: 22px; font-weight: 800; }
     .footer { margin-top: 32px; color: #9ca3af; font-size: 12px; text-align: center; }
   </style></head><body>
-  <div class="header"><div class="brand">${p.name || 'Palmtrent'}</div><div class="subtitle">${p.description || 'Logistics Marketplace'}</div></div>
+  <div class="header"><div class="brand">${esc(p.name || 'Palmtrent')}</div><div class="subtitle">${esc(p.description || 'Logistics Marketplace')}</div></div>
   <div class="paid-badge">&#10003; Payment Received</div>
   <div class="title">Proof of Payment</div>
   <table>
-    ${row('Amount Paid', `<span class="amount">${money(data.amountPaid, data.currency)}</span>`)}
+    ${row('Amount Paid', `<span class="amount">${esc(money(data.amountPaid, data.currency))}</span>`, { html: true })}
     ${row('Payment Method', prettyMethod(data.paymentMethod))}
     ${row('Transaction Reference', data.transactionReference)}
     ${row('Invoice Number', data.invoiceNumber)}
@@ -48,7 +53,7 @@ export const buildProofOfPaymentHtml = (data = {}) => {
   </table>
   <div class="title">Customer</div>
   <table>${row('Name', c.name)}${row('Phone', c.phone)}${row('Email', c.email)}</table>
-  <div class="footer">This is a system-generated receipt from ${p.name || 'Palmtrent'}.${p.supportEmail ? ` Questions? ${p.supportEmail}` : ''}</div>
+  <div class="footer">This is a system-generated receipt from ${esc(p.name || 'Palmtrent')}.${p.supportEmail ? ` Questions? ${esc(p.supportEmail)}` : ''}</div>
   <script>window.onload = function () { window.print(); };</script>
   </body></html>`;
 };

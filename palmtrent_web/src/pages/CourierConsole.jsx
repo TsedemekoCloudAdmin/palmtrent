@@ -44,28 +44,43 @@ export default function CourierConsole() {
   const [label, setLabel] = useState(null);
   const [showCreate, setShowCreate] = useState(false);
   const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
 
   const loadList = useCallback(async () => {
     const params = {};
     if (filter === 'myday') { params.mine = 'true'; params.today = 'true'; }
     else if (filter) params.status = filter;
     if (search.trim()) params.search = search.trim();
-    const r = await courierAPI.listShipments(params);
-    setShipments(r.data || []);
-    setSummary(filter === 'myday' ? r.summary : null);
+    try {
+      const r = await courierAPI.listShipments(params);
+      setShipments(r.data || []);
+      setSummary(filter === 'myday' ? r.summary : null);
+    } catch (e) {
+      setMsg(e.message || 'Could not load shipments');
+    }
   }, [filter, search]);
 
-  useEffect(() => { loadList(); }, [loadList]);
+  // Wait for typing to pause before searching, instead of a request per key
+  useEffect(() => {
+    const h = setTimeout(() => { loadList(); }, 300);
+    return () => clearTimeout(h);
+  }, [loadList]);
 
   const openDetail = async (id) => {
-    const r = await courierAPI.getShipment(id);
-    setSelected(r.data);
-    setLabel(r.label);
-    setShowCreate(false);
+    try {
+      const r = await courierAPI.getShipment(id);
+      setSelected(r.data);
+      setLabel(r.label);
+      setShowCreate(false);
+    } catch (e) {
+      setMsg(e.message || 'Could not open shipment');
+    }
   };
 
   const runAction = async (fn, confirm) => {
+    if (busy) return;
     if (confirm && !window.confirm(confirm)) return;
+    setBusy(true);
     try {
       const result = await fn();
       await openDetail(selected._id);
@@ -73,6 +88,8 @@ export default function CourierConsole() {
       setMsg(result?.warning || result?.message || 'Updated.');
     } catch (e) {
       setMsg(e.message || 'Action failed');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -131,7 +148,7 @@ export default function CourierConsole() {
           {showCreate ? (
             <CreateForm onDone={async (id) => { setShowCreate(false); await loadList(); if (id) openDetail(id); }} />
           ) : selected ? (
-            <Detail shipment={selected} label={label} isAdmin={isAdmin} runAction={runAction} />
+            <Detail key={selected._id} shipment={selected} label={label} isAdmin={isAdmin} runAction={runAction} />
           ) : (
             <div style={{ ...s.panel }}><div style={{ color: '#64748b' }}>Select a shipment or create a new one.</div></div>
           )}
@@ -259,10 +276,10 @@ function CreateForm({ onDone }) {
 
   // The sender pays at hand-in: everything, or a deposit when the recipient will
   // pay the balance on collection (pay forward, collection only)
-  const charge = form.amount ? Number(form.amount) : Number(quote?.amount || 0);
+  const charge = form.amount ? (Number(form.amount) || 0) : Number(quote?.amount || 0);
   const payForward = form.paymentOption === 'pay_forward' && form.deliveryPreference === 'collection';
   const dueNow = payForward ? Math.round(charge * Number(quote?.payForwardDepositRate ?? 0.5) * 100) / 100 : charge;
-  const received = form.amountReceived === '' ? dueNow : Number(form.amountReceived);
+  const received = form.amountReceived === '' ? dueNow : (Number(form.amountReceived) || 0);
   const balanceOnCollection = Math.max(0, Math.round((charge - Math.min(received, charge)) * 100) / 100);
 
   const submit = async () => {
@@ -348,7 +365,7 @@ function CreateForm({ onDone }) {
           <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Billable weight</span><b>{quote.billableWeight} kg</b></div>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Base + per-kg</span><b>${quote.baseFee} + ${quote.weightCharge}</b></div>
           {quote.deliverySurcharge ? <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Delivery surcharge</span><b>${quote.deliverySurcharge}</b></div> : null}
-          <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid #cbd5e1', marginTop: 6, paddingTop: 6, fontSize: 18, color: '#0C2D48' }}><b>Charge</b><b>${form.amount ? Number(form.amount).toFixed(2) : quote.amount.toFixed(2)}</b></div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid #cbd5e1', marginTop: 6, paddingTop: 6, fontSize: 18, color: '#0C2D48' }}><b>Charge</b><b>${charge.toFixed(2)}</b></div>
         </div>
       )}
       <input style={s.input} placeholder={`Override amount (optional)${quote ? ` — auto $${quote.amount}` : ''}`} value={form.amount} onChange={(e) => set('amount', e.target.value)} />
@@ -460,7 +477,7 @@ function printLabel(label, copies = 1) {
   if (!label) return;
   const n = Math.max(1, Math.min(50, Number(copies) || 1));
   const isDelivery = label.deliveryPreference === 'delivery';
-  const esc = (t) => String(t == null ? '' : t).replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]));
+  const esc = (t) => String(t == null ? '' : t).replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c]));
   const oneLabel = (i) => `<div class="border" style="page-break-after:${i < n - 1 ? 'always' : 'auto'}">
       <div class="head"><span class="brand">PALMTRENT</span><span class="tag">${isDelivery ? 'DELIVER' : 'COLLECT'}</span></div>
       ${label.qrImageUrl ? `<div><img class="qr" src="${esc(label.qrImageUrl)}"/></div>` : ''}

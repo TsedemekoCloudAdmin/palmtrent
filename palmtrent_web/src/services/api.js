@@ -25,6 +25,16 @@ const getUser = () => {
 const setUser = (user) => localStorage.setItem('palmtrent_user', JSON.stringify(user));
 const removeUser = () => localStorage.removeItem('palmtrent_user');
 
+// There is no /login route: the sign-in modal lives on the landing page and
+// opens when the URL carries ?login=1.
+const LOGIN_PATH = '/?login=1';
+
+const endSession = () => {
+  removeToken();
+  removeUser();
+  window.location.href = LOGIN_PATH;
+};
+
 const authHeaders = () => {
   const token = getToken();
   return token ? { Authorization: `Bearer ${token}` } : {};
@@ -36,9 +46,7 @@ export const downloadAuthorizedBlob = async (url) => {
   });
 
   if (response.status === 401) {
-    removeToken();
-    removeUser();
-    window.location.href = '/login';
+    endSession();
     throw new Error('Session expired. Please login again.');
   }
 
@@ -83,15 +91,15 @@ const apiFetch = async (endpoint, options = {}) => {
     clearTimeout(timeoutId);
   }
 
-  // Handle 401 - unauthorized
-  if (response.status === 401) {
-    removeToken();
-    removeUser();
-    window.location.href = '/login';
+  const data = await response.json().catch(() => ({}));
+
+  // Handle 401 - unauthorized. A wrong password on sign-in also answers 401;
+  // that must reach the form as an error, not end a session that never began.
+  const isSignInRequest = /^\/auth\/(login|register)\b/.test(endpoint);
+  if (response.status === 401 && token && !isSignInRequest) {
+    endSession();
     throw new Error('Session expired. Please login again.');
   }
-
-  const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
     // Account provisioned with a temporary password must change it first.
@@ -109,10 +117,11 @@ const apiFetch = async (endpoint, options = {}) => {
 
 // Auth API
 export const authAPI = {
-  login: async (email, password) => {
+  // Signs in with an email address, or with a +263 mobile number when phone is given
+  login: async (email, password, phone) => {
     const response = await apiFetch('/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify(phone ? { phone, password } : { email, password }),
     });
 
     const token = response.token || response.data?.token;
@@ -171,7 +180,11 @@ export const authAPI = {
   logout: () => {
     removeToken();
     removeUser();
-    window.location.href = '/login';
+    sessionStorage.removeItem('palmtrent_pending_payment_reference');
+    sessionStorage.removeItem('palmtrent_pending_booking_reference');
+    sessionStorage.removeItem('palmtrent_pending_payment_context');
+    sessionStorage.removeItem('palmtrent_pending_subscription_name');
+    window.location.href = '/';
   },
 
   getProfile: () => apiFetch('/auth/me'),
@@ -181,6 +194,9 @@ export const authAPI = {
       method: 'POST',
       body: JSON.stringify({ currentPassword, newPassword }),
     });
+    // If the server rotates the token on a password change, keep the new one
+    const token = response.token || response.data?.token;
+    if (token) setToken(token);
     const current = getUser();
     if (current) setUser({ ...current, mustChangePassword: false });
     return response;
@@ -305,7 +321,7 @@ export const trackingAPI = {
   trackPublic: async (trackingId) => {
     const normalizedTrackingId = String(trackingId || '').trim();
     const response = await fetch(`${API_BASE_URL}/tracking/public/${encodeURIComponent(normalizedTrackingId)}`);
-    const data = await response.json();
+    const data = await response.json().catch(() => ({}));
 
     if (!response.ok) {
       throw new Error(data.message || 'Tracking not found');
@@ -643,18 +659,7 @@ export const corporateAPI = {
 
   getInvoiceById: (id) => apiFetch(`/corporate/invoices/${id}`),
 
-  downloadInvoice: async (id) => {
-    const response = await fetch(`${API_BASE_URL}/corporate/invoices/${id}/download`, {
-      headers: authHeaders(),
-    });
-
-    if (!response.ok) {
-      const data = await response.json().catch(() => ({}));
-      throw new Error(data.message || 'Unable to download invoice');
-    }
-
-    return response.blob();
-  },
+  downloadInvoice: (id) => downloadAuthorizedBlob(`/corporate/invoices/${id}/download`),
 
   getInvoiceHtml: (id) => downloadAuthorizedBlob(`/corporate/invoices/${id}/download?inline=1`)
     .then(blob => blob.text()),

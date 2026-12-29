@@ -1012,6 +1012,8 @@ const NewBookingTab = ({ setActiveNav }) => {
 
       sessionStorage.setItem('palmtrent_pending_payment_reference', payment.paymentReference);
       sessionStorage.setItem('palmtrent_pending_booking_reference', booking?.bookingReference || '');
+      // A subscription checkout left unfinished would otherwise label this as one
+      sessionStorage.setItem('palmtrent_pending_payment_context', 'booking');
       window.location.assign(redirectUrl);
     } catch (error) {
       console.error('Booking error:', error);

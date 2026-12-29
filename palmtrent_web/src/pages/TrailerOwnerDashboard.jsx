@@ -235,9 +235,10 @@ const TrailerOwnerDashboard = () => {
         loadSmallVehicles ? vehiclesAPI.getMine({ limit: 100 }) : Promise.resolve({ data: [] }),
         fleetAPI.getMyListings(),
         fleetAPI.getMyRentals(),
-        driversAPI.getAll({ limit: 100 }),
-        publicAPI.getMySubscription(),
-        fleetAPI.getStaff()
+        // Side panels: one refused or failing call must not blank the whole fleet view
+        driversAPI.getAll({ limit: 100 }).catch(() => ({ data: [] })),
+        publicAPI.getMySubscription().catch(() => ({ data: null })),
+        fleetAPI.getStaff().catch(() => ({ data: [] }))
       ]);
       const rawSmallVehicles = (vehicleResponse.data || []).filter(isSmallVehicleRecord);
       const smallVehicles = rawSmallVehicles.map(normalizeSmallVehicleAsset);

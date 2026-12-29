@@ -1,5 +1,5 @@
 import { lazy, Suspense } from 'react';
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import LandingPage from './pages/LandingPage';
 import './App.css';
 
@@ -37,8 +37,53 @@ const getRoleHomePath = (user) => {
   }
 };
 
+const readStoredUser = () => {
+  try {
+    return JSON.parse(localStorage.getItem('palmtrent_user') || 'null');
+  } catch {
+    return null;
+  }
+};
+
+const userHasRole = (user, allowed) => {
+  if (!user) return false;
+  const roles = new Set([user.userType, ...(user.roles || [])]);
+  if (['main_admin', 'admin'].includes(user.platformRole)) roles.add('admin');
+  return allowed.some(role => roles.has(role));
+};
+
+// Each dashboard is only for the account types that use it. Signed-out
+// visitors go to the sign-in form; signed-in users of another type go home.
+const RequireRole = ({ allow, path, children }) => {
+  const user = readStoredUser();
+  const token = localStorage.getItem('palmtrent_token');
+  if (!token || !user) return <Navigate to="/?login=1" replace />;
+  if (user.mustChangePassword) return <Navigate to="/change-password" replace />;
+  if (userHasRole(user, allow)) return children;
+  const home = getRoleHomePath(user);
+  // An account type with no web dashboard (e.g. roadside_provider) would loop.
+  if (home === path) {
+    return (
+      <div className="route-loader" role="alert">
+        <span>This account type uses the Palmtrent mobile app. There is no web dashboard for it yet.</span>
+        <button
+          type="button"
+          onClick={() => {
+            localStorage.removeItem('palmtrent_token');
+            localStorage.removeItem('palmtrent_user');
+            window.location.href = '/';
+          }}
+        >
+          Sign out
+        </button>
+      </div>
+    );
+  }
+  return <Navigate to={home} replace />;
+};
+
 const RoleRedirect = () => {
-  const user = JSON.parse(localStorage.getItem('palmtrent_user') || 'null');
+  const user = readStoredUser();
   const token = localStorage.getItem('palmtrent_token');
   if (!token || !user) return <LandingPage />;
   if (user.mustChangePassword) return <Navigate to="/change-password" replace />;
@@ -54,7 +99,9 @@ const RouteLoader = () => (
 
 // Floating "Help" link available on every page (hidden on the guide itself).
 const HelpFab = () => {
-  if (typeof window !== 'undefined' && window.location.pathname === '/help') return null;
+  // Read the router location so the link reappears after in-app navigation away from /help
+  const { pathname } = useLocation();
+  if (pathname === '/help') return null;
   return (
     <a
       href="/help"
@@ -88,11 +135,11 @@ function App() {
           <Route path="/track/:trackingId" element={<PublicTrackingPage />} />
           <Route path="/terms" element={<LegalPage />} />
           <Route path="/privacy" element={<LegalPage />} />
-          <Route path="/admin" element={<PalmTrentAdmin />} />
-          <Route path="/shipper" element={<ShipperDashboard />} />
-          <Route path="/corp" element={<CorporateDashboard />} />
-          <Route path="/fleet" element={<TrailerOwnerDashboard />} />
-          <Route path="/courier" element={<CourierConsole />} />
+          <Route path="/admin" element={<RequireRole path="/admin" allow={['admin']}><PalmTrentAdmin /></RequireRole>} />
+          <Route path="/shipper" element={<RequireRole path="/shipper" allow={['shipper']}><ShipperDashboard /></RequireRole>} />
+          <Route path="/corp" element={<RequireRole path="/corp" allow={['corporate']}><CorporateDashboard /></RequireRole>} />
+          <Route path="/fleet" element={<RequireRole path="/fleet" allow={['trailer_owner', 'rental_owner', 'transporter', 'driver']}><TrailerOwnerDashboard /></RequireRole>} />
+          <Route path="/courier" element={<RequireRole path="/courier" allow={['clerk', 'admin']}><CourierConsole /></RequireRole>} />
           <Route path="/help" element={<HelpCenter />} />
           {/* Redirect any unknown routes to role home or landing page */}
           <Route path="*" element={<RoleRedirect />} />
