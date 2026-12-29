@@ -812,6 +812,13 @@ export const adminAPI = {
     body: JSON.stringify(data),
   }),
 
+  getCrossBorderDestinations: () => apiFetch('/cross-border/admin/destinations'),
+
+  updateCrossBorderDestination: (countryCode, data) => apiFetch(`/cross-border/admin/destinations/${countryCode}`, {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  }),
+
   updatePreferences: (data) => apiFetch('/admin/preferences', {
     method: 'PUT',
     body: JSON.stringify(data),
@@ -1048,6 +1055,24 @@ export const adminAPI = {
   replyToSupportTicket: (id, message, internal = false) => apiFetch(`/support/tickets/${id}/replies`, {
     method: 'POST',
     body: JSON.stringify({ message, internal }),
+  }),
+
+  // Safety incident reports
+  getSafetyIncidentTypes: () => apiFetch('/safety/incidents/types'),
+
+  getSafetyIncidents: (params = {}) => {
+    const queryString = new URLSearchParams(params).toString();
+    return apiFetch(`/safety/admin/incidents${queryString ? `?${queryString}` : ''}`);
+  },
+
+  getSafetyIncident: (id) => apiFetch(`/safety/incidents/${id}`),
+
+  // Incident photos are private uploads; fetch with the admin token for display
+  getSafetyPhoto: (url) => downloadAuthorizedBlob(url),
+
+  updateSafetyReport: (id, data) => apiFetch(`/safety/reports/${id}/resolve`, {
+    method: 'PUT',
+    body: JSON.stringify(data),
   }),
 };
 

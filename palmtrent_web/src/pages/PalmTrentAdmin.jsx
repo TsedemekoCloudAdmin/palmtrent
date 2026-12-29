@@ -169,6 +169,8 @@ const AdminDashboard = () => {
         return <ReviewsView />;
       case 'sos':
         return <EmergencyView />;
+      case 'safety':
+        return <SafetyReportsView />;
       case 'support':
         return <SupportView />;
       case 'settings':
@@ -292,6 +294,13 @@ const AdminDashboard = () => {
             active={activeTab === 'sos'}
             sidebarOpen={sidebarOpen}
             onClick={() => handleNavClick('sos')}
+          />
+          <NavItem
+            icon={<Shield />}
+            label="Safety Reports"
+            active={activeTab === 'safety'}
+            sidebarOpen={sidebarOpen}
+            onClick={() => handleNavClick('safety')}
           />
           <NavItem
             icon={<MessageSquare />}
@@ -5359,6 +5368,295 @@ const EmergencyView = () => {
   );
 };
 
+// ============ Safety Reports View ============
+// Incident reports from the app: filter, inspect (photos, location, linked trip, reporter even
+// when anonymous) and acknowledge / resolve / dismiss. Notes are sent to the reporter.
+
+const SAFETY_SEVERITIES = ['low', 'medium', 'high', 'critical'];
+const SAFETY_STATUSES = ['open', 'acknowledged', 'resolved', 'dismissed'];
+const SAFETY_SEVERITY_COLORS = { low: '#16a34a', medium: '#d97706', high: '#ea580c', critical: '#dc2626' };
+
+const SafetyIncidentPhoto = ({ url }) => {
+  const [src, setSrc] = useState('');
+
+  useEffect(() => {
+    let objectUrl = '';
+    let cancelled = false;
+    adminAPI.getSafetyPhoto(url)
+      .then((blob) => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(blob);
+        setSrc(objectUrl);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [url]);
+
+  return (
+    <a href={src || resolveApiUrl(url)} target="_blank" rel="noreferrer" title="Open photo">
+      {src ? (
+        <img src={src} alt="Incident evidence" style={{ width: 120, height: 90, objectFit: 'cover', borderRadius: 6, border: '1px solid #e5e7eb' }} />
+      ) : (
+        <span className="btn-secondary"><Eye className="icon" /> Photo</span>
+      )}
+    </a>
+  );
+};
+
+const SafetyReportsView = () => {
+  const [reports, setReports] = useState([]);
+  const [types, setTypes] = useState([]);
+  const [summary, setSummary] = useState({ open: 0, critical: 0 });
+  const [filters, setFilters] = useState({ status: 'open', severity: 'all', incidentType: 'all' });
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState('');
+  const [selected, setSelected] = useState(null);
+  const [notes, setNotes] = useState('');
+  const [internalNotes, setInternalNotes] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const typeLabel = useCallback((key) => (
+    types.find(item => item.key === key)?.label || String(key || 'incident').replace(/_/g, ' ')
+  ), [types]);
+
+  const loadReports = useCallback(async () => {
+    setLoading(true);
+    try {
+      const params = { limit: 100 };
+      Object.entries(filters).forEach(([key, value]) => {
+        if (value && value !== 'all') params[key] = value;
+      });
+      const response = await adminAPI.getSafetyIncidents(params);
+      setReports(response.data || []);
+      setSummary(response.summary || { open: 0, critical: 0 });
+    } catch (error) {
+      setMessage(error.message || 'Unable to load safety reports.');
+      setReports([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [filters]);
+
+  useEffect(() => {
+    loadReports();
+  }, [loadReports]);
+
+  useEffect(() => {
+    adminAPI.getSafetyIncidentTypes()
+      .then(response => setTypes(response.data?.types || []))
+      .catch(() => {});
+  }, []);
+
+  const openReport = (report) => {
+    setSelected(report);
+    setNotes(report.resolution?.notes || '');
+    setInternalNotes(report.resolution?.internalNotes || '');
+  };
+
+  const updateReport = async (status) => {
+    if (!selected) return;
+    if (['resolved', 'dismissed'].includes(status) && !notes.trim()) {
+      setMessage('Add feedback for the reporter before closing the report.');
+      return;
+    }
+    setSaving(true);
+    try {
+      await adminAPI.updateSafetyReport(selected._id, { status, notes, internalNotes });
+      setMessage(`Report marked ${status}. The reporter has been notified.`);
+      setSelected(null);
+      await loadReports();
+    } catch (error) {
+      setMessage(error.message || 'Unable to update the report.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const setFilter = (key, value) => setFilters(prev => ({ ...prev, [key]: value }));
+  const coordinatesOf = (report) => {
+    const [lng, lat] = report.location?.coordinates || [];
+    return Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0) ? { lat, lng } : null;
+  };
+
+  return (
+    <>
+      <div className="admin-topbar">
+        <div className="topbar-content">
+          <div className="topbar-left">
+            <h1 className="page-title">Safety Reports</h1>
+            <p className="page-subtitle">{summary.open} open incident report(s), {summary.critical} critical</p>
+          </div>
+          <div className="topbar-right">
+            <button className="btn-secondary" onClick={loadReports} disabled={loading}>
+              <RefreshCw className="icon" /> Refresh
+            </button>
+            <select value={filters.incidentType} onChange={(event) => setFilter('incidentType', event.target.value)} className="filter-select">
+              <option value="all">All types</option>
+              {types.map(type => <option key={type.key} value={type.key}>{type.label}</option>)}
+            </select>
+            <select value={filters.severity} onChange={(event) => setFilter('severity', event.target.value)} className="filter-select">
+              <option value="all">All severities</option>
+              {SAFETY_SEVERITIES.map(item => <option key={item} value={item}>{item}</option>)}
+            </select>
+            <select value={filters.status} onChange={(event) => setFilter('status', event.target.value)} className="filter-select">
+              <option value="all">All statuses</option>
+              {SAFETY_STATUSES.map(item => <option key={item} value={item}>{item}</option>)}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div className="admin-content">
+        {message && <div className="integration-message"><AlertCircle className="icon" /><span>{message}</span></div>}
+
+        <div className="stats-grid">
+          <StatCard title="Open Reports" value={summary.open} icon={<Shield className="icon" />} color="primary" />
+          <StatCard title="Critical Open" value={summary.critical} icon={<AlertCircle className="icon" />} color="error" />
+          <StatCard title="Shown" value={reports.length} icon={<FileText className="icon" />} color="accent" />
+        </div>
+
+        <div className="settings-section">
+          <div className="settings-section-header">
+            <div>
+              <h3>Incident Reports</h3>
+              <p>Each report opens a safety support ticket. Emergencies are handled in SOS Control; anonymous reporters are only visible here.</p>
+            </div>
+          </div>
+          <div className="data-table-container">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Reported</th>
+                  <th>Type</th>
+                  <th>Severity</th>
+                  <th>Reporter</th>
+                  <th>Trip</th>
+                  <th>Ticket</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {reports.map(report => (
+                  <tr key={report._id}>
+                    <td>{new Date(report.createdAt).toLocaleString()}</td>
+                    <td>{typeLabel(report.incidentType)}</td>
+                    <td style={{ color: SAFETY_SEVERITY_COLORS[report.severity], fontWeight: 600, textTransform: 'capitalize' }}>{report.severity}</td>
+                    <td>
+                      {report.reporter?.fullName || 'N/A'}
+                      {report.anonymous && <><br /><small>Anonymous to other parties</small></>}
+                    </td>
+                    <td>{report.shipment?.bookingReference || report.booking?.bookingReference || '-'}</td>
+                    <td>{report.supportTicket?.ticketReference || '-'}</td>
+                    <td><span className={`status-badge status-${report.status}`}>{report.status}</span></td>
+                    <td>
+                      <div className="table-actions">
+                        <button className="action-btn" title="View details" onClick={() => openReport(report)}><Eye className="icon" /></button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {reports.length === 0 && (
+                  <tr><td colSpan="8">{loading ? 'Loading...' : 'No safety reports match these filters.'}</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {selected && (
+        <div className="modal-overlay" onClick={() => setSelected(null)}>
+          <div className="modal-content user-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-header">
+              <h2>{typeLabel(selected.incidentType)}</h2>
+              <button className="modal-close" onClick={() => setSelected(null)}><XCircle className="icon" /></button>
+            </div>
+            <div className="modal-body">
+              <p className="page-subtitle">
+                <span style={{ color: SAFETY_SEVERITY_COLORS[selected.severity], fontWeight: 600, textTransform: 'capitalize' }}>{selected.severity}</span>
+                {' · '}<span className={`status-badge status-${selected.status}`}>{selected.status}</span>
+                {' · occurred '}{new Date(selected.occurredAt || selected.createdAt).toLocaleString()}
+              </p>
+
+              <h3>Reporter</h3>
+              <p>
+                {selected.reporter?.fullName || 'Unknown'} ({selected.reporter?.userType || 'user'})
+                {selected.reporter?.phone ? ` · ${selected.reporter.phone}` : ''}
+                {selected.reporter?.email ? ` · ${selected.reporter.email}` : ''}
+              </p>
+              {selected.anonymous && <p className="page-subtitle">Filed anonymously: do not reveal the reporter to the driver, transporter or shipper.</p>}
+
+              <h3>What happened</h3>
+              <p style={{ whiteSpace: 'pre-wrap' }}>{selected.description}</p>
+              {(selected.guidedAnswers || []).map((item, index) => (
+                <p key={index}><strong>{item.question}</strong><br />{item.answer}</p>
+              ))}
+
+              <h3>Location</h3>
+              <p>
+                {selected.location?.address || 'No address'}
+                {coordinatesOf(selected) && (
+                  <>
+                    {' · '}
+                    <a href={`https://www.google.com/maps?q=${coordinatesOf(selected).lat},${coordinatesOf(selected).lng}`} target="_blank" rel="noreferrer">
+                      <MapPin className="icon" /> {coordinatesOf(selected).lat.toFixed(5)}, {coordinatesOf(selected).lng.toFixed(5)}
+                    </a>
+                  </>
+                )}
+              </p>
+
+              <h3>Linked trip</h3>
+              <p>
+                {selected.shipment
+                  ? `Shipment ${selected.shipment.bookingReference || selected.shipment._id} (${selected.shipment.status || 'unknown'})`
+                  : selected.booking ? `Booking ${selected.booking.bookingReference || selected.booking._id}` : 'Not linked to a trip'}
+                {selected.vehicle?.registrationNumber ? ` · Vehicle ${selected.vehicle.registrationNumber}` : ''}
+                {selected.supportTicket?.ticketReference ? ` · Ticket ${selected.supportTicket.ticketReference} (${selected.supportTicket.status})` : ''}
+              </p>
+              {selected.claimGuidance?.message && <p className="page-subtitle">{selected.claimGuidance.message}</p>}
+
+              <h3>Photos</h3>
+              {(selected.attachments || []).length ? (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  {selected.attachments.map(url => <SafetyIncidentPhoto key={url} url={url} />)}
+                </div>
+              ) : <p>No photos attached.</p>}
+
+              {(selected.history || []).length > 0 && (
+                <>
+                  <h3>History</h3>
+                  {(selected.history || []).map((entry, index) => (
+                    <p key={index} className="page-subtitle">
+                      {new Date(entry.at).toLocaleString()} · {entry.status}{entry.note ? ` · ${entry.note}` : ''}
+                    </p>
+                  ))}
+                </>
+              )}
+
+              <div className="settings-form verification-notes">
+                <label>Feedback to the reporter</label>
+                <textarea value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="What was found and what action was taken. Sent to the reporter." />
+                <label>Internal notes (admins only)</label>
+                <textarea value={internalNotes} onChange={(event) => setInternalNotes(event.target.value)} placeholder="Investigation notes, follow-ups, people contacted." />
+              </div>
+            </div>
+            <div className="modal-actions">
+              <button className="btn-secondary" onClick={() => setSelected(null)} disabled={saving}>Close</button>
+              <button className="btn-secondary" onClick={() => updateReport('acknowledged')} disabled={saving}>Acknowledge</button>
+              <button className="btn-danger" onClick={() => updateReport('dismissed')} disabled={saving}>Dismiss</button>
+              <button className="btn-success" onClick={() => updateReport('resolved')} disabled={saving}>Resolve</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};
+
 // ============ Support View ============
 const SupportView = () => {
   const [tickets, setTickets] = useState([]);
@@ -5607,6 +5905,15 @@ const PRICING_SECTIONS = [
     fields: [['cashCommission.graceHours', 'Commission grace period (hours)', 'number']]
   },
   {
+    title: 'Job offers',
+    note: 'Each batch of transporters has this long to respond before the next batch is alerted. The shipper is told once if no transporter accepts in time (0 hours turns the notice off).',
+    fields: [
+      ['offers.windowMinutes', 'Response window (minutes)', 'number'],
+      ['offers.batchSize', 'Transporters per batch', 'number'],
+      ['offers.shipperNoticeHours', 'Notify shipper after (hours)', 'number']
+    ]
+  },
+  {
     title: 'Insurance',
     fields: [
       ['insurance.baseRate', 'Cargo insurance rate (% of value)', 'percent'],
@@ -5733,7 +6040,100 @@ const PricingSettings = () => {
       <button className="btn-primary" onClick={save} disabled={saving}>
         {saving ? 'Saving...' : 'Save Pricing'}
       </button>
+      <CrossBorderDestinationFees />
     </>
+  );
+};
+
+const DESTINATION_FEES = [
+  ['crossBorderSurcharge', 'Border surcharge'],
+  ['documentationHandling', 'Documentation'],
+  ['customsClearanceFee', 'Customs clearance'],
+  ['transitPermitFee', 'Transit permit'],
+  ['yellowCardInsurance', 'Yellow Card']
+];
+
+// Per-destination cross-border fees (USD). These are what cross-border bookings are
+// charged; the global cross-border values above apply only when no destination is named.
+const CrossBorderDestinationFees = () => {
+  const [destinations, setDestinations] = useState([]);
+  const [savingCode, setSavingCode] = useState(null);
+  const [message, setMessage] = useState('');
+
+  const loadDestinations = useCallback(async () => {
+    try {
+      const response = await adminAPI.getCrossBorderDestinations();
+      setDestinations(response.data || []);
+    } catch (error) {
+      setMessage(error.message || 'Unable to load cross-border destinations');
+    }
+  }, []);
+
+  useEffect(() => { loadDestinations(); }, [loadDestinations]);
+
+  const updateDestination = (countryCode, changes) => {
+    setDestinations(current => current.map(destination => (
+      destination.countryCode === countryCode ? { ...destination, ...changes } : destination
+    )));
+  };
+
+  const updateFee = (destination, field, value) => {
+    updateDestination(destination.countryCode, {
+      pricing: { ...(destination.pricing || {}), [field]: value === '' ? '' : Number(value) }
+    });
+  };
+
+  const saveDestination = async (destination) => {
+    try {
+      setSavingCode(destination.countryCode);
+      setMessage('');
+      const pricing = Object.fromEntries(DESTINATION_FEES.map(([field]) => [field, Number(destination.pricing?.[field] || 0)]));
+      await adminAPI.updateCrossBorderDestination(destination.countryCode, { pricing, isActive: destination.isActive });
+      setMessage(`${destination.countryName} saved`);
+    } catch (error) {
+      setMessage(error.message || `Unable to save ${destination.countryName}`);
+    } finally {
+      setSavingCode(null);
+    }
+  };
+
+  return (
+    <div className="settings-section">
+      <h3>Cross-border fees by destination (USD)</h3>
+      <p>Charged on cross-border bookings to each country. The border, documentation, customs and transit fees are platform revenue; the Yellow Card premium goes to the insurer.</p>
+      {message && <p>{message}</p>}
+      {destinations.length === 0 && !message && <p>No destinations yet. Seed them from Production Setup.</p>}
+      {destinations.map(destination => (
+        <div key={destination.countryCode} className="settings-section">
+          <h4>{destination.flag} {destination.countryName} ({destination.countryCode})</h4>
+          <div className="settings-grid">
+            {DESTINATION_FEES.map(([field, label]) => (
+              <div className="setting-item" key={field}>
+                <label>{label}</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={destination.pricing?.[field] ?? ''}
+                  onChange={event => updateFee(destination, field, event.target.value)}
+                />
+              </div>
+            ))}
+            <div className="setting-item">
+              <label>Accepting bookings</label>
+              <input
+                type="checkbox"
+                checked={destination.isActive !== false}
+                onChange={event => updateDestination(destination.countryCode, { isActive: event.target.checked })}
+              />
+            </div>
+          </div>
+          <button className="btn-primary" onClick={() => saveDestination(destination)} disabled={savingCode === destination.countryCode}>
+            {savingCode === destination.countryCode ? 'Saving...' : `Save ${destination.countryName}`}
+          </button>
+        </div>
+      ))}
+    </div>
   );
 };
 
