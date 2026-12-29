@@ -33,7 +33,7 @@ const {
   adminUpdateAccountInvoicing,
   adminRunInvoicing
 } = require('../controllers/corporateController');
-const { protect, authorize, requireCorporateRole, requireCorporatePermission } = require('../middleware/auth');
+const { protect, authorize, requireCorporateRole, requireCorporatePermission, requirePlatformAdmin } = require('../middleware/auth');
 
 // Configure multer for document uploads
 const corporateUploadDir = path.join(__dirname, '..', 'uploads', 'corporate');
@@ -84,19 +84,19 @@ router.put('/profile', requireCorporateRole('admin', 'manager'), updateProfile);
 
 // GET /api/v1/corporate/invoices - Get invoices
 router.get('/invoices', requireCorporatePermission('view_reports'), getInvoices);
-router.post('/invoices/generate', authorize('admin'), generateInvoice);
+router.post('/invoices/generate', authorize('admin'), requirePlatformAdmin, generateInvoice);
 router.get('/invoices/:id', requireCorporatePermission('view_reports'), getInvoiceById);
 router.get('/invoices/:id/download', requireCorporatePermission('view_reports'), getInvoiceById);
 router.put('/invoices/:id/status', requireCorporateRole('admin', 'manager'), updateInvoiceStatus);
 
 // Palmtrent admin: every account's invoices, per-account invoicing terms, and a
 // manual trigger for the month-end / reminder jobs.
-router.get('/admin/invoices', authorize('admin'), adminListInvoices);
-router.get('/admin/invoices/:id', authorize('admin'), getInvoiceById);
-router.get('/admin/invoices/:id/download', authorize('admin'), getInvoiceById);
-router.post('/admin/invoices/run', authorize('admin'), adminRunInvoicing);
-router.get('/admin/accounts', authorize('admin'), adminListAccounts);
-router.put('/admin/accounts/:id/invoicing', authorize('admin'), adminUpdateAccountInvoicing);
+router.get('/admin/invoices', authorize('admin'), requirePlatformAdmin, adminListInvoices);
+router.get('/admin/invoices/:id', authorize('admin'), requirePlatformAdmin, getInvoiceById);
+router.get('/admin/invoices/:id/download', authorize('admin'), requirePlatformAdmin, getInvoiceById);
+router.post('/admin/invoices/run', authorize('admin'), requirePlatformAdmin, adminRunInvoicing);
+router.get('/admin/accounts', authorize('admin'), requirePlatformAdmin, adminListAccounts);
+router.put('/admin/accounts/:id/invoicing', authorize('admin'), requirePlatformAdmin, adminUpdateAccountInvoicing);
 
 // GET /api/v1/corporate/analytics - Get analytics
 router.get('/analytics', requireCorporatePermission('view_reports'), getAnalytics);

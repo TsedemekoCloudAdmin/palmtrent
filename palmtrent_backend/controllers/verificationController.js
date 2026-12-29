@@ -20,6 +20,19 @@ function buildTarget(body) {
   return null;
 }
 
+const RESEND_COOLDOWN_MS = 60 * 1000;
+
+// One code per contact per minute, whichever endpoint asks for it. Without this
+// send-code could be called in a loop to flood a phone with SMS and to get a
+// fresh set of guesses at every new code.
+async function isWithinResendCooldown(key, value, verificationType) {
+  return Boolean(await VerificationCode.findOne({
+    [key]: value,
+    type: verificationType,
+    createdAt: { $gt: new Date(Date.now() - RESEND_COOLDOWN_MS) }
+  }));
+}
+
 // ─── Send verification code ─────────────────────────────────────────────────
 
 const sendVerificationCode = async (req, res) => {
@@ -31,6 +44,10 @@ const sendVerificationCode = async (req, res) => {
 
     const { key, value } = target;
     const verificationType = key === 'email' ? 'email_verification' : 'phone_verification';
+
+    if (await isWithinResendCooldown(key, value, verificationType)) {
+      return res.status(429).json({ success: false, message: 'Please wait 60 seconds before requesting a new code.' });
+    }
 
     const code = generateVerificationCode(6);
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
@@ -79,7 +96,10 @@ const verifyCode = async (req, res) => {
     }
 
     const { key, value } = target;
-    const { code } = req.body;
+    const code = typeof req.body.code === 'string' ? req.body.code.trim() : '';
+    if (!code) {
+      return res.status(400).json({ success: false, message: 'Invalid or expired verification code' });
+    }
     const verificationType = key === 'email' ? 'email_verification' : 'phone_verification';
 
     const verificationCode = await VerificationCode.findOne({
@@ -130,12 +150,7 @@ const resendVerificationCode = async (req, res) => {
     const verificationType = key === 'email' ? 'email_verification' : 'phone_verification';
 
     // Rate limiting: 60 seconds between resends
-    const recentCode = await VerificationCode.findOne({
-      [key]: value,
-      type: verificationType,
-      createdAt: { $gt: new Date(Date.now() - 60 * 1000) }
-    });
-    if (recentCode) {
+    if (await isWithinResendCooldown(key, value, verificationType)) {
       return res.status(429).json({ success: false, message: 'Please wait 60 seconds before requesting a new code.' });
     }
 

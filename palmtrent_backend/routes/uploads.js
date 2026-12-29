@@ -50,7 +50,7 @@ const createMulterConfig = (folder, maxSize = 10 * 1024 * 1024) => {
       cb(null, uploadPath);
     },
     filename: (req, file, cb) => {
-      const uniqueName = storageService.generateFilename(file.originalname, `${req.user._id}-`);
+      const uniqueName = storageService.generateFilename(file.originalname, `${req.user._id}-`, file.mimetype);
       cb(null, uniqueName);
     }
   });

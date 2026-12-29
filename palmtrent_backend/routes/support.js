@@ -7,7 +7,7 @@ const {
   addReply,
   updateTicket
 } = require('../controllers/supportController');
-const { protect } = require('../middleware/auth');
+const { protect, requirePlatformAdmin } = require('../middleware/auth');
 
 router.use(protect);
 
@@ -15,6 +15,6 @@ router.post('/tickets', createTicket);
 router.get('/tickets', getMyTickets);
 router.get('/tickets/:id', getTicket);
 router.post('/tickets/:id/replies', addReply);
-router.put('/tickets/:id', updateTicket);
+router.put('/tickets/:id', requirePlatformAdmin, updateTicket);
 
 module.exports = router;

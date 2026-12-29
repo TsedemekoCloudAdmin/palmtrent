@@ -20,13 +20,14 @@ const {
   validateResetPassword
 } = require('../middleware/validation');
 const { protect } = require('../middleware/auth');
+const { loginLimiter, passwordResetLimiter, registrationLimiter } = require('../middleware/rateLimiters');
 
 const router = express.Router();
 
-router.post('/register', validateRegistration, register);
-router.post('/login', validateLogin, login);
-router.post('/forgot-password', validateForgotPassword, forgotPassword);
-router.post('/reset-password', validateResetPassword, resetPassword);
+router.post('/register', registrationLimiter, validateRegistration, register);
+router.post('/login', loginLimiter, validateLogin, login);
+router.post('/forgot-password', passwordResetLimiter, validateForgotPassword, forgotPassword);
+router.post('/reset-password', passwordResetLimiter, validateResetPassword, resetPassword);
 router.get('/me', protect, getMe);
 router.put('/profile', protect, updateProfile);
 router.post('/change-password', protect, changePassword);

@@ -7,7 +7,7 @@ const {
   getUserDocumentSummary,
   getExpiringDocumentsDashboard
 } = require('../controllers/documentExpiryController');
-const { protect, authorize } = require('../middleware/auth');
+const { protect, authorize, requirePlatformAdmin } = require('../middleware/auth');
 
 // Internal scheduler hook. Controller verifies x-internal-key against INTERNAL_JOB_KEY.
 router.post('/internal/run-check', runExpiryCheck);
@@ -19,8 +19,8 @@ router.use(protect);
 router.get('/my-summary', getMyDocumentSummary);
 
 // Admin routes
-router.get('/admin/dashboard', authorize('admin'), getExpiringDocumentsDashboard);
-router.get('/admin/user/:userId', authorize('admin'), getUserDocumentSummary);
-router.post('/admin/run-check', authorize('admin'), runExpiryCheck);
+router.get('/admin/dashboard', authorize('admin'), requirePlatformAdmin, getExpiringDocumentsDashboard);
+router.get('/admin/user/:userId', authorize('admin'), requirePlatformAdmin, getUserDocumentSummary);
+router.post('/admin/run-check', authorize('admin'), requirePlatformAdmin, runExpiryCheck);
 
 module.exports = router;

@@ -1,3 +1,5 @@
+const crypto = require('crypto');
+const validator = require('validator');
 const User = require('../models/User');
 const Driver = require('../models/Driver');
 const VerificationCode = require('../models/VerificationCode');
@@ -8,6 +10,25 @@ const { sendVerificationSMS } = require('../utils/sendSMS');
 const { sendPasswordResetEmail } = require('../utils/sendEmail');
 const { isSmsDeliveryDisabled } = require('../utils/smsSettings');
 const { normalizeZimbabwePhone } = require('../utils/phone');
+
+const MAX_FAILED_LOGINS = 10;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
+const LOGIN_SELECT = '+password +failedLoginAttempts +lockUntil';
+const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
+
+// express-validator's default normalizeEmail() used to strip dots and "+tags"
+// from Gmail addresses at registration, so some accounts are stored that way.
+function legacyNormalizedEmail(email) {
+  try {
+    return validator.normalizeEmail(String(email || '')) || null;
+  } catch (error) {
+    return null;
+  }
+}
+
+function hashResetToken(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
 
 function duplicateRegistrationPayload(existingUser, duplicateKey = null) {
   const duplicateEmail = duplicateKey === 'email' || Boolean(existingUser?.email);
@@ -216,7 +237,15 @@ const login = async (req, res) => {
     }
 
     // Find user and include password for comparison
-    const user = await User.findOne(loginQuery).select('+password');
+    let user = await User.findOne(loginQuery).select(LOGIN_SELECT);
+
+    // Older registrations stored Gmail addresses with the dots removed
+    if (!user && loginQuery.email) {
+      const legacyEmail = legacyNormalizedEmail(normalizedEmail);
+      if (legacyEmail && legacyEmail !== normalizedEmail) {
+        user = await User.findOne({ email: legacyEmail }).select(LOGIN_SELECT);
+      }
+    }
 
     if (!user) {
       return res.status(401).json({
@@ -225,7 +254,32 @@ const login = async (req, res) => {
       });
     }
 
-    // Check if account is active
+    if (user.lockUntil && new Date(user.lockUntil) > new Date()) {
+      const minutes = Math.max(1, Math.ceil((new Date(user.lockUntil) - Date.now()) / 60000));
+      return res.status(429).json({
+        success: false,
+        code: 'ACCOUNT_LOCKED',
+        message: `Too many failed sign-in attempts. Try again in ${minutes} minute${minutes === 1 ? '' : 's'} or reset your password.`
+      });
+    }
+
+    // Check password
+    const isPasswordValid = typeof password === 'string' && await user.comparePassword(password);
+
+    if (!isPasswordValid) {
+      const attempts = (Number(user.failedLoginAttempts) || 0) + 1;
+      user.failedLoginAttempts = attempts >= MAX_FAILED_LOGINS ? 0 : attempts;
+      if (attempts >= MAX_FAILED_LOGINS) {
+        user.lockUntil = new Date(Date.now() + LOGIN_LOCK_MS);
+      }
+      await user.save();
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid credentials'
+      });
+    }
+
+    // Only reveal the account status to someone who knows the password
     if (user.status !== 'active') {
       return res.status(401).json({
         success: false,
@@ -233,18 +287,10 @@ const login = async (req, res) => {
       });
     }
 
-    // Check password
-    const isPasswordValid = await user.comparePassword(password);
-
-    if (!isPasswordValid) {
-      return res.status(401).json({
-        success: false,
-        message: 'Invalid credentials'
-      });
-    }
-
     // Update last login
     user.lastLogin = new Date();
+    user.failedLoginAttempts = 0;
+    user.lockUntil = undefined;
     await user.save();
 
     // Generate token
@@ -271,51 +317,51 @@ const login = async (req, res) => {
 };
 
 // Forgot password
+const FORGOT_PASSWORD_MESSAGE = 'If the email exists, a password reset link has been sent';
+
 const forgotPassword = async (req, res) => {
   try {
-    const { email } = req.body;
+    const email = String(req.body.email || '').trim().toLowerCase();
 
-    const user = await User.findOne({ email });
-
-    if (!user) {
-      // Don't reveal whether email exists
-      return res.json({
-        success: true,
-        message: 'If the email exists, a password reset link has been sent'
-      });
+    let user = email ? await User.findOne({ email }) : null;
+    if (!user && email) {
+      const legacyEmail = legacyNormalizedEmail(email);
+      if (legacyEmail && legacyEmail !== email) {
+        user = await User.findOne({ email: legacyEmail });
+      }
     }
 
-    // Generate reset token
-    const resetToken = generateRandomToken();
-    const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+    // Don't reveal whether the email exists; the same answer is given for
+    // unknown, inactive and deleted accounts.
+    if (!user || user.status === 'deleted') {
+      return res.json({ success: true, message: FORGOT_PASSWORD_MESSAGE });
+    }
 
-    // Save reset token
+    // Only the newest link works
+    await PasswordReset.updateMany({ email: user.email, used: false }, { $set: { used: true } });
+
+    // Generate reset token; only its hash is stored
+    const resetToken = generateRandomToken();
+    const expiresAt = new Date(Date.now() + RESET_TOKEN_TTL_MS);
+
     await PasswordReset.create({
-      email,
-      token: resetToken,
+      email: user.email,
+      token: hashResetToken(resetToken),
       expiresAt
     });
 
-    // Send email
-    const emailSent = await sendPasswordResetEmail(email, resetToken);
-
+    const emailSent = await sendPasswordResetEmail(user.email, resetToken);
     if (!emailSent) {
-      return res.status(500).json({
-        success: false,
-        message: 'Error sending reset email'
-      });
+      // Failing loudly here would tell a caller the address is registered
+      console.error(`Password reset email could not be delivered for user ${user._id}`);
     }
 
-    res.json({
-      success: true,
-      message: 'If the email exists, a password reset link has been sent'
-    });
+    res.json({ success: true, message: FORGOT_PASSWORD_MESSAGE });
   } catch (error) {
     console.error('Forgot password error:', error);
     res.status(500).json({
       success: false,
-      message: 'Error processing forgot password request',
-      error: error.message
+      message: 'Error processing forgot password request'
     });
   }
 };
@@ -325,12 +371,24 @@ const resetPassword = async (req, res) => {
   try {
     const { token, password } = req.body;
 
-    // Find valid reset token
-    const resetRequest = await PasswordReset.findOne({
-      token,
-      used: false,
-      expiresAt: { $gt: new Date() }
-    });
+    if (typeof token !== 'string' || !token.trim() || typeof password !== 'string') {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid or expired reset token'
+      });
+    }
+
+    // Claim the token atomically so it can only ever be used once. Links issued
+    // before tokens were hashed are still honoured until they expire.
+    const resetRequest = await PasswordReset.findOneAndUpdate(
+      {
+        token: { $in: [hashResetToken(token.trim()), token.trim()] },
+        used: false,
+        expiresAt: { $gt: new Date() }
+      },
+      { $set: { used: true } },
+      { new: true }
+    );
 
     if (!resetRequest) {
       return res.status(400).json({
@@ -339,33 +397,39 @@ const resetPassword = async (req, res) => {
       });
     }
 
-    // Find user
-    const user = await User.findOne({ email: resetRequest.email });
-    if (!user) {
+    const user = await User.findOne({ email: resetRequest.email }).select(LOGIN_SELECT);
+    if (!user || user.status === 'deleted') {
       return res.status(400).json({
         success: false,
-        message: 'User not found'
+        message: 'Invalid or expired reset token'
       });
     }
 
-    // Update password
     user.password = password;
+    user.mustChangePassword = false;
+    user.passwordChangedAt = new Date();
+    user.failedLoginAttempts = 0;
+    user.lockUntil = undefined;
     await user.save();
 
-    // Mark reset token as used
-    resetRequest.used = true;
-    await resetRequest.save();
+    // Any other outstanding links for this account are void now
+    await PasswordReset.updateMany({ email: resetRequest.email, used: false }, { $set: { used: true } });
 
     res.json({
       success: true,
       message: 'Password reset successfully'
     });
   } catch (error) {
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({
+        success: false,
+        message: Object.values(error.errors || {})[0]?.message || 'Invalid password'
+      });
+    }
     console.error('Reset password error:', error);
     res.status(500).json({
       success: false,
-      message: 'Error resetting password',
-      error: error.message
+      message: 'Error resetting password'
     });
   }
 };
@@ -373,7 +437,6 @@ const resetPassword = async (req, res) => {
 // Get current user
 const getMe = async (req, res) => {
   try {
-    console.log("getting user");
     const user = await User.findById(req.user.id);
 
     res.json({
@@ -404,10 +467,19 @@ const changePassword = async (req, res) => {
       });
     }
 
-    if (newPassword.length < 6) {
+    if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
       return res.status(400).json({
         success: false,
-        message: 'New password must be at least 6 characters long'
+        message: 'Current password and new password are required'
+      });
+    }
+
+    // Matches the User model minimum; a shorter password used to pass here and
+    // then fail model validation with a generic 500.
+    if (newPassword.length < 8) {
+      return res.status(400).json({
+        success: false,
+        message: 'New password must be at least 8 characters long'
       });
     }
 
@@ -434,11 +506,17 @@ const changePassword = async (req, res) => {
     // Update password and clear any forced-change requirement
     user.password = newPassword;
     user.mustChangePassword = false;
+    // Sign out every other session; this one continues with the token below
+    user.passwordChangedAt = new Date();
     await user.save();
+
+    const token = generateToken(user._id);
 
     res.json({
       success: true,
-      message: 'Password changed successfully'
+      message: 'Password changed successfully',
+      token,
+      data: { token }
     });
   } catch (error) {
     console.error('Change password error:', error);
@@ -471,6 +549,8 @@ const updateProfile = async (req, res) => {
         return res.status(409).json({ success: false, message: 'Email is already in use' });
       }
       updates.email = normalizedEmail;
+      // A new address has not been verified yet
+      if (req.user.email && req.user.email !== normalizedEmail) updates.isEmailVerified = false;
     }
 
     if (phone !== undefined) {
@@ -483,6 +563,7 @@ const updateProfile = async (req, res) => {
         return res.status(409).json({ success: false, message: 'Phone number is already in use' });
       }
       updates.phone = normalizedPhone;
+      if (req.user.phone && req.user.phone !== normalizedPhone) updates.isPhoneVerified = false;
     }
 
     if (Object.keys(updates).length === 0) {

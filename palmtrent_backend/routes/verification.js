@@ -5,13 +5,15 @@ const {
   resendVerificationCode
 } = require('../controllers/verificationController');
 const {
-  validatePhoneVerification
+  validatePhoneVerification,
+  validateVerificationCode
 } = require('../middleware/validation');
+const { otpSendLimiter, otpVerifyLimiter } = require('../middleware/rateLimiters');
 
 const router = express.Router();
 
-router.post('/send-code', validatePhoneVerification, sendVerificationCode);
-router.post('/verify', validatePhoneVerification, verifyCode);
-router.post('/resend-code', validatePhoneVerification, resendVerificationCode);
+router.post('/send-code', otpSendLimiter, validatePhoneVerification, sendVerificationCode);
+router.post('/verify', otpVerifyLimiter, validateVerificationCode, verifyCode);
+router.post('/resend-code', otpSendLimiter, validatePhoneVerification, resendVerificationCode);
 
 module.exports = router;

@@ -4,6 +4,20 @@ const path = require('path');
 const fs = require('fs');
 const { getIntegrationConfig } = require('./integrationSettingsService');
 
+const MIME_EXTENSIONS = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'application/pdf': '.pdf'
+};
+
+const SAFE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.pdf']);
+
+function safeExtension(originalName) {
+  const ext = path.extname(String(originalName || '')).toLowerCase();
+  return SAFE_EXTENSIONS.has(ext) ? ext : '';
+}
+
 class StorageService {
   constructor() {
     this.provider = process.env.STORAGE_PROVIDER || process.env.STORAGE_DRIVER || 'local';
@@ -88,10 +102,14 @@ class StorageService {
   /**
    * Generate unique filename
    */
-  generateFilename(originalName, prefix = '') {
+  generateFilename(originalName, prefix = '', mimetype = null) {
     const timestamp = Date.now();
     const random = crypto.randomBytes(8).toString('hex');
-    const ext = path.extname(originalName);
+    // The extension decides the Content-Type the file is served with, so take it
+    // from the checked MIME type rather than the client's filename: "x.html"
+    // declared as image/png was stored as .html and served as a web page from
+    // the public /uploads folders.
+    const ext = MIME_EXTENSIONS[mimetype] || safeExtension(originalName);
     return `${prefix}${timestamp}-${random}${ext}`;
   }
 

@@ -300,9 +300,18 @@ async function updateIntegrationSetting(provider, payload, userId) {
 
   const settings = mapToObject(doc.settings);
   const encryptedSecrets = mapToObject(doc.encryptedSecrets);
-  const incoming = payload.settings || {};
+  const incoming = payload.settings && typeof payload.settings === 'object' ? payload.settings : {};
+  // Only fields the provider defines can be stored. Arbitrary keys used to be
+  // saved as-is; a key containing "." or "$" also broke the Map save with a 500.
+  const knownFields = new Set([
+    ...Object.keys(definition.envMap || {}),
+    ...(definition.requiredFields || []),
+    ...(definition.secretFields || [])
+  ]);
 
   Object.entries(incoming).forEach(([field, value]) => {
+    if (!knownFields.has(field)) return;
+    if (value !== null && value !== undefined && typeof value === 'object') return;
     if (definition.secretFields.includes(field)) {
       if (hasValue(value) && value !== '********') {
         encryptedSecrets[field] = encryptSecret(value);

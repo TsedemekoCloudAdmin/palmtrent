@@ -109,6 +109,35 @@ function normalizePlatformRole(value, userType) {
   return undefined;
 }
 
+const ASSIGNABLE_USER_TYPES = [...CUSTOMER_ROLES, 'admin', 'clerk'];
+const USER_STATUSES = ['active', 'inactive', 'suspended', 'deleted'];
+const PERSONAL_INFO_FIELDS = ['idNumber', 'dateOfBirth', 'address', 'city', 'province'];
+
+// The main administrator role can only be granted, removed or edited by a main
+// administrator. Until the first one exists any administrator may appoint one.
+async function canManageMainAdmin(actor) {
+  if (actor?.platformRole === 'main_admin') return true;
+  return !(await User.exists({ platformRole: 'main_admin' }));
+}
+
+// List endpoints page through results; an uncapped ?limit=100000 loaded whole
+// collections into memory.
+const MAX_PAGE_SIZE = 200;
+function clampLimit(value, fallback = 20) {
+  const parsed = parseInt(value, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return fallback;
+  return Math.min(parsed, MAX_PAGE_SIZE);
+}
+
+function clampPage(value) {
+  const parsed = parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 // @desc    Get admin dashboard statistics
 // @route   GET /api/v1/admin/dashboard
 // @access  Private/Admin
@@ -265,7 +294,9 @@ exports.getDashboardStats = async (req, res) => {
 // @access  Private/Admin
 exports.getUsers = async (req, res) => {
   try {
-    const { role, status, search, page = 1, limit = 20, sort = '-createdAt' } = req.query;
+    const { role, status, search, page: rawPage = 1, limit: rawLimit = 20, sort = '-createdAt' } = req.query;
+    const page = clampPage(rawPage);
+    const limit = clampLimit(rawLimit, 20);
 
     let query = {};
     const andFilters = [];
@@ -294,9 +325,9 @@ exports.getUsers = async (req, res) => {
 
     if (search) {
       andFilters.push({ $or: [
-        { fullName: { $regex: search, $options: 'i' } },
-        { email: { $regex: search, $options: 'i' } },
-        { phone: { $regex: search, $options: 'i' } }
+        { fullName: { $regex: escapeRegex(search), $options: 'i' } },
+        { email: { $regex: escapeRegex(search), $options: 'i' } },
+        { phone: { $regex: escapeRegex(search), $options: 'i' } }
       ] });
     }
 
@@ -306,7 +337,7 @@ exports.getUsers = async (req, res) => {
 
     const users = await User.find(query)
       .select('-password')
-      .sort(sort)
+      .sort(String(sort))
       .skip(skip)
       .limit(parseInt(limit));
 
@@ -365,10 +396,16 @@ exports.createUser = async (req, res) => {
       });
     }
 
-    const safeUserType = ['shipper', 'transporter', 'trailer_owner', 'rental_owner', 'driver', 'roadside_provider', 'corporate', 'admin', 'clerk'].includes(userType)
+    const safeUserType = ASSIGNABLE_USER_TYPES.includes(userType)
       ? userType
       : 'shipper';
     const safePlatformRole = normalizePlatformRole(platformRole, safeUserType);
+    if (!USER_STATUSES.includes(status) || status === 'deleted') {
+      return res.status(400).json({ success: false, message: 'Invalid account status' });
+    }
+    if (safePlatformRole === 'main_admin' && !(await canManageMainAdmin(req.user))) {
+      return res.status(403).json({ success: false, message: 'Only a main administrator can create another main administrator' });
+    }
     const user = await User.create({
       fullName,
       email,
@@ -379,6 +416,7 @@ exports.createUser = async (req, res) => {
       platformRole: safePlatformRole,
       isPlatformStaff: Boolean(safePlatformRole || ['admin', 'clerk'].includes(safeUserType)),
       status,
+      isActive: status === 'active',
       governmentId
     });
 
@@ -471,21 +509,84 @@ exports.updateUser = async (req, res) => {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
+    if (userType && !ASSIGNABLE_USER_TYPES.includes(userType)) {
+      return res.status(400).json({ success: false, message: 'Invalid user type' });
+    }
+    if (status && !USER_STATUSES.includes(status)) {
+      return res.status(400).json({ success: false, message: 'Invalid account status' });
+    }
+
+    const isSelf = String(user._id) === String(req.user._id || req.user.id);
+    const changesAccess = Boolean(userType) || roles !== undefined || platformRole !== undefined;
+    if (isSelf && (changesAccess || (status && status !== user.status))) {
+      return res.status(400).json({ success: false, message: 'You cannot change your own access or account status' });
+    }
+
+    const nextUserType = userType || user.userType;
+    const nextPlatformRole = (platformRole !== undefined || userType === 'admin' || userType === 'clerk')
+      ? normalizePlatformRole(platformRole, nextUserType)
+      : user.platformRole;
+    const touchesMainAdmin = user.platformRole === 'main_admin' || nextPlatformRole === 'main_admin';
+    if (touchesMainAdmin && !(await canManageMainAdmin(req.user))) {
+      return res.status(403).json({ success: false, message: 'Only a main administrator can change a main administrator account' });
+    }
+
+    const before = {
+      fullName: user.fullName,
+      email: user.email,
+      phone: user.phone,
+      userType: user.userType,
+      roles: [...(user.roles || [])],
+      platformRole: user.platformRole,
+      status: user.status
+    };
+
     // Update fields
     if (fullName) user.fullName = fullName;
     if (email) user.email = email;
     if (phone) user.phone = phone;
     if (userType) user.userType = userType;
-    if (roles !== undefined) user.roles = normalizeRoles(roles, userType || user.userType);
+    if (roles !== undefined) user.roles = normalizeRoles(roles, nextUserType);
     if (platformRole !== undefined || userType === 'admin' || userType === 'clerk') {
-      user.platformRole = normalizePlatformRole(platformRole, userType || user.userType);
+      user.platformRole = nextPlatformRole;
       user.isPlatformStaff = Boolean(user.platformRole || ['admin', 'clerk'].includes(user.userType));
     }
-    if (status) user.status = status;
+    if (status) {
+      user.status = status;
+      user.isActive = status === 'active';
+    }
     if (governmentId !== undefined) user.governmentId = String(governmentId || '').trim();
-    if (verification) user.verification = { ...user.verification, ...verification };
+    // Only the personal details may be edited here. Verification status,
+    // documents and approval go through PUT /users/:id/verify, which enforces the
+    // document checks and records the decision.
+    if (verification?.personalInfo && typeof verification.personalInfo === 'object') {
+      PERSONAL_INFO_FIELDS.forEach(field => {
+        if (verification.personalInfo[field] !== undefined) {
+          user.set(`verification.personalInfo.${field}`, verification.personalInfo[field]);
+        }
+      });
+    }
 
     await user.save();
+
+    await recordAudit({
+      actor: req.user,
+      action: 'user.updated',
+      entityType: 'User',
+      entityId: user._id,
+      entityRef: user.email,
+      before,
+      after: {
+        fullName: user.fullName,
+        email: user.email,
+        phone: user.phone,
+        userType: user.userType,
+        roles: user.roles,
+        platformRole: user.platformRole,
+        status: user.status
+      },
+      req
+    });
 
     res.status(200).json({
       success: true,
@@ -493,6 +594,15 @@ exports.updateUser = async (req, res) => {
       data: user
     });
   } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).json({ success: false, message: 'A user with this email or phone already exists' });
+    }
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({
+        success: false,
+        message: Object.values(error.errors || {})[0]?.message || 'Invalid user details'
+      });
+    }
     console.error('Update user error:', error);
     res.status(500).json({ success: false, message: 'Error updating user' });
   }
@@ -685,13 +795,15 @@ exports.verifyCorporateAccount = async (req, res) => {
 
 exports.getVehicles = async (req, res) => {
   try {
-    const { page = 1, limit = 20, verificationStatus, status, search } = req.query;
+    const { page: rawPage = 1, limit: rawLimit = 20, verificationStatus, status, search } = req.query;
+    const page = clampPage(rawPage);
+    const limit = clampLimit(rawLimit, 20);
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
     const query = {};
     if (verificationStatus) query['verification.status'] = verificationStatus;
     if (status) query.status = status;
-    if (search) query.registrationNumber = { $regex: search, $options: 'i' };
+    if (search) query.registrationNumber = { $regex: escapeRegex(search), $options: 'i' };
 
     const vehicles = await Vehicle.find(query)
       .populate('owner', 'fullName name email phone userType')
@@ -813,7 +925,9 @@ exports.verifyVehicle = async (req, res) => {
 
 exports.getAuditLogs = async (req, res) => {
   try {
-    const { entityType, entityId, action, page = 1, limit = 50 } = req.query;
+    const { entityType, entityId, action, page: rawPage = 1, limit: rawLimit = 50 } = req.query;
+    const page = clampPage(rawPage);
+    const limit = clampLimit(rawLimit, 50);
     const query = {};
     if (entityType) query.entityType = entityType;
     if (entityId) query.entityId = entityId;
@@ -849,7 +963,9 @@ exports.getAuditLogs = async (req, res) => {
 // @access  Private/Admin
 exports.getBookings = async (req, res) => {
   try {
-    const { status, search, startDate, endDate, userId, page = 1, limit = 20, sort = '-createdAt' } = req.query;
+    const { status, search, startDate, endDate, userId, page: rawPage = 1, limit: rawLimit = 20, sort = '-createdAt' } = req.query;
+    const page = clampPage(rawPage);
+    const limit = clampLimit(rawLimit, 20);
 
     let query = {};
 
@@ -876,10 +992,10 @@ exports.getBookings = async (req, res) => {
 
     if (search) {
       andConditions.push({ $or: [
-        { bookingId: { $regex: search, $options: 'i' } },
-        { bookingReference: { $regex: search, $options: 'i' } },
-        { 'pickup.address': { $regex: search, $options: 'i' } },
-        { 'delivery.address': { $regex: search, $options: 'i' } }
+        { bookingId: { $regex: escapeRegex(search), $options: 'i' } },
+        { bookingReference: { $regex: escapeRegex(search), $options: 'i' } },
+        { 'pickup.address': { $regex: escapeRegex(search), $options: 'i' } },
+        { 'delivery.address': { $regex: escapeRegex(search), $options: 'i' } }
       ] });
     }
 
@@ -892,7 +1008,7 @@ exports.getBookings = async (req, res) => {
     const bookings = await Booking.find(query)
       .populate('shipper', 'fullName name email phone')
       .populate('transporter', 'fullName name email phone')
-      .sort(sort)
+      .sort(String(sort))
       .skip(skip)
       .limit(parseInt(limit));
 
@@ -971,7 +1087,9 @@ function serializeDispute(claim) {
 // @access  Private/Admin
 exports.getDisputes = async (req, res) => {
   try {
-    const { status, page = 1, limit = 20 } = req.query;
+    const { status, page: rawPage = 1, limit: rawLimit = 20 } = req.query;
+    const page = clampPage(rawPage);
+    const limit = clampLimit(rawLimit, 20);
 
     const query = { 'metadata.caseType': 'platform_dispute' };
 
@@ -1078,7 +1196,9 @@ exports.resolveDispute = async (req, res) => {
 // @access  Private/Admin
 exports.getPayments = async (req, res) => {
   try {
-    const { status, method, startDate, endDate, page = 1, limit = 20 } = req.query;
+    const { status, method, startDate, endDate, page: rawPage = 1, limit: rawLimit = 20 } = req.query;
+    const page = clampPage(rawPage);
+    const limit = clampLimit(rawLimit, 20);
 
     let query = {};
 
@@ -1173,7 +1293,9 @@ exports.confirmPayment = async (req, res) => {
 // @access  Private/Admin
 exports.getRentals = async (req, res) => {
   try {
-    const { status, itemType, page = 1, limit = 20 } = req.query;
+    const { status, itemType, page: rawPage = 1, limit: rawLimit = 20 } = req.query;
+    const page = clampPage(rawPage);
+    const limit = clampLimit(rawLimit, 20);
     const query = {};
 
     if (status && status !== 'all') query.status = status;
@@ -1341,7 +1463,9 @@ exports.settleRental = async (req, res) => {
 
 exports.getRatings = async (req, res) => {
   try {
-    const { page = 1, limit = 20 } = req.query;
+    const { page: rawPage = 1, limit: rawLimit = 20 } = req.query;
+    const page = clampPage(rawPage);
+    const limit = clampLimit(rawLimit, 20);
     const skip = (parseInt(page) - 1) * parseInt(limit);
     const ratings = await Rating.find({})
       .populate('booking', 'bookingReference bookingId')
@@ -1608,7 +1732,9 @@ exports.testIntegrationSetting = async (req, res) => {
 // @access  Private/Admin
 exports.getPendingVerifications = async (req, res) => {
   try {
-    const { page = 1, limit = 20 } = req.query;
+    const { page: rawPage = 1, limit: rawLimit = 20 } = req.query;
+    const page = clampPage(rawPage);
+    const limit = clampLimit(rawLimit, 20);
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
     const users = await User.find(verificationQueueQuery)

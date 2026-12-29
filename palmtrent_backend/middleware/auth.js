@@ -20,6 +20,30 @@ const getEffectiveRoles = (user) => {
   return roles;
 };
 
+// JWT iat is in whole seconds; a token minted in the same second as the change
+// still counts as issued after it.
+const isTokenIssuedBeforePasswordChange = (decoded, user) => {
+  if (!user?.passwordChangedAt || !decoded?.iat) return false;
+  const changedAtSeconds = Math.floor(new Date(user.passwordChangedAt).getTime() / 1000);
+  return decoded.iat < changedAtSeconds;
+};
+
+// Clerks are platform staff for the courier desk only. Admin-console routes
+// (users, payments, integrations, monetization) need an administrator.
+const isPlatformAdministrator = (user) => {
+  if (!user) return false;
+  if (['main_admin', 'admin'].includes(user.platformRole)) return true;
+  return user.userType === 'admin' && user.platformRole !== 'clerk';
+};
+
+const requirePlatformAdmin = (req, res, next) => {
+  if (isPlatformAdministrator(req.user)) return next();
+  return res.status(403).json({
+    success: false,
+    message: 'Administrator access is required for this action'
+  });
+};
+
 const protect = async (req, res, next) => {
   try {
     let token;
@@ -49,6 +73,15 @@ const protect = async (req, res, next) => {
         return res.status(401).json({
           success: false,
           message: 'Account is not active'
+        });
+      }
+
+      // A password reset signs out every session issued before it
+      if (isTokenIssuedBeforePasswordChange(decoded, user)) {
+        return res.status(401).json({
+          success: false,
+          code: 'SESSION_EXPIRED',
+          message: 'Your password was changed. Please sign in again.'
         });
       }
 
@@ -222,14 +255,20 @@ const requireRentalPermission = (...required) => {
 };
 
 const generateToken = (id) => {
+  // Without a default, a missing JWT_EXPIRES_IN made jwt.sign throw and every
+  // login/registration fail with a 500.
   return jwt.sign({ id }, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_EXPIRES_IN,
+    expiresIn: process.env.JWT_EXPIRES_IN || '7d',
   });
 };
 
 module.exports = {
   protect,
   authorize,
+  requirePlatformAdmin,
+  isPlatformAdministrator,
+  isTokenIssuedBeforePasswordChange,
+  getEffectiveRoles,
   requireCorporateRole,
   requireCorporatePermission,
   requireRentalPermission,

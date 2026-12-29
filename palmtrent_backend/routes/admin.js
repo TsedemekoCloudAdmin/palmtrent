@@ -33,13 +33,16 @@ const {
 } = require('../controllers/adminController');
 const monetizationController = require('../controllers/monetizationController');
 const InsuranceProvider = require('../models/InsuranceProvider');
-const { protect, authorize } = require('../middleware/auth');
+const { protect, authorize, requirePlatformAdmin } = require('../middleware/auth');
 const { seedAll: seedReferenceData } = require('../scripts/seedReferenceData');
 const { seedVehicleModels } = require('../scripts/seedVehicleModels');
 
 // All routes require authentication and admin role
 router.use(protect);
 router.use(authorize('admin'));
+// Clerks count as platform staff but work the courier desk only; the admin
+// console (users, payments, integrations, monetization) is for administrators.
+router.use(requirePlatformAdmin);
 
 const seedJobs = new Map();
 

@@ -38,6 +38,18 @@ const userSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  // Set by a password reset; sessions (JWTs) issued before it are rejected.
+  passwordChangedAt: Date,
+  // Consecutive failed sign-ins and the temporary lock they trigger
+  failedLoginAttempts: {
+    type: Number,
+    default: 0,
+    select: false
+  },
+  lockUntil: {
+    type: Date,
+    select: false
+  },
   userType: {
     type: String,
     required: true,
@@ -352,6 +364,8 @@ userSchema.methods.comparePassword = async function(candidatePassword) {
 userSchema.methods.toJSON = function() {
   const user = this.toObject();
   delete user.password;
+  delete user.failedLoginAttempts;
+  delete user.lockUntil;
   return user;
 };
 

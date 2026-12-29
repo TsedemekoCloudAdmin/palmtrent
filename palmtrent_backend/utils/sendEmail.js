@@ -1,24 +1,48 @@
 const nodemailer = require('nodemailer');
 
-const createTransporter = () => {
+const { getIntegrationConfig } = require('../services/integrationSettingsService');
+
+// Uses the email integration saved in the admin console, falling back to env,
+// the same way notificationService does. Port 465 needs an implicit-TLS
+// connection; it used to be opened with secure:false and every send failed.
+const loadEmailConfig = async () => {
+  let config = {};
+  try {
+    config = await getIntegrationConfig('email') || {};
+  } catch (error) {
+    config = {};
+  }
+  return {
+    host: config.host || process.env.EMAIL_HOST,
+    port: Number(config.port || process.env.EMAIL_PORT || 587),
+    user: config.user || process.env.EMAIL_USER,
+    pass: config.pass || process.env.EMAIL_PASS,
+    from: config.from || process.env.EMAIL_FROM
+  };
+};
+
+const createTransporter = (config) => {
   return nodemailer.createTransport({
-    host: process.env.EMAIL_HOST,
-    port: process.env.EMAIL_PORT,
-    secure: false,
+    host: config.host,
+    port: config.port,
+    secure: config.port === 465 || process.env.EMAIL_SECURE === 'true',
     auth: {
-      user: process.env.EMAIL_USER,
-      pass: process.env.EMAIL_PASS,
+      user: config.user,
+      pass: config.pass,
     },
   });
 };
 
+const fromAddress = (config) => config.from || `"Palmtrent" <${config.user}>`;
+
 const sendPasswordResetEmail = async (email, resetToken) => {
   try {
-    const transporter = createTransporter();
-    const resetUrl = `${process.env.FRONTEND_URL}/reset-password?token=${resetToken}`;
+    const config = await loadEmailConfig();
+    const transporter = createTransporter(config);
+    const resetUrl = `${process.env.FRONTEND_URL}/reset-password?token=${encodeURIComponent(resetToken)}`;
 
     const mailOptions = {
-      from: `"Palmtrent" <${process.env.EMAIL_USER}>`,
+      from: fromAddress(config),
       to: email,
       subject: 'Password Reset Request - Palmtrent',
       html: `
@@ -50,10 +74,11 @@ const sendPasswordResetEmail = async (email, resetToken) => {
 
 const sendVerificationEmail = async (email, verificationCode) => {
   try {
-    const transporter = createTransporter();
+    const config = await loadEmailConfig();
+    const transporter = createTransporter(config);
 
     const mailOptions = {
-      from: `"Palmtrent" <${process.env.EMAIL_USER}>`,
+      from: fromAddress(config),
       to: email,
       subject: 'Email Verification - Palmtrent',
       html: `

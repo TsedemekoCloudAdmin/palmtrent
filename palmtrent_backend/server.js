@@ -10,6 +10,7 @@ const connectDB = require('./config/database');
 const validateEnv = require('./config/validateEnv');
 const { setupSocketHandler } = require('./socket/socketHandler');
 const { requestContext } = require('./middleware/observability');
+const { sanitizeRequest } = require('./middleware/sanitize');
 const opsController = require('./controllers/opsController');
 
 // Route files
@@ -63,7 +64,7 @@ app.use(helmet());
 // Rate limiting
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100,
+  max: Number(process.env.RATE_LIMIT_MAX) || 100,
   message: {
     success: false,
     message: 'Too many requests from this IP, please try again later.'
@@ -79,6 +80,8 @@ app.use(express.json({
   }
 }));
 app.use(express.urlencoded({ extended: true }));
+// Drop "$"-prefixed keys so request data cannot inject MongoDB query operators
+app.use(sanitizeRequest);
 
 // CORS middleware
 const allowedOrigins = (process.env.CORS_ORIGINS || process.env.FRONTEND_URL || '*')
@@ -90,7 +93,9 @@ app.use(cors({
     if (allowedOrigins.includes('*') || !origin || allowedOrigins.includes(origin)) {
       return callback(null, true);
     }
-    return callback(new Error('Origin not allowed by CORS'));
+    const error = new Error('Origin not allowed by CORS');
+    error.statusCode = 403;
+    return callback(error);
   },
   credentials: true
 }));
@@ -153,10 +158,14 @@ app.use((req, res) => {
 app.use((err, req, res, next) => {
   console.error('Global error handler:', err);
 
-  res.status(err.statusCode || 500).json({
+  const statusCode = err.statusCode || err.status || 500;
+  // Unexpected errors can carry database or driver details; only show those
+  // outside production. Deliberate 4xx errors keep their message.
+  const exposeMessage = statusCode < 500 || process.env.NODE_ENV !== 'production';
+  res.status(statusCode).json({
     success: false,
     requestId: req.requestId,
-    message: err.message || 'Internal Server Error',
+    message: exposeMessage ? (err.message || 'Internal Server Error') : 'Internal Server Error',
     ...(process.env.NODE_ENV === 'development' && { stack: err.stack })
   });
 });
@@ -169,7 +178,8 @@ const server = http.createServer(app);
 // Setup Socket.io
 const io = new Server(server, {
   cors: {
-    origin: process.env.FRONTEND_URL || '*',
+    // Same allow-list as the REST API, so every configured web origin can connect
+    origin: allowedOrigins.includes('*') ? '*' : allowedOrigins,
     methods: ['GET', 'POST'],
     credentials: true
   },
@@ -196,12 +206,11 @@ if (process.env.ENABLE_OFFER_CASCADE_SCHEDULER === 'true') {
     .catch(error => console.error('Offer cascade failed:', error)), 5 * 60 * 1000).unref();
 }
 
-// Handle unhandled promise rejections
+// Log unhandled promise rejections. A stray fire-and-forget rejection (a failed
+// notification, a webhook follow-up) used to close the server and exit, taking
+// every live request and socket down with it.
 process.on('unhandledRejection', (err, promise) => {
-  console.log('Unhandled Rejection at:', promise, 'reason:', err);
-  server.close(() => {
-    process.exit(1);
-  });
+  console.error('Unhandled Rejection at:', promise, 'reason:', err);
 });
 
 module.exports = { app, io };

@@ -18,10 +18,17 @@ const validateRegistration = [
     .isLength({ min: 2, max: 100 })
     .withMessage('Full name must be between 2 and 100 characters'),
   
+  // Lower-case only: the default normalizeEmail() strips Gmail dots and
+  // "+tags", which stored a different address from the one that was verified
+  // and made sign-in and password reset with the typed address fail.
   body('email')
+    .isString()
+    .withMessage('Please provide a valid email')
+    .bail()
+    .trim()
     .isEmail()
-    .normalizeEmail()
-    .withMessage('Please provide a valid email'),
+    .withMessage('Please provide a valid email')
+    .toLowerCase(),
   
   body('phone')
     .matches(/^\+263[0-9]{9}$/)
@@ -43,6 +50,10 @@ const validateLogin = [
   body().custom((_, { req }) => {
     const phone = req.body.phone;
     const email = req.body.email;
+
+    if ((phone && typeof phone !== 'string') || (email && typeof email !== 'string')) {
+      throw new Error('Please provide an email address or Zimbabwean phone number');
+    }
 
     if (!phone && !email) {
       throw new Error('Please provide an email address or Zimbabwean phone number');
@@ -68,19 +79,29 @@ const validateLogin = [
 
 const validateForgotPassword = [
   body('email')
+    .isString()
+    .withMessage('Please provide a valid email')
+    .bail()
+    .trim()
     .isEmail()
-    .normalizeEmail()
-    .withMessage('Please provide a valid email'),
+    .withMessage('Please provide a valid email')
+    .toLowerCase(),
   
   handleValidationErrors
 ];
 
 const validateResetPassword = [
   body('token')
+    .isString()
+    .withMessage('Reset token is required')
+    .bail()
     .notEmpty()
     .withMessage('Reset token is required'),
   
   body('password')
+    .isString()
+    .withMessage('Password must be at least 8 characters long')
+    .bail()
     .isLength({ min: 8 })
     .withMessage('Password must be at least 8 characters long'),
   
@@ -90,6 +111,9 @@ const validateResetPassword = [
 const validatePhoneVerification = [
   body().custom((_, { req }) => {
     const { phone, email } = req.body;
+    if ((phone && typeof phone !== 'string') || (email && typeof email !== 'string')) {
+      throw new Error('Provide either a phone number or email address');
+    }
     if (!phone && !email) {
       throw new Error('Provide either a phone number or email address');
     }
@@ -104,11 +128,26 @@ const validatePhoneVerification = [
   handleValidationErrors
 ];
 
+// The code must be a plain string; an object such as { "$ne": "" } would
+// otherwise match any outstanding code for the phone or email.
+const validateVerificationCode = [
+  ...validatePhoneVerification.slice(0, -1),
+  body('code')
+    .isString()
+    .withMessage('Enter the verification code you received')
+    .bail()
+    .trim()
+    .matches(/^[0-9]{4,8}$/)
+    .withMessage('Enter the verification code you received'),
+  handleValidationErrors
+];
+
 module.exports = {
   validateRegistration,
   validateLogin,
   validateForgotPassword,
   validateResetPassword,
   validatePhoneVerification,
+  validateVerificationCode,
   handleValidationErrors
 };
