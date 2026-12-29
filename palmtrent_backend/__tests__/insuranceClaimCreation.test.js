@@ -302,3 +302,37 @@ describe('submitClaim', () => {
     expect(res.json.mock.calls[0][0]).toMatchObject({ success: true, data: { status: 'submitted' } });
   });
 });
+
+describe('createClaim location and documents', () => {
+  test('stores the GPS position of the incident as a point', async () => {
+    const res = response();
+    await createClaim(request(validBody({ locationCoordinates: { latitude: -18.9201, longitude: 29.8139 } })), res);
+
+    expect(res.status).toHaveBeenCalledWith(201);
+    expect(savedClaims[0].incident.location).toEqual({ type: 'Point', coordinates: [29.8139, -18.9201] });
+  });
+
+  test('rejects coordinates that are not a real position', async () => {
+    const res = response();
+    await createClaim(request(validBody({ locationCoordinates: { latitude: 120, longitude: 29.8 } })), res);
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(savedClaims).toHaveLength(0);
+  });
+
+  test('accepts the claimant\'s own PDF invoice alongside the photos', async () => {
+    const pdf = OWN_PHOTO.replace(/\.[a-z]+$/i, '.pdf');
+    const res = response();
+    await createClaim(request(validBody({
+      documents: [
+        { type: 'photo_damage', name: 'damage.jpg', url: OWN_PHOTO },
+        { type: 'invoice', name: 'invoice.pdf', url: pdf }
+      ]
+    })), res);
+
+    expect(res.status).toHaveBeenCalledWith(201);
+    expect(savedClaims[0].documents).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'invoice', name: 'invoice.pdf', url: pdf })
+    ]));
+  });
+});

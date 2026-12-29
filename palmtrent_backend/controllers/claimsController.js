@@ -403,6 +403,16 @@ exports.createClaim = async (req, res) => {
       return badRequest('The incident date cannot be in the future');
     }
     const locationDescription = cleanText(body.locationDescription, 500);
+    // Optional GPS position of the incident, stored as a GeoJSON point
+    let incidentLocation;
+    if (body.locationCoordinates) {
+      const latitude = Number(body.locationCoordinates.latitude);
+      const longitude = Number(body.locationCoordinates.longitude);
+      if (!(Math.abs(latitude) <= 90) || !(Math.abs(longitude) <= 180) || (latitude === 0 && longitude === 0)) {
+        return badRequest('The incident location coordinates are not valid');
+      }
+      incidentLocation = { type: 'Point', coordinates: [longitude, latitude] };
+    }
     const policeReportNumber = cleanText(body.policeReportNumber, 100);
     if (incidentType === 'theft' && !policeReportNumber) {
       return badRequest('A police report number is required for theft claims');
@@ -516,6 +526,7 @@ exports.createClaim = async (req, res) => {
         description: incidentDescription,
         dateOccurred: incidentDate,
         locationDescription: locationDescription || undefined,
+        location: incidentLocation,
         reportedToPolice: !!policeReportNumber,
         policeReportNumber: policeReportNumber || undefined
       },
