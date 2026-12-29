@@ -74,7 +74,7 @@ class DocumentExpiryService {
         { 'documents.permits.expiryDate': { $lte: thirtyDaysFromNow } }
       ],
       status: { $ne: 'inactive' }
-    }).populate('owner', 'name email phone pushToken');
+    }).populate('owner', 'fullName email phone');
 
     results.checked = vehicles.length;
 
@@ -188,10 +188,11 @@ class DocumentExpiryService {
       $or: [
         { 'insurance.expiryDate': { $lte: thirtyDaysFromNow } },
         { 'documents.roadworthyCertificate.expiryDate': { $lte: thirtyDaysFromNow } },
-        { 'documents.licenseDisc.expiryDate': { $lte: thirtyDaysFromNow } }
+        { 'documents.registration.expiryDate': { $lte: thirtyDaysFromNow } },
+        { 'documents.permits.expiryDate': { $lte: thirtyDaysFromNow } }
       ],
       status: { $ne: 'inactive' }
-    }).populate('owner', 'name email phone pushToken');
+    }).populate('owner', 'fullName email phone');
 
     results.checked = trailers.length;
 
@@ -236,14 +237,22 @@ class DocumentExpiryService {
         }
       }
 
-      // Check license disc
-      if (trailer.documents?.licenseDisc?.expiryDate) {
+      // Check license disc (the Trailer model keeps it as the registration expiry)
+      // and any permits
+      const trailerDocs = [];
+      if (trailer.documents?.registration?.expiryDate) {
+        trailerDocs.push(['License Disc', trailer.documents.registration.expiryDate]);
+      }
+      for (const permit of trailer.documents?.permits || []) {
+        if (permit?.expiryDate) trailerDocs.push([`${permit.type || 'Operating'} Permit`, permit.expiryDate]);
+      }
+      for (const [documentType, expiryDate] of trailerDocs) {
         const alert = await this.processDocumentExpiry(
           trailer.owner,
           trailer,
           'trailer',
-          'License Disc',
-          trailer.documents.licenseDisc.expiryDate,
+          documentType,
+          expiryDate,
           trailer.registrationNumber
         );
         if (alert) {
@@ -272,8 +281,11 @@ class DocumentExpiryService {
 
     const daysUntilExpiry = Math.ceil((expiry - today) / (1000 * 60 * 60 * 24));
 
-    // Check if this falls within our alert thresholds
-    const shouldAlert = this.alertThresholds.includes(daysUntilExpiry) || daysUntilExpiry < 0;
+    // Alert on the threshold days before expiry. Once expired, alert the day
+    // after and then weekly, instead of every daily run until it is renewed.
+    const daysExpired = -daysUntilExpiry;
+    const shouldAlert = this.alertThresholds.includes(daysUntilExpiry) ||
+      (daysExpired > 0 && (daysExpired === 1 || daysExpired % 7 === 0));
 
     if (!shouldAlert) {
       return null;
@@ -350,23 +362,11 @@ class DocumentExpiryService {
             ? `/vehicles/${alertData.assetId}/documents`
             : `/trailers/${alertData.assetId}/documents`
         },
-        priority: alertLevel === 'critical' || alertLevel === 'urgent' ? 'high' : 'normal'
+        // 'high' priority also pushes to the owner's device (Expo / FCM).
+        priority: ['critical', 'urgent', 'high'].includes(alertLevel) ? 'high' : 'normal'
       });
     } catch (error) {
       console.error('Error creating in-app notification:', error);
-    }
-
-    // Send push notification for urgent alerts
-    if (['critical', 'urgent', 'high'].includes(alertLevel) && owner.pushToken) {
-      try {
-        await notificationService.sendPushNotification(owner.pushToken, {
-          title,
-          body: message,
-          data: { type: 'document_expiry', assetId: alertData.assetId }
-        });
-      } catch (error) {
-        console.error('Error sending push notification:', error);
-      }
     }
 
     // Send email for critical alerts
@@ -513,8 +513,13 @@ class DocumentExpiryService {
     if (trailer.documents?.roadworthyCertificate?.expiryDate) {
       docs.push({ type: 'Roadworthy Certificate', expiryDate: trailer.documents.roadworthyCertificate.expiryDate });
     }
-    if (trailer.documents?.licenseDisc?.expiryDate) {
-      docs.push({ type: 'License Disc', expiryDate: trailer.documents.licenseDisc.expiryDate });
+    if (trailer.documents?.registration?.expiryDate) {
+      docs.push({ type: 'License Disc', expiryDate: trailer.documents.registration.expiryDate });
+    }
+    for (const permit of trailer.documents?.permits || []) {
+      if (permit?.expiryDate) {
+        docs.push({ type: `${permit.type || 'Operating'} Permit`, expiryDate: permit.expiryDate });
+      }
     }
 
     return docs;

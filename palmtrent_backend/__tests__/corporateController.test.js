@@ -85,6 +85,8 @@ describe('corporateController team permissions', () => {
       permissions: ['view_all_bookings']
     };
     const corporateAccount = {
+      // The requester owns the account, so they may grant admin access.
+      user: 'admin-1',
       settings: { allowedUsers: [allowedUser] },
       save: jest.fn().mockResolvedValue()
     };

@@ -10,6 +10,7 @@ const {
   getActiveRentals,
   approveRental,
   rejectRental,
+  cancelRentalRequest,
   confirmPickup,
   confirmReturn,
   getRentalById,
@@ -41,6 +42,8 @@ router.get('/:id', getRentalById);
 // Owner actions (staff need the rentals:write permission)
 router.post('/:id/approve', requireRentalPermission('rentals:write'), approveRental);
 router.post('/:id/reject', requireRentalPermission('rentals:write'), rejectRental);
+// Renter withdraws an unpaid request
+router.post('/:id/cancel', cancelRentalRequest);
 router.post('/:id/pay', initiateRentalPayment);
 router.get('/:id/payment-status', checkRentalPaymentStatus);
 router.post('/payment/confirm', confirmRentalPayment);

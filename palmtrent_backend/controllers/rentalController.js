@@ -4,6 +4,7 @@ const Trailer = require('../models/Trailer');
 const VehicleType = require('../models/VehicleType');
 const User = require('../models/User');
 const Driver = require('../models/Driver');
+const Payment = require('../models/Payment');
 const rentalPaymentService = require('../services/rentalPaymentService');
 const monetizationService = require('../services/monetizationService');
 const { getRentalOwnerScopeId, canAccessRentalOwnerResource, canReadRental } = require('../services/resourceAccessService');
@@ -16,6 +17,34 @@ const TRAILER_FLEET_ITEM_TYPES = ['trailer', 'tractor_unit', 'truck', 'full_rig'
 const VEHICLE_RENTAL_ITEM_TYPES = ['vehicle', 'small_vehicle', 'car'];
 const SMALL_VEHICLE_CATEGORIES = ['car', 'suv', 'bakkie', 'van'];
 const BLOCKING_RENTAL_STATUSES = ['pending', 'approved', 'payment_pending', 'confirmed', 'active', 'disputed', 'overdue'];
+
+// Assets whose insurance, licence disc or roadworthy certificate has lapsed are
+// kept off the rental marketplace and cannot be booked until renewed.
+function getExpiredDocumentIssues(item, now = new Date()) {
+  const checks = [
+    ['insurance', item?.insurance?.expiryDate],
+    ['licence disc', item?.documents?.license?.expiryDate],
+    ['roadworthy certificate', item?.documents?.roadworthyCertificate?.expiryDate]
+  ];
+  return checks
+    .filter(([, expiry]) => expiry && new Date(expiry) < now)
+    .map(([label]) => label);
+}
+
+function expiredDocumentsExclusion(now = new Date()) {
+  return {
+    $nor: [
+      { 'insurance.expiryDate': { $lt: now } },
+      { 'documents.license.expiryDate': { $lt: now } },
+      { 'documents.roadworthyCertificate.expiryDate': { $lt: now } }
+    ]
+  };
+}
+
+function nonNegativeAmount(value) {
+  const number = Number(value || 0);
+  return Number.isFinite(number) && number > 0 ? number : 0;
+}
 
 function isTrailerFleetItem(itemType) {
   return TRAILER_FLEET_ITEM_TYPES.includes(itemType);
@@ -112,10 +141,11 @@ function buildInspectionPayload(body = {}, fallbackNotes) {
 }
 
 function applyAdditionalReturnCharges(rental, body = {}) {
-  const damageFees = Number(body.damageFees || 0);
-  const cleaningFees = Number(body.cleaningFees || 0);
-  const lateFees = Number(body.lateFees || 0);
-  const extraKmFees = Number(body.extraKmFees || 0);
+  // Negative or non-numeric charges would reduce the total (or make it NaN).
+  const damageFees = nonNegativeAmount(body.damageFees);
+  const cleaningFees = nonNegativeAmount(body.cleaningFees);
+  const lateFees = nonNegativeAmount(body.lateFees);
+  const extraKmFees = nonNegativeAmount(body.extraKmFees);
   rental.pricing.damageFees = damageFees;
   rental.pricing.cleaningFees = cleaningFees;
   rental.pricing.lateFees = lateFees;
@@ -307,7 +337,8 @@ exports.getAvailableRentals = async (req, res) => {
       const vehicleQuery = {
         'rentalSettings.availableForRental': true,
         status: 'available',
-        owner: { $in: eligibleRentalOwnerIds }
+        owner: { $in: eligibleRentalOwnerIds },
+        ...expiredDocumentsExclusion()
       };
 
       if (requestedItemType === 'small_vehicle' || requestedItemType === 'car') {
@@ -374,7 +405,8 @@ exports.getAvailableRentals = async (req, res) => {
       const trailerQuery = {
         'rentalSettings.availableForRental': true,
         status: 'available',
-        owner: { $in: eligibleRentalOwnerIds }
+        owner: { $in: eligibleRentalOwnerIds },
+        ...expiredDocumentsExclusion()
       };
 
       if (requestedItemType) {
@@ -458,9 +490,9 @@ exports.getAvailableRentals = async (req, res) => {
     });
   } catch (error) {
     console.error('Get available rentals error:', error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
-      message: 'Failed to fetch available rentals'
+      message: error.statusCode ? error.message : 'Failed to fetch available rentals'
     });
   }
 };
@@ -501,11 +533,39 @@ exports.initiateRentalPayment = async (req, res) => {
 exports.confirmRentalPayment = async (req, res) => {
   try {
     const { paymentReference } = req.body;
-    const rental = await rentalPaymentService.confirmRentalPayment(paymentReference, {
-      source: 'manual_confirmation',
-      confirmedBy: req.user.id
-    });
-    res.json({ success: true, data: rental, message: 'Rental payment confirmed' });
+    if (!paymentReference) {
+      return res.status(400).json({ success: false, message: 'paymentReference is required' });
+    }
+
+    const payment = await Payment.findOne({ paymentReference });
+    const rental = payment?.rental ? await Rental.findById(payment.rental) : null;
+    if (!payment || !rental) {
+      return res.status(404).json({ success: false, message: 'Rental payment not found' });
+    }
+    if (!canReadRental(req.user, rental) && !canAccessRentalOwnerResource(req.user, rental.owner)) {
+      return res.status(403).json({ success: false, message: 'Not authorized to confirm this rental payment' });
+    }
+
+    // Only Palmtrent admins may confirm by hand. Renters and owners can only ask
+    // the gateway for the real status, so an unpaid rental cannot be marked paid.
+    if (req.user.userType === 'admin') {
+      const confirmed = await rentalPaymentService.confirmRentalPayment(paymentReference, {
+        source: 'manual_confirmation',
+        confirmedBy: req.user.id
+      });
+      return res.json({ success: true, data: confirmed, message: 'Rental payment confirmed' });
+    }
+
+    const result = await rentalPaymentService.refreshRentalPaymentStatus(paymentReference);
+    const refreshedPayment = await Payment.findOne({ paymentReference });
+    if (refreshedPayment?.status !== 'confirmed') {
+      return res.status(409).json({
+        success: false,
+        message: 'The payment has not been confirmed by the payment provider yet',
+        data: { paymentStatus: refreshedPayment?.status || payment.status }
+      });
+    }
+    res.json({ success: true, data: result, message: 'Rental payment confirmed' });
   } catch (error) {
     console.error('Confirm rental payment error:', error);
     res.status(500).json({ success: false, message: error.message || 'Failed to confirm rental payment' });
@@ -518,7 +578,7 @@ exports.checkRentalPaymentStatus = async (req, res) => {
     if (!rental) {
       return res.status(404).json({ success: false, message: 'Rental not found' });
     }
-    if (![rental.owner.toString(), rental.renter.toString()].includes(req.user.id)) {
+    if (!canReadRental(req.user, rental) && !canAccessRentalOwnerResource(req.user, rental.owner)) {
       return res.status(403).json({ success: false, message: 'Not authorized to view this rental payment' });
     }
     if (!rental.payment?.paymentReference) {
@@ -621,6 +681,14 @@ exports.createRentalRequest = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: 'This item is currently unavailable'
+      });
+    }
+
+    const expiredDocuments = getExpiredDocumentIssues(item);
+    if (expiredDocuments.length) {
+      return res.status(400).json({
+        success: false,
+        message: `This item cannot be rented until its ${expiredDocuments.join(', ')} is renewed`
       });
     }
 
@@ -752,6 +820,14 @@ exports.createWalkInRental = async (req, res) => {
 
     if (item.status !== 'available') {
       return res.status(400).json({ success: false, message: 'This item is currently unavailable' });
+    }
+
+    const expiredDocuments = getExpiredDocumentIssues(item);
+    if (expiredDocuments.length) {
+      return res.status(400).json({
+        success: false,
+        message: `This item cannot be rented until its ${expiredDocuments.join(', ')} is renewed`
+      });
     }
 
     const overlaps = await getOverlappingRentalItemIds({
@@ -1150,9 +1226,11 @@ exports.confirmReturn = async (req, res) => {
     const inspection = buildInspectionPayload(req.body, 'Return confirmed, rental completed');
     const damages = Array.isArray(req.body.damages) ? req.body.damages : [];
 
+    // Only the owner side inspects the returned asset: the return sets damage
+    // and late fees and settles the deposit, so the renter cannot sign it off.
     const rental = await Rental.findOne({
       _id: id,
-      $or: [{ owner: getOwnerScope(req.user) }, { renter: req.user.id }],
+      owner: getOwnerScope(req.user),
       status: 'active'
     });
 
@@ -1218,6 +1296,45 @@ exports.confirmReturn = async (req, res) => {
   }
 };
 
+// Renter withdraws a request that has not been paid or picked up yet, which
+// frees the dates for other renters.
+exports.cancelRentalRequest = async (req, res) => {
+  try {
+    const rental = await Rental.findOne({
+      _id: req.params.id,
+      renter: req.user.id,
+      status: { $in: ['pending', 'approved', 'payment_pending'] }
+    });
+
+    if (!rental) {
+      return res.status(404).json({ success: false, message: 'Rental request not found or can no longer be cancelled' });
+    }
+    if (Number(rental.payment?.totalPaid || 0) > 0 || rental.payment?.rentalPayment?.status === 'paid') {
+      return res.status(409).json({ success: false, message: 'This rental has been paid. Contact support to cancel it.' });
+    }
+
+    const reason = String(req.body?.reason || 'Cancelled by renter').slice(0, 500);
+    rental.status = 'cancelled';
+    rental.cancellation = {
+      cancelled: true,
+      cancelledBy: req.user.id,
+      cancelledAt: new Date(),
+      reason
+    };
+    rental.statusHistory.push({
+      status: 'cancelled',
+      changedBy: req.user.id,
+      notes: reason
+    });
+    await rental.save();
+
+    res.status(200).json({ success: true, data: rental, message: 'Rental request cancelled' });
+  } catch (error) {
+    console.error('Cancel rental request error:', error);
+    res.status(500).json({ success: false, message: 'Failed to cancel rental request' });
+  }
+};
+
 // Get active rentals (for trailer owners or renters)
 exports.getActiveRentals = async (req, res) => {
   try {
@@ -1228,7 +1345,7 @@ exports.getActiveRentals = async (req, res) => {
     if (userType === 'trailer_owner') {
       // For trailer owners, get active rentals of their trailers
       query = {
-        owner: userId,
+        owner: getOwnerScope(req.user),
         status: { $in: ['active', 'confirmed', 'approved', 'pending'] }
       };
     } else {

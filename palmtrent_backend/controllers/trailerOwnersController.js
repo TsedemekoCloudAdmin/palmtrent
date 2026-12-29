@@ -24,30 +24,25 @@ exports.getDashboardStats = async (req, res) => {
     startOfMonth.setDate(1);
     startOfMonth.setHours(0, 0, 0, 0);
 
-    let monthlyEarnings = 0;
-    let pendingPayouts = 0;
-
-    // If you have a Rental model, uncomment this:
-    /*
-    const rentals = await Rental.find({
-      owner: ownerId,
-      startDate: { $gte: startOfMonth }
-    });
-
-    monthlyEarnings = rentals.reduce((total, rental) => {
-      if (rental.paymentStatus === 'paid') {
-        return total + (rental.amount || 0);
-      }
-      return total;
-    }, 0);
-
-    pendingPayouts = rentals.reduce((total, rental) => {
-      if (rental.paymentStatus === 'pending') {
-        return total + (rental.amount || 0);
-      }
-      return total;
-    }, 0);
-    */
+    // Earnings: rentals settled to the owner this month. Pending payouts: paid
+    // rentals whose funds are still held until the asset is returned.
+    const [settledRentals, heldRentals] = await Promise.all([
+      Rental.find({
+        owner: ownerId,
+        'settlement.status': 'settled',
+        'settlement.settledAt': { $gte: startOfMonth }
+      }).select('settlement.ownerEarnings').lean(),
+      Rental.find({
+        owner: ownerId,
+        'settlement.status': 'held'
+      }).select('settlement.ownerEarnings').lean()
+    ]);
+    const sumOwnerEarnings = (rentals) => rentals.reduce(
+      (total, rental) => total + (Number(rental.settlement?.ownerEarnings) || 0),
+      0
+    );
+    const monthlyEarnings = sumOwnerEarnings(settledRentals);
+    const pendingPayouts = sumOwnerEarnings(heldRentals);
 
     // Calculate utilization rate
     const utilizationRate = totalAssets > 0

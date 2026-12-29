@@ -36,9 +36,9 @@ router.route('/:id')
   .delete(protect, requireRentalPermission('drivers:write'), deleteDriver);
 
 router.route('/:id/status')
-  .put(protect, updateDriverStatus);
+  .put(protect, requireRentalPermission('drivers:write'), updateDriverStatus);
 
 router.route('/:id/invite')
-  .post(protect, inviteDriverToApp);
+  .post(protect, requireRentalPermission('drivers:write'), inviteDriverToApp);
 
 module.exports = router;

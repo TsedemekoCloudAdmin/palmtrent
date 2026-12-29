@@ -1,5 +1,6 @@
 const Driver = require('../models/Driver');
 const Vehicle = require('../models/Vehicle');
+const Shipment = require('../models/Shipment');
 const Subscription = require('../models/Subscription');
 const User = require('../models/User');
 const { canAccessRentalOwnerResource, getRentalOwnerScopeId } = require('../services/resourceAccessService');
@@ -13,6 +14,30 @@ function canAccessDriver(driver, user) {
   const userId = String(user._id || user.id);
   return canAccessRentalOwnerResource(user, driver.owner) || String(driver.user || '') === userId || user.userType === 'admin';
 }
+
+// Roster changes (editing, removing) belong to the fleet that owns the record.
+// A linked driver manages their own profile through /drivers/me instead.
+function canManageDriverRecord(driver, user) {
+  return canAccessRentalOwnerResource(user, driver.owner) || user.userType === 'admin';
+}
+
+const DRIVER_STATUSES = ['available', 'on_duty', 'on_leave', 'suspended', 'inactive'];
+
+// Fields a fleet owner may not set on a roster record through the generic
+// body: ownership, the linked login, marketplace exposure (the driver opts in
+// themselves), platform-computed ratings, and the vehicle link (assignDriver).
+const PROTECTED_DRIVER_FIELDS = [
+  '_id', 'owner', 'user', 'profileType', 'marketplace', 'rating', 'performance',
+  'assignedVehicle', 'createdAt', 'updatedAt'
+];
+
+function stripProtectedDriverFields(body = {}) {
+  const payload = { ...body };
+  PROTECTED_DRIVER_FIELDS.forEach(field => delete payload[field]);
+  return payload;
+}
+
+const ACTIVE_SHIPMENT_STATUSES = ['assigned', 'en_route_pickup', 'picked_up', 'in_transit', 'arrived_delivery'];
 
 async function activeDriverSubscriptionUserIds(userIds) {
   if (!userIds.length) return new Set();
@@ -287,14 +312,32 @@ exports.createDriver = async (req, res) => {
     // their own account, and only shows once they hold an active annual
     // subscription. Strip any client-supplied marketplace/account fields so the
     // owner cannot (accidentally or otherwise) publish a driver to the market.
-    const { marketplace, profileType, user, ...safeBody } = req.body;
+    const safeBody = stripProtectedDriverFields(req.body);
+    const ownerId = getRentalOwnerScopeId(req.user);
+    const phone = normalizeZimbabwePhone(req.body.phone) || req.body.phone;
+
+    // The same person added twice to one roster would get two records that
+    // can each be assigned to a vehicle.
+    const duplicate = await Driver.findOne({
+      owner: ownerId,
+      $or: [
+        { phone },
+        { licenseNumber: String(req.body.licenseNumber).trim() }
+      ]
+    }).select('_id');
+    if (duplicate) {
+      return res.status(409).json({
+        success: false,
+        message: 'A driver with this phone number or licence number is already on your roster'
+      });
+    }
 
     const driverData = {
       ...safeBody,
       // Normalize the phone on the way in so a future self-registration or owner
       // invite can reliably match this roster record to a login account.
-      phone: normalizeZimbabwePhone(req.body.phone) || req.body.phone,
-      owner: getRentalOwnerScopeId(req.user),
+      phone,
+      owner: ownerId,
       profileType: 'managed',
       marketplace: { visible: false, lookingForWork: false }
     };
@@ -349,6 +392,18 @@ exports.inviteDriverToApp = async (req, res) => {
     let user = await User.findOne({ phone });
     let temporaryPassword = null;
     let createdAccount = false;
+
+    // One login maps to one driver record; linking it to a second fleet's
+    // roster would make /drivers/me and dispatch pick either record.
+    if (user) {
+      const linkedElsewhere = await Driver.findOne({ user: user._id, _id: { $ne: driver._id } }).select('_id owner');
+      if (linkedElsewhere) {
+        return res.status(409).json({
+          success: false,
+          message: 'This phone number is already linked to another driver profile. The driver must be released from that fleet first.'
+        });
+      }
+    }
 
     if (user) {
       // An account with this phone already exists — just grant the driver role.
@@ -428,16 +483,19 @@ exports.updateDriver = async (req, res) => {
     }
 
     // Check ownership
-    if (!canAccessDriver(driver, req.user)) {
+    if (!canManageDriverRecord(driver, req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Access denied'
       });
     }
 
+    const updates = stripProtectedDriverFields(req.body);
+    if (updates.phone) updates.phone = normalizeZimbabwePhone(updates.phone) || updates.phone;
+
     driver = await Driver.findByIdAndUpdate(
       req.params.id,
-      req.body,
+      updates,
       { new: true, runValidators: true }
     );
 
@@ -468,10 +526,21 @@ exports.deleteDriver = async (req, res) => {
     }
 
     // Check ownership
-    if (!canAccessDriver(driver, req.user)) {
+    if (!canManageDriverRecord(driver, req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Access denied'
+      });
+    }
+
+    const activeShipment = await Shipment.findOne({
+      assignedDriver: driver._id,
+      status: { $in: ACTIVE_SHIPMENT_STATUSES }
+    }).select('_id bookingReference');
+    if (activeShipment) {
+      return res.status(400).json({
+        success: false,
+        message: 'This driver is on an active shipment. Reassign it before removing the driver.'
       });
     }
 
@@ -502,6 +571,12 @@ exports.deleteDriver = async (req, res) => {
 exports.updateDriverStatus = async (req, res) => {
   try {
     const { status, availableFrom, availableTo } = req.body;
+    if (!DRIVER_STATUSES.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Status must be one of ${DRIVER_STATUSES.join(', ')}`
+      });
+    }
 
     const driver = await Driver.findById(req.params.id);
 
@@ -520,7 +595,16 @@ exports.updateDriverStatus = async (req, res) => {
       });
     }
 
+    // A suspension is the fleet's decision; the driver cannot lift or impose it.
+    if ((status === 'suspended' || driver.status === 'suspended') && !canManageDriverRecord(driver, req.user)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only the fleet owner can change a suspension'
+      });
+    }
+
     driver.status = status;
+    driver.availability = driver.availability || {};
     driver.availability.isAvailable = status === 'available';
     
     if (availableFrom) driver.availability.availableFrom = availableFrom;

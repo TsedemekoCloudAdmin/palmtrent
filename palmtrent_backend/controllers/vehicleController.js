@@ -29,6 +29,23 @@ const TRAILER_CATEGORIES = ['flatbed', 'enclosed', 'specialized', 'tanker', 'ref
 
 const isObjectId = (value) => OBJECT_ID_PATTERN.test(String(value || ''));
 
+// Never taken from a create/update body: verification is decided by Palmtrent
+// admins, ownership by the caller's account, the driver through assignDriver,
+// and history/ratings by the platform.
+const PROTECTED_VEHICLE_FIELDS = [
+  '_id', 'owner', 'verification', 'assignedDriver', 'rentalHistory', 'paymentReferences',
+  'rating', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
+];
+
+const stripProtectedVehicleFields = (body = {}) => {
+  const payload = { ...body };
+  PROTECTED_VEHICLE_FIELDS.forEach(field => delete payload[field]);
+  return payload;
+};
+
+const OPEN_RENTAL_STATUSES = ['pending', 'approved', 'payment_pending', 'confirmed', 'active', 'disputed', 'overdue'];
+const ACTIVE_SHIPMENT_STATUSES = ['assigned', 'en_route_pickup', 'picked_up', 'in_transit', 'arrived_delivery'];
+
 const escapeRegex = (value = '') => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const stripEmptyOptionalObjectIds = (vehicleData) => {
@@ -376,7 +393,7 @@ exports.getVehicle = async (req, res) => {
 exports.createVehicle = async (req, res) => {
   try {
     const vehicleData = {
-      ...req.body,
+      ...stripProtectedVehicleFields(req.body),
       owner: getRentalOwnerScopeId(req.user)
     };
     await resolveVehicleReferences(vehicleData);
@@ -532,7 +549,7 @@ exports.updateVehicle = async (req, res) => {
     }
 
     const before = { status: vehicle.status, assignedDriver: vehicle.assignedDriver };
-    const payload = { ...req.body };
+    const payload = stripProtectedVehicleFields(req.body);
     await resolveVehicleReferences(payload);
     syncVehicleRentalFields(payload);
 
@@ -612,10 +629,10 @@ exports.deleteVehicle = async (req, res) => {
       });
     }
 
-    // Check if vehicle has active rentals
+    // Check if vehicle has open rentals (requested, approved, paid or on hire)
     const activeRental = await Rental.findOne({
       vehicle: req.params.id,
-      status: { $in: ['active', 'confirmed', 'payment_pending'] }
+      status: { $in: OPEN_RENTAL_STATUSES }
     });
 
     if (activeRental) {
@@ -625,7 +642,26 @@ exports.deleteVehicle = async (req, res) => {
       });
     }
 
+    const activeShipment = await Shipment.findOne({
+      vehicle: vehicle._id,
+      status: { $in: ACTIVE_SHIPMENT_STATUSES }
+    }).select('_id bookingReference');
+    if (activeShipment) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete a vehicle assigned to active shipment ${activeShipment.bookingReference || ''}`.trim()
+      });
+    }
+
     await Vehicle.findByIdAndDelete(req.params.id);
+
+    // Free the driver so they can be assigned to another vehicle.
+    if (vehicle.assignedDriver) {
+      await Driver.findOneAndUpdate(
+        { _id: vehicle.assignedDriver, assignedVehicle: vehicle._id },
+        { $unset: { assignedVehicle: 1 }, 'availability.isAvailable': true }
+      );
+    }
 
     res.status(200).json({
       success: true,
@@ -751,7 +787,13 @@ exports.getAvailableForRental = async (req, res) => {
         { 'availability.isAvailable': { $exists: false } }
       ],
       'verification.status': 'approved',
-      owner: { $in: await getUsableRentalOwnerIds() }
+      owner: { $in: await getUsableRentalOwnerIds() },
+      // Lapsed insurance, licence disc or roadworthy keeps it off the marketplace.
+      $nor: [
+        { 'insurance.expiryDate': { $lt: new Date() } },
+        { 'documents.license.expiryDate': { $lt: new Date() } },
+        { 'documents.roadworthyCertificate.expiryDate': { $lt: new Date() } }
+      ]
     };
 
     if (type) query.vehicleType = type;

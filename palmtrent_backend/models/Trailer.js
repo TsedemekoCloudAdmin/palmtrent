@@ -139,8 +139,9 @@ const trailerSchema = new mongoose.Schema({
       expiryDate: Date,
       document: String
     },
+    // `type` must be wrapped, otherwise Mongoose reads the element as [String]
     permits: [{
-      type: String,
+      type: { type: String },
       number: String,
       expiryDate: Date,
       document: String

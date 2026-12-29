@@ -33,6 +33,19 @@ const { canAccessRentalOwnerResource, getRentalOwnerScopeId } = require('../serv
 
 const RENTAL_SUBSCRIPTION_NOTICE = 'Fleet asset registered, but rental marketplace listing is disabled until you activate a paid owner subscription.';
 
+// Rentals that still hold the asset (booked, paid or out on hire).
+const OPEN_RENTAL_STATUSES = ['pending', 'approved', 'payment_pending', 'confirmed', 'active', 'disputed', 'overdue'];
+
+// Fields an owner may never set through the generic create/update body: who
+// owns the asset, its live rental link, ratings and audit fields.
+const PROTECTED_TRAILER_FIELDS = ['_id', 'owner', 'currentRental', 'rating', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt', 'maintenanceHistory'];
+
+function stripProtectedTrailerFields(body = {}) {
+  const payload = { ...body };
+  PROTECTED_TRAILER_FIELDS.forEach(field => delete payload[field]);
+  return payload;
+}
+
 function wantsTrailerRentalListing(payload = {}) {
   return payload.rentalSettings?.availableForRental !== false;
 }
@@ -131,6 +144,16 @@ exports.getTrailerById = async (req, res) => {
       });
     }
 
+    // Renter details and rental history are for the owner's side only; other
+    // users browsing the asset must not see who hired it.
+    if (!canAccessRentalOwnerResource(req.user, trailer.owner?._id || trailer.owner)) {
+      const publicData = trailer.toObject();
+      delete publicData.currentRental;
+      delete publicData.maintenanceHistory;
+      delete publicData.documents;
+      return res.status(200).json({ success: true, data: publicData });
+    }
+
     // Get rental history
     const rentalHistory = await Rental.find({
       trailer: trailer._id,
@@ -162,14 +185,14 @@ exports.getTrailerById = async (req, res) => {
 // @access  Private
 exports.createTrailer = async (req, res) => {
   try {
-    // Add owner to request body
-    req.body.owner = getRentalOwnerScopeId(req.user);
-    req.body.createdBy = req.user.id;
-
     const payload = {
-      ...req.body,
+      ...stripProtectedTrailerFields(req.body),
+      owner: getRentalOwnerScopeId(req.user),
+      createdBy: req.user.id,
       assetType: req.body.assetType || 'trailer'
     };
+    // A new asset cannot start out as already on hire.
+    if (['rented', 'in_use'].includes(payload.status)) delete payload.status;
 
     // Accept a trailerType label or id and store it as a proper reference.
     if (payload.trailerType) {
@@ -239,9 +262,17 @@ exports.updateTrailer = async (req, res) => {
 
     // Add updatedBy
     const payload = {
-      ...req.body,
+      ...stripProtectedTrailerFields(req.body),
       updatedBy: req.user.id
     };
+    // Status changes go through the same rule as the status endpoint: an asset
+    // on hire cannot be flipped back to available here.
+    if (payload.status !== undefined && payload.status !== trailer.status && trailer.currentRental) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot change the status of an asset while a rental is active'
+      });
+    }
 
     if (payload.trailerType) {
       payload.trailerType = await resolveTrailerTypeId(payload.trailerType);
@@ -299,6 +330,18 @@ exports.deleteTrailer = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: 'Cannot delete trailer that is currently rented'
+      });
+    }
+
+    // Upcoming or paid bookings would be left pointing at a deleted asset.
+    const openRental = await Rental.findOne({
+      trailer: trailer._id,
+      status: { $in: OPEN_RENTAL_STATUSES }
+    }).select('_id status');
+    if (openRental) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot delete an asset with open rental bookings. Complete or cancel them first.'
       });
     }
 
@@ -492,7 +535,9 @@ exports.getTrailerRentals = async (req, res) => {
     }
 
     const { status } = req.query;
-    let query = { trailer: trailer._id, itemType: 'trailer' };
+    // Tractor units, trucks and full rigs live in the same collection, so match
+    // on the asset itself rather than only itemType 'trailer'.
+    let query = { trailer: trailer._id };
 
     if (status) {
       query.status = status;
@@ -532,10 +577,16 @@ exports.getAvailableTrailers = async (req, res) => {
       maxDailyRate
     } = req.query;
 
+    const now = new Date();
     let query = {
       status: 'available',
       'rentalSettings.availableForRental': true,
-      owner: { $in: await getUsableRentalOwnerIds() }
+      owner: { $in: await getUsableRentalOwnerIds() },
+      // Lapsed insurance or roadworthy keeps the asset off the marketplace.
+      $nor: [
+        { 'insurance.expiryDate': { $lt: now } },
+        { 'documents.roadworthyCertificate.expiryDate': { $lt: now } }
+      ]
     };
 
     if (trailerType) {
@@ -573,10 +624,13 @@ exports.getAvailableTrailers = async (req, res) => {
       });
     }
 
+    // Public listing: never expose document files or the live rental link.
     const trailers = await Trailer.find(query)
+      .select('-documents -insurance.document -currentRental -maintenanceHistory')
       .populate('trailerType', 'name category')
       .populate('owner', 'name rating')
-      .sort({ 'rating.average': -1 });
+      .sort({ 'rating.average': -1 })
+      .limit(200);
 
     res.status(200).json({
       success: true,

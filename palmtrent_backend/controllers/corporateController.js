@@ -34,6 +34,22 @@ const ROLE_PERMISSION_DEFAULTS = {
   viewer: ['view_all_bookings']
 };
 
+// The caller's own standing in the account: the account owner is always an
+// admin; Palmtrent admins act with full rights.
+function getRequesterCorporateRole(req, corporateAccount) {
+  if (isPalmtrentAdmin(req.user)) return 'admin';
+  const requesterId = String(req.user._id || req.user.id);
+  if (String(corporateAccount.user) === requesterId) return 'admin';
+  const member = corporateAccount.settings?.allowedUsers?.find(item => String(item.user) === requesterId);
+  return member?.role || null;
+}
+
+// Only corporate admins may hand out the admin role or the manage_team
+// permission, so a manager trusted with the team cannot promote themselves.
+function grantsAdminRights(role, permissions) {
+  return role === 'admin' || (Array.isArray(permissions) && permissions.includes('manage_team'));
+}
+
 function normalizeCorporateRole(role) {
   return ['admin', 'manager', 'viewer'].includes(role) ? role : 'manager';
 }
@@ -498,9 +514,24 @@ exports.inviteUser = async (req, res) => {
     if (!corporateAccount) {
       return res.status(404).json({ success: false, message: 'Corporate account not found' });
     }
+    if (grantsAdminRights(normalizedRole, normalizedPermissions) && getRequesterCorporateRole(req, corporateAccount) !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Only a corporate admin can grant admin or team-management access.' });
+    }
 
     const normalizedEmail = String(email || '').trim().toLowerCase();
     let user = userId ? await User.findById(userId) : (normalizedEmail ? await User.findOne({ email: normalizedEmail }) : null);
+
+    // A person belongs to one corporate account; adding them here would silently
+    // move them out of (or split them across) another company's account.
+    if (user?.corporateAccount && String(user.corporateAccount) !== String(corporateAccount._id)) {
+      const otherAccount = await CorporateAccount.findOne({
+        _id: user.corporateAccount,
+        $or: [{ user: user._id }, { 'settings.allowedUsers.user': user._id }]
+      });
+      if (otherAccount && String(otherAccount._id) !== String(corporateAccount._id)) {
+        return res.status(409).json({ success: false, message: 'This person already belongs to another corporate account.' });
+      }
+    }
 
     // Provision a login for a brand-new team member (no app registration needed).
     let createdCredentials = null;
@@ -589,8 +620,25 @@ exports.updateUser = async (req, res) => {
     if (!allowedUser) {
       return res.status(404).json({ success: false, message: 'Corporate user not found' });
     }
+    if (String(corporateAccount.user) === String(userId)) {
+      return res.status(400).json({ success: false, message: 'The account owner always keeps full admin access.' });
+    }
 
     const normalizedRole = role ? normalizeCorporateRole(role) : allowedUser.role;
+    const nextPermissions = (permissions !== undefined || role)
+      ? normalizeCorporatePermissions(normalizedRole, permissions)
+      : allowedUser.permissions;
+    const requesterRole = getRequesterCorporateRole(req, corporateAccount);
+    if (requesterRole !== 'admin') {
+      const requesterId = String(req.user._id || req.user.id);
+      if (String(userId) === requesterId) {
+        return res.status(403).json({ success: false, message: 'You cannot change your own team access.' });
+      }
+      if (allowedUser.role === 'admin' || grantsAdminRights(normalizedRole, nextPermissions)) {
+        return res.status(403).json({ success: false, message: 'Only a corporate admin can grant or change admin access.' });
+      }
+    }
+
     allowedUser.role = normalizedRole;
     if (permissions !== undefined || role) {
       allowedUser.permissions = normalizeCorporatePermissions(normalizedRole, permissions);
@@ -618,11 +666,36 @@ exports.removeUser = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Corporate account not found' });
     }
 
+    const member = corporateAccount.settings.allowedUsers.find(item => item.user.toString() === userId);
+    if (!member) {
+      // Never touch a user who is not on this account's team.
+      return res.status(404).json({ success: false, message: 'Corporate user not found' });
+    }
+    if (String(corporateAccount.user) === String(userId)) {
+      return res.status(400).json({ success: false, message: 'The account owner cannot be removed from the team.' });
+    }
+    if (member.role === 'admin' && getRequesterCorporateRole(req, corporateAccount) !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Only a corporate admin can remove another admin.' });
+    }
+
     corporateAccount.settings.allowedUsers = corporateAccount.settings.allowedUsers.filter(item =>
       item.user.toString() !== userId
     );
     await corporateAccount.save();
-    await User.findByIdAndUpdate(userId, { $unset: { corporateAccount: 1 } });
+    const removedUser = await User.findOneAndUpdate(
+      { _id: userId, corporateAccount: corporateAccount._id },
+      { $unset: { corporateAccount: 1 } },
+      { new: true }
+    );
+
+    // Scheduled reports must stop going to someone who has left the team.
+    const removedEmail = removedUser?.email && String(removedUser.email).trim().toLowerCase();
+    if (removedEmail) {
+      await CorporateReportSchedule.updateMany(
+        { corporateAccount: corporateAccount._id },
+        { $pull: { recipients: { $in: [removedEmail, removedUser.email] } } }
+      );
+    }
 
     res.json({ success: true, message: 'Corporate user removed' });
   } catch (error) {

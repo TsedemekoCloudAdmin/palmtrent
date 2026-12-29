@@ -113,7 +113,7 @@ exports.getDashboardStats = async (req, res) => {
 
 exports.getRecentActivity =   async (req, res) => {
   try {
-    const limit = parseInt(req.query.limit) || 5;
+    const limit = Math.min(Math.max(parseInt(req.query.limit) || 5, 1), 50);
 
     // Get recent bookings
     const recentBookings = await Booking.find({
@@ -164,8 +164,10 @@ exports.getActiveShipments = async (req, res) => {
 exports.getFavoriteTransporters = async (req, res) => {
   try {
     const user = await User.findById(req.user.id)
-      .populate('favoriteTransporters', 'fullName phone rating verification');
-    res.json({ success: true, data: user.favoriteTransporters || [] });
+      // Only the verification status: the verification block also holds the
+      // transporter's identity and licence documents.
+      .populate('favoriteTransporters', 'fullName phone rating verification.status verification.isVerified isVerified');
+    res.json({ success: true, data: user?.favoriteTransporters || [] });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to fetch favorites', error: error.message });
   }

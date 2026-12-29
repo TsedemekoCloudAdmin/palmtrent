@@ -4,7 +4,10 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { protect } = require('../middleware/auth');
+const { protect, requireRentalPermission } = require('../middleware/auth');
+
+// Rental-desk staff need fleet:write to change vehicles; owners always pass.
+const fleetWrite = requireRentalPermission('fleet:write');
 const {
   getVehicles,
   getVehicle,
@@ -55,7 +58,7 @@ const upload = multer({
 
 router.route('/')
   .get(protect, getVehicles)
-  .post(protect, createVehicle);
+  .post(protect, fleetWrite, createVehicle);
 
 router.route('/my-vehicles')
   .get(protect, getVehicles);
@@ -74,29 +77,29 @@ router.route('/recommend')
 
 router.route('/:id')
   .get(protect, getVehicle)
-  .put(protect, updateVehicle)
-  .delete(protect, deleteVehicle);
+  .put(protect, fleetWrite, updateVehicle)
+  .delete(protect, fleetWrite, deleteVehicle);
 
 router.route('/:id/status')
-  .put(protect, updateVehicle);
+  .put(protect, fleetWrite, updateVehicle);
 
 router.route('/:id/assign-driver')
-  .post(protect, assignDriver)
-  .put(protect, assignDriver);
+  .post(protect, fleetWrite, assignDriver)
+  .put(protect, fleetWrite, assignDriver);
 
 router.route('/:id/rental-settings')
-  .put(protect, updateRentalSettings);
+  .put(protect, fleetWrite, updateRentalSettings);
 
 // Photo routes
 router.route('/:id/photos')
   .get(protect, getVehiclePhotos)
-  .post(protect, upload.single('photo'), uploadVehiclePhoto);
+  .post(protect, fleetWrite, upload.single('photo'), uploadVehiclePhoto);
 
 router.route('/:id/photos/:photoType')
-  .delete(protect, deleteVehiclePhoto);
+  .delete(protect, fleetWrite, deleteVehiclePhoto);
 
 // Vehicle verification documents (license, roadworthy certificate, permits)
 router.route('/:id/documents')
-  .post(protect, addVehicleDocument);
+  .post(protect, fleetWrite, addVehicleDocument);
 
 module.exports = router;
