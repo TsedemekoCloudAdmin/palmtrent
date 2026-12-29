@@ -65,6 +65,32 @@ const getDocumentLabel = (type = 'other') => String(type)
   .map(word => word.charAt(0).toUpperCase() + word.slice(1))
   .join(' ');
 
+// Mirrors the backend's mandatory transporter documents (flowControlService) so reviewers
+// see the gaps; the server still refuses approval while any are missing.
+const TRANSPORTER_REQUIRED_DOCUMENTS = [
+  { label: 'National ID (front) or passport', types: ['national_id_front', 'passport'] },
+  { label: 'National ID (back) or passport', types: ['national_id_back', 'passport'] },
+  { label: "Driver's licence (front)", types: ['driver_license_front'] },
+  { label: 'Selfie', types: ['selfie'] },
+  { label: 'Proof of address', types: ['proof_of_address'] },
+  { label: 'Police clearance certificate', types: ['police_clearance'] }
+];
+
+const getMissingTransporterDocuments = (verification = {}) => {
+  const now = new Date();
+  const current = (verification.documents || [])
+    .filter(doc => doc?.url && !(doc.expiryDate && new Date(doc.expiryDate) < now));
+  const missing = TRANSPORTER_REQUIRED_DOCUMENTS
+    .filter(requirement => !requirement.types.some(type => current.some(doc => doc.type === type)))
+    .map(requirement => requirement.label);
+  const licence = verification.driverLicense || {};
+  if (!licence.number) missing.push('Driver licence number');
+  if (!licence.expiryDate) missing.push('Driver licence expiry date');
+  else if (new Date(licence.expiryDate) < now) missing.push('Unexpired driver licence');
+  if (!(licence.classes || []).length) missing.push('Driver licence class');
+  return missing;
+};
+
 const getDefaultAuthority = (documentType = '') => {
   const type = String(documentType).toLowerCase();
   if (type.includes('national_id') || type.includes('passport')) return 'Civil Registry';
@@ -72,6 +98,7 @@ const getDefaultAuthority = (documentType = '') => {
   if (type.includes('vid')) return 'VID';
   if (type.includes('zinara')) return 'ZINARA';
   if (type.includes('insurance')) return 'Insurance Provider';
+  if (type.includes('police')) return 'ZRP';
   return 'Other';
 };
 
@@ -128,6 +155,8 @@ const AdminDashboard = () => {
         return <JobsView userFilter={jobsUserFilter} clearUserFilter={() => setJobsUserFilter(null)} />;
       case 'payments':
         return <PaymentsView />;
+      case 'corporate-invoices':
+        return <CorporateInvoicesView />;
       case 'rentals':
         return <RentalsView />;
       case 'monetization':
@@ -213,6 +242,13 @@ const AdminDashboard = () => {
             active={activeTab === 'payments'}
             sidebarOpen={sidebarOpen}
             onClick={() => handleNavClick('payments')}
+          />
+          <NavItem
+            icon={<FileText />}
+            label="Corporate Invoices"
+            active={activeTab === 'corporate-invoices'}
+            sidebarOpen={sidebarOpen}
+            onClick={() => handleNavClick('corporate-invoices')}
           />
           <NavItem
             icon={<CreditCard />}
@@ -664,6 +700,10 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
 
   const saveVerificationDecision = async (status) => {
     if (!selectedUser) return;
+    if (status === 'rejected' && !verificationForm.notes.trim()) {
+      setUserMessage('Enter the rejection reason in the verification notes; it is sent to the user.');
+      return;
+    }
 
     const checks = verificationForm.authorityChecks
       .map(check => ({
@@ -677,6 +717,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
       const payload = {
         status,
         notes: verificationForm.notes,
+        rejectionReason: status === 'rejected' ? verificationForm.notes.trim() : undefined,
         authorityChecks: checks.filter(check => !check.documentId),
         documentChecks: checks.filter(check => check.documentId)
       };
@@ -1111,6 +1152,49 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
                   <button className="btn-secondary" onClick={addAuthorityCheck}>Add Check</button>
                 </div>
 
+                {selectedUser.userType === 'transporter' && (() => {
+                  const missing = getMissingTransporterDocuments(selectedUser.verification || {});
+                  const licence = selectedUser.verification?.driverLicense || {};
+                  const references = selectedUser.verification?.references || [];
+                  return (
+                    <div className="detail-grid">
+                      <div className="detail-item">
+                        <label>Required documents</label>
+                        {missing.length === 0 ? (
+                          <p><span className="status-badge status-active">Complete</span></p>
+                        ) : (
+                          <p>
+                            <span className="status-badge status-suspended">Missing {missing.length}</span>
+                            {' '}{missing.join(', ')}
+                          </p>
+                        )}
+                      </div>
+                      <div className="detail-item">
+                        <label>Driver licence</label>
+                        <p>
+                          {licence.number || 'No number'}
+                          {licence.classes?.length ? ` · Class ${licence.classes.join(', ')}` : ' · No class'}
+                          {licence.expiryDate ? ` · Expires ${new Date(licence.expiryDate).toLocaleDateString()}` : ' · No expiry'}
+                        </p>
+                      </div>
+                      <div className="detail-item">
+                        <label>References</label>
+                        <p>
+                          {references.length
+                            ? references.map(ref => `${ref.name} (${ref.phone}${ref.relationship ? `, ${ref.relationship}` : ''})`).join('; ')
+                            : 'None given (optional)'}
+                        </p>
+                      </div>
+                      {selectedUser.verification?.rejectionReason && (
+                        <div className="detail-item">
+                          <label>Last rejection reason</label>
+                          <p>{selectedUser.verification.rejectionReason}</p>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 <div className="document-review-list">
                   {(selectedUser.verification?.documents || []).length > 0 ? (
                     selectedUser.verification.documents.map(document => (
@@ -1207,7 +1291,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
                   <textarea
                     value={verificationForm.notes}
                     onChange={(event) => setVerificationForm(prev => ({ ...prev, notes: event.target.value }))}
-                    placeholder="Summarize authority verification outcome for the audit trail."
+                    placeholder="Summarize the authority verification outcome. When rejecting, this is the reason sent to the user."
                   />
                 </div>
               </div>
@@ -1404,9 +1488,17 @@ const VehicleVerificationView = ({ onVerificationChanged }) => {
 
   const saveDecision = async (status) => {
     if (!selectedVehicle) return;
+    if (status === 'rejected' && !decisionNotes.trim()) {
+      setMessage('Enter the rejection reason in the notes; it is sent to the owner.');
+      return;
+    }
     try {
       setSaving(true);
-      await adminAPI.verifyVehicle(selectedVehicle._id, { status, notes: decisionNotes });
+      await adminAPI.verifyVehicle(selectedVehicle._id, {
+        status,
+        notes: decisionNotes,
+        rejectionReason: status === 'rejected' ? decisionNotes.trim() : undefined
+      });
       closeVehicle();
       await loadVehicles();
       await onVerificationChanged?.();
@@ -1422,10 +1514,21 @@ const VehicleVerificationView = ({ onVerificationChanged }) => {
 
   const vehicleDocuments = (vehicle) => {
     const docs = [];
+    const registration = vehicle.documents?.registration;
     const license = vehicle.documents?.license;
     const roadworthy = vehicle.documents?.roadworthyCertificate;
-    if (license?.number || license?.document) docs.push({ label: 'Vehicle License', ...license });
-    if (roadworthy?.number || roadworthy?.document) docs.push({ label: 'Roadworthy Certificate', ...roadworthy });
+    const insurance = vehicle.insurance;
+    if (registration?.number || registration?.document) docs.push({ label: 'Registration Book (Blue Book)', ...registration });
+    if (license?.number || license?.document) docs.push({ label: 'ZINARA License', ...license });
+    if (roadworthy?.number || roadworthy?.document) docs.push({ label: 'VID Certificate', ...roadworthy });
+    if (insurance?.document || insurance?.policyNumber) {
+      docs.push({
+        label: `Insurance Certificate${insurance.provider ? ` — ${insurance.provider}` : ''}`,
+        number: insurance.policyNumber,
+        expiryDate: insurance.expiryDate,
+        document: insurance.document
+      });
+    }
     (vehicle.documents?.permits || []).forEach((permit, index) => {
       docs.push({ label: permit.type ? `Permit — ${permit.type}` : `Permit ${index + 1}`, ...permit });
     });
@@ -1611,9 +1714,25 @@ const VehicleVerificationView = ({ onVerificationChanged }) => {
                           alt={photo.type || `Vehicle photo ${index + 1}`}
                           style={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 8, border: '1px solid #e5e7eb' }}
                         />
+                        <div style={{ fontSize: 12, textAlign: 'center' }}>{photo.type ? getDocumentLabel(photo.type) : `Photo ${index + 1}`}</div>
                       </a>
                     ))}
                   </div>
+                )}
+              </div>
+
+              <div className="detail-section">
+                <h3>Required Documents &amp; Photos</h3>
+                {(selectedVehicle.missingDocuments || []).length === 0 ? (
+                  <p className="page-subtitle"><span className="status-badge status-active">Complete</span> All mandatory documents and photos are on file.</p>
+                ) : (
+                  <p className="page-subtitle">
+                    <span className="status-badge status-suspended">Missing {selectedVehicle.missingDocuments.length}</span>
+                    {' '}{selectedVehicle.missingDocuments.join(', ')}. Approval is blocked until these are uploaded.
+                  </p>
+                )}
+                {selectedVehicle.verification?.rejectionReason && (
+                  <p className="page-subtitle">Last rejection reason: {selectedVehicle.verification.rejectionReason}</p>
                 )}
               </div>
 
@@ -1672,7 +1791,12 @@ const VehicleVerificationView = ({ onVerificationChanged }) => {
               >
                 <Ban className="icon" /> Reject
               </button>
-              <button className="btn-primary" onClick={() => saveDecision('approved')} disabled={saving}>
+              <button
+                className="btn-primary"
+                onClick={() => saveDecision('approved')}
+                disabled={saving || (selectedVehicle.missingDocuments || []).length > 0}
+                title={(selectedVehicle.missingDocuments || []).length ? 'Mandatory documents are missing' : undefined}
+              >
                 <CheckCircle className="icon" /> {saving ? 'Saving...' : 'Approve Vehicle'}
               </button>
             </div>
@@ -2517,6 +2641,454 @@ const PaymentsView = () => {
         </div>
       )}
 
+    </>
+  );
+};
+
+// ============ Corporate Invoices View ============
+// Month-end corporate invoices across all accounts, payment recording, and
+// each account's invoicing terms (late fee, reminder/restriction thresholds,
+// early-payment discount). Blank settings fall back to the platform defaults.
+const INVOICING_SETTING_FIELDS = [
+  { key: 'reminderDaysBeforeDue', label: 'Reminder (days before due)' },
+  { key: 'lateFeeRatePerMonth', label: 'Late fee per month (%)', percent: true },
+  { key: 'lateFeeCapRate', label: 'Late fee cap (%, 0 = none)', percent: true },
+  { key: 'restrictAfterDaysOverdue', label: 'Pause bookings (days overdue)' },
+  { key: 'suspendAfterDaysOverdue', label: 'Suspend account (days overdue)' },
+  { key: 'legalAfterDaysOverdue', label: 'Legal review (days overdue)' },
+  { key: 'terminationAfterDaysOverdue', label: 'Termination review (days overdue)' },
+  { key: 'earlyPaymentDiscountRate', label: 'Early-payment discount (%)', percent: true },
+  { key: 'earlyPaymentDiscountDays', label: 'Early-payment window (days)' },
+  { key: 'taxRate', label: 'Tax rate (%)', percent: true }
+];
+
+const formatSettingValue = (field, value) => {
+  if (value === null || value === undefined || value === '') return '';
+  return field.percent ? String(Math.round(Number(value) * 10000) / 100) : String(value);
+};
+
+const CorporateInvoicesView = () => {
+  const [invoices, setInvoices] = useState([]);
+  const [accounts, setAccounts] = useState([]);
+  const [filterStatus, setFilterStatus] = useState('all');
+  const [message, setMessage] = useState('');
+  const [running, setRunning] = useState(false);
+  const [selectedInvoice, setSelectedInvoice] = useState(null);
+  const [paymentInvoice, setPaymentInvoice] = useState(null);
+  const [paymentForm, setPaymentForm] = useState({ amount: '', paymentMethod: 'bank_transfer', paymentReference: '', notes: '' });
+  const [settingsAccount, setSettingsAccount] = useState(null);
+  const [settingsForm, setSettingsForm] = useState({});
+
+  const loadData = useCallback(async () => {
+    try {
+      const params = filterStatus === 'all' ? {} : { status: filterStatus };
+      const [invoiceResponse, accountResponse] = await Promise.all([
+        adminAPI.getCorporateInvoices(params),
+        adminAPI.getCorporateBillingAccounts()
+      ]);
+      setInvoices(invoiceResponse.data || []);
+      setAccounts(accountResponse.data || []);
+    } catch (error) {
+      console.error('Failed to load corporate invoices:', error);
+      setMessage(error.message || 'Unable to load corporate invoices.');
+    }
+  }, [filterStatus]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const money = (invoice, amount) => `${invoice.currency || 'USD'} ${Number(amount || 0).toFixed(2)}`;
+  const outstanding = invoices.filter(invoice => ['sent', 'overdue'].includes(invoice.status));
+  const outstandingTotal = outstanding.reduce((sum, invoice) => sum + Number(invoice.amountDue || invoice.total || 0), 0);
+  const accountsOnHold = accounts.filter(account => account.billingHold?.active).length;
+
+  const runInvoicing = async () => {
+    try {
+      setRunning(true);
+      const response = await adminAPI.runCorporateInvoicing();
+      const summary = response.data?.invoicing || {};
+      const reminders = response.data?.reminders || {};
+      setMessage(`Billing run for ${summary.period}: ${summary.created || 0} invoice(s) created, ${summary.existing || 0} already issued, ${reminders.actioned || 0} reminder step(s) applied.`);
+      await loadData();
+    } catch (error) {
+      setMessage(error.message || 'Unable to run corporate invoicing.');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const printInvoice = async (invoice) => {
+    const printWindow = window.open('', '_blank');
+    try {
+      const html = await adminAPI.getCorporateInvoiceHtml(invoice._id);
+      if (!printWindow) throw new Error('Allow pop-ups to print invoices.');
+      printWindow.document.open();
+      printWindow.document.write(html);
+      printWindow.document.close();
+      printWindow.focus();
+      setTimeout(() => printWindow.print(), 300);
+    } catch (error) {
+      if (printWindow) printWindow.close();
+      setMessage(error.message || 'Unable to print invoice.');
+    }
+  };
+
+  const openPayment = (invoice) => {
+    setPaymentInvoice(invoice);
+    setPaymentForm({
+      amount: String(invoice.amountDue ?? invoice.total ?? ''),
+      paymentMethod: 'bank_transfer',
+      paymentReference: '',
+      notes: ''
+    });
+  };
+
+  const submitPayment = async (event) => {
+    event.preventDefault();
+    try {
+      await adminAPI.updateCorporateInvoiceStatus(paymentInvoice._id, {
+        status: 'paid',
+        amount: Number(paymentForm.amount),
+        paymentMethod: paymentForm.paymentMethod,
+        paymentReference: paymentForm.paymentReference,
+        notes: paymentForm.notes || undefined
+      });
+      setMessage(`Payment recorded for ${paymentInvoice.invoiceNumber}.`);
+      setPaymentInvoice(null);
+      await loadData();
+    } catch (error) {
+      setMessage(error.message || 'Unable to record payment.');
+    }
+  };
+
+  const changeStatus = async (invoice, status) => {
+    if (status === 'cancelled' && !window.confirm(`Cancel ${invoice.invoiceNumber}? Its bookings will be billed on the next invoice.`)) return;
+    try {
+      await adminAPI.updateCorporateInvoiceStatus(invoice._id, { status });
+      setMessage(`${invoice.invoiceNumber} marked ${status}.`);
+      await loadData();
+    } catch (error) {
+      setMessage(error.message || 'Unable to update invoice.');
+    }
+  };
+
+  const openSettings = (account) => {
+    const form = {
+      paymentTerms: account.paymentTerms || 'net_30',
+      creditLimit: String(account.creditLimit ?? 0),
+      enabled: account.invoicing?.enabled !== false
+    };
+    INVOICING_SETTING_FIELDS.forEach(field => {
+      form[field.key] = formatSettingValue(field, account.invoicing?.[field.key]);
+    });
+    setSettingsAccount(account);
+    setSettingsForm(form);
+  };
+
+  const submitSettings = async (event) => {
+    event.preventDefault();
+    const invoicing = { enabled: settingsForm.enabled };
+    INVOICING_SETTING_FIELDS.forEach(field => {
+      const raw = settingsForm[field.key];
+      invoicing[field.key] = raw === '' ? null : (field.percent ? Number(raw) / 100 : Number(raw));
+    });
+    try {
+      await adminAPI.updateCorporateInvoicingSettings(settingsAccount._id, {
+        paymentTerms: settingsForm.paymentTerms,
+        creditLimit: Number(settingsForm.creditLimit || 0),
+        invoicing
+      });
+      setMessage(`Invoicing terms saved for ${settingsAccount.companyName}.`);
+      setSettingsAccount(null);
+      await loadData();
+    } catch (error) {
+      setMessage(error.message || 'Unable to save invoicing terms.');
+    }
+  };
+
+  const statusBadge = (status) => <span className={`status-badge status-${status}`}>{status}</span>;
+
+  return (
+    <>
+      <div className="admin-topbar">
+        <div className="topbar-content">
+          <div className="topbar-left">
+            <h1 className="page-title">Corporate Invoices</h1>
+            <p className="page-subtitle">Month-end consolidated billing, payments and account terms</p>
+          </div>
+          <div className="topbar-right">
+            <button className="btn-secondary" onClick={loadData}><RefreshCw className="icon" /> Refresh</button>
+            <button className="btn-primary" onClick={runInvoicing} disabled={running}>
+              <FileText className="icon" /> {running ? 'Running...' : 'Run Billing Now'}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="admin-content">
+        {message && (
+          <div className="integration-message">
+            <AlertCircle className="icon" />
+            <span>{message}</span>
+          </div>
+        )}
+
+        <div className="stats-grid stats-grid-4">
+          <StatCard title="Outstanding" value={`$${outstandingTotal.toLocaleString(undefined, { maximumFractionDigits: 2 })}`} icon={<DollarSign className="icon" />} color="accent" />
+          <StatCard title="Unpaid Invoices" value={outstanding.length} icon={<Clock className="icon" />} color="primary" />
+          <StatCard title="Overdue" value={invoices.filter(invoice => invoice.status === 'overdue').length} icon={<AlertCircle className="icon" />} color="error" />
+          <StatCard title="Accounts On Hold" value={accountsOnHold} icon={<Ban className="icon" />} color="error" />
+        </div>
+
+        <div className="filters-bar">
+          <select value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)} className="filter-select">
+            <option value="all">All Status</option>
+            <option value="draft">Draft</option>
+            <option value="sent">Sent</option>
+            <option value="overdue">Overdue</option>
+            <option value="paid">Paid</option>
+            <option value="cancelled">Cancelled</option>
+          </select>
+        </div>
+
+        <div className="data-table-container">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Invoice</th>
+                <th>Company</th>
+                <th>Period</th>
+                <th>Total</th>
+                <th>Amount Due</th>
+                <th>Due Date</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {invoices.map((invoice) => (
+                <tr key={invoice._id}>
+                  <td><span className="payment-id">{invoice.invoiceNumber}</span></td>
+                  <td>{invoice.corporateAccount?.companyName || '-'}</td>
+                  <td>{invoice.billingPeriod?.start ? new Date(invoice.billingPeriod.start).toLocaleDateString(undefined, { month: 'short', year: 'numeric' }) : '-'}</td>
+                  <td className="amount-cell">{money(invoice, invoice.total)}</td>
+                  <td className="amount-cell">{['paid', 'cancelled'].includes(invoice.status) ? '-' : money(invoice, invoice.amountDue)}</td>
+                  <td>{invoice.dueDate ? new Date(invoice.dueDate).toLocaleDateString() : '-'}</td>
+                  <td>{statusBadge(invoice.status)}</td>
+                  <td>
+                    <div className="action-buttons">
+                      <button className="action-btn" title="View" onClick={() => setSelectedInvoice(invoice)}><Eye className="icon" /></button>
+                      <button className="action-btn" title="Print" onClick={() => printInvoice(invoice)}><FileText className="icon" /></button>
+                      {invoice.status === 'draft' && (
+                        <button className="action-btn" title="Issue to client" onClick={() => changeStatus(invoice, 'sent')}><Mail className="icon" /></button>
+                      )}
+                      {['sent', 'overdue'].includes(invoice.status) && (
+                        <button className="action-btn success" title="Record payment" onClick={() => openPayment(invoice)}><CheckCircle className="icon" /></button>
+                      )}
+                      {['draft', 'sent', 'overdue'].includes(invoice.status) && (
+                        <button className="action-btn" title="Cancel invoice" onClick={() => changeStatus(invoice, 'cancelled')}><XCircle className="icon" /></button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {invoices.length === 0 && (
+                <tr><td colSpan="8">No corporate invoices found.</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <h2 className="page-title" style={{ marginTop: 32 }}>Account Invoicing Terms</h2>
+        <div className="data-table-container">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Company</th>
+                <th>Status</th>
+                <th>Terms</th>
+                <th>Credit Limit</th>
+                <th>Balance</th>
+                <th>Late Fee / Month</th>
+                <th>Billing Hold</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {accounts.map((account) => (
+                <tr key={account._id}>
+                  <td>{account.companyName}</td>
+                  <td>{statusBadge(account.status)}</td>
+                  <td>{String(account.paymentTerms || '').replace('net_', 'Net ')}</td>
+                  <td className="amount-cell">${Number(account.creditLimit || 0).toLocaleString()}</td>
+                  <td className="amount-cell">${Number(account.currentBalance || 0).toLocaleString()}</td>
+                  <td>{formatSettingValue({ percent: true }, account.effectiveSettings?.lateFeeRatePerMonth)}%</td>
+                  <td>{account.billingHold?.active ? (account.billingHold.reason || 'On hold') : '-'}</td>
+                  <td>
+                    <button className="action-btn" title="Edit invoicing terms" onClick={() => openSettings(account)}><Edit className="icon" /></button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {selectedInvoice && (
+        <div className="modal-overlay" onClick={() => setSelectedInvoice(null)}>
+          <div className="modal-content payment-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h2>{selectedInvoice.invoiceNumber}</h2>
+                <p className="modal-kicker">{selectedInvoice.corporateAccount?.companyName}</p>
+              </div>
+              <button className="modal-close" onClick={() => setSelectedInvoice(null)}><XCircle className="icon" /></button>
+            </div>
+            <div className="modal-body">
+              <div className="detail-grid">
+                <div><span>Status</span><strong>{selectedInvoice.status}</strong></div>
+                <div><span>Source</span><strong>{selectedInvoice.source === 'month_end' ? 'Month-end' : 'Manual'}</strong></div>
+                <div><span>Issued</span><strong>{selectedInvoice.issuedAt ? new Date(selectedInvoice.issuedAt).toLocaleDateString() : '-'}</strong></div>
+                <div><span>Due</span><strong>{selectedInvoice.dueDate ? new Date(selectedInvoice.dueDate).toLocaleDateString() : '-'}</strong></div>
+                <div><span>Subtotal</span><strong>{money(selectedInvoice, selectedInvoice.subtotal)}</strong></div>
+                <div><span>Tax</span><strong>{money(selectedInvoice, selectedInvoice.taxAmount)}</strong></div>
+                <div><span>Late fee</span><strong>{money(selectedInvoice, selectedInvoice.lateFee)}</strong></div>
+                <div><span>Total</span><strong>{money(selectedInvoice, selectedInvoice.total)}</strong></div>
+                <div><span>Amount due now</span><strong>{money(selectedInvoice, selectedInvoice.amountDue)}{selectedInvoice.earlyPaymentApplies ? ' (early discount)' : ''}</strong></div>
+                <div><span>Paid</span><strong>{selectedInvoice.paidAt ? `${money(selectedInvoice, selectedInvoice.amountPaid)} on ${new Date(selectedInvoice.paidAt).toLocaleDateString()}` : '-'}</strong></div>
+              </div>
+              <div className="data-table-container">
+                <table className="data-table">
+                  <thead>
+                    <tr><th>Date</th><th>Job ID</th><th>Route</th><th>Amount</th></tr>
+                  </thead>
+                  <tbody>
+                    {(selectedInvoice.items || []).map((item, index) => (
+                      <tr key={item._id || index}>
+                        <td>{item.date ? new Date(item.date).toLocaleDateString() : ''}</td>
+                        <td><span className="booking-ref">{item.bookingReference}</span></td>
+                        <td>{item.description}</td>
+                        <td className="amount-cell">{money(selectedInvoice, item.amount)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div className="modal-actions">
+              <button className="btn-secondary" onClick={() => printInvoice(selectedInvoice)}><FileText className="icon" /> Print</button>
+              <button className="btn-primary" onClick={() => setSelectedInvoice(null)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {paymentInvoice && (
+        <div className="modal-overlay" onClick={() => setPaymentInvoice(null)}>
+          <div className="modal-content payment-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h2>Record Payment</h2>
+                <p className="modal-kicker">{paymentInvoice.invoiceNumber} · {paymentInvoice.corporateAccount?.companyName}</p>
+              </div>
+              <button className="modal-close" onClick={() => setPaymentInvoice(null)}><XCircle className="icon" /></button>
+            </div>
+            <form onSubmit={submitPayment}>
+              <div className="modal-body">
+                <div className="reconciliation-summary">
+                  <div><span>Total</span><strong>{money(paymentInvoice, paymentInvoice.total)}</strong></div>
+                  <div><span>Due now</span><strong>{money(paymentInvoice, paymentInvoice.amountDue)}</strong></div>
+                  <div><span>Early discount</span><strong>{paymentInvoice.earlyPaymentApplies ? money(paymentInvoice, paymentInvoice.discountAmount) : '-'}</strong></div>
+                </div>
+                <div className="builder-form-grid">
+                  <label>
+                    Amount received
+                    <input type="number" min="0" step="0.01" required value={paymentForm.amount} onChange={(e) => setPaymentForm(prev => ({ ...prev, amount: e.target.value }))} />
+                  </label>
+                  <label>
+                    Method
+                    <select value={paymentForm.paymentMethod} onChange={(e) => setPaymentForm(prev => ({ ...prev, paymentMethod: e.target.value }))}>
+                      <option value="bank_transfer">Bank transfer</option>
+                      <option value="ecocash">EcoCash merchant</option>
+                      <option value="cheque">Cheque</option>
+                      <option value="other">Other</option>
+                    </select>
+                  </label>
+                  <label className="span-2">
+                    Payment reference
+                    <input required value={paymentForm.paymentReference} onChange={(e) => setPaymentForm(prev => ({ ...prev, paymentReference: e.target.value }))} placeholder="Bank or EcoCash reference" />
+                  </label>
+                  <label className="span-2">
+                    Note
+                    <textarea rows="2" value={paymentForm.notes} onChange={(e) => setPaymentForm(prev => ({ ...prev, notes: e.target.value }))} />
+                  </label>
+                </div>
+              </div>
+              <div className="modal-actions">
+                <button type="button" className="btn-secondary" onClick={() => setPaymentInvoice(null)}>Cancel</button>
+                <button type="submit" className="btn-primary"><CheckCircle className="icon" /> Mark Paid</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {settingsAccount && (
+        <div className="modal-overlay" onClick={() => setSettingsAccount(null)}>
+          <div className="modal-content payment-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h2>Invoicing Terms</h2>
+                <p className="modal-kicker">{settingsAccount.companyName} · leave a field blank to use the platform default</p>
+              </div>
+              <button className="modal-close" onClick={() => setSettingsAccount(null)}><XCircle className="icon" /></button>
+            </div>
+            <form onSubmit={submitSettings}>
+              <div className="modal-body">
+                <div className="builder-form-grid">
+                  <label>
+                    Payment terms
+                    <select value={settingsForm.paymentTerms} onChange={(e) => setSettingsForm(prev => ({ ...prev, paymentTerms: e.target.value }))}>
+                      <option value="immediate">Immediate</option>
+                      <option value="net_7">Net 7</option>
+                      <option value="net_15">Net 15</option>
+                      <option value="net_30">Net 30</option>
+                      <option value="net_60">Net 60</option>
+                      <option value="net_90">Net 90</option>
+                    </select>
+                  </label>
+                  <label>
+                    Credit limit (USD)
+                    <input type="number" min="0" step="0.01" value={settingsForm.creditLimit} onChange={(e) => setSettingsForm(prev => ({ ...prev, creditLimit: e.target.value }))} />
+                  </label>
+                  {INVOICING_SETTING_FIELDS.map(field => (
+                    <label key={field.key}>
+                      {field.label}
+                      <input
+                        type="number"
+                        min="0"
+                        step={field.percent ? '0.01' : '1'}
+                        value={settingsForm[field.key] ?? ''}
+                        onChange={(e) => setSettingsForm(prev => ({ ...prev, [field.key]: e.target.value }))}
+                        placeholder={formatSettingValue(field, settingsAccount.effectiveSettings?.[field.key])}
+                      />
+                    </label>
+                  ))}
+                  <label className="checkbox-row span-2">
+                    <input type="checkbox" checked={settingsForm.enabled} onChange={(e) => setSettingsForm(prev => ({ ...prev, enabled: e.target.checked }))} />
+                    <span>Include this account in month-end invoicing</span>
+                  </label>
+                </div>
+              </div>
+              <div className="modal-actions">
+                <button type="button" className="btn-secondary" onClick={() => setSettingsAccount(null)}>Cancel</button>
+                <button type="submit" className="btn-primary"><Check className="icon" /> Save Terms</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </>
   );
 };
@@ -3907,7 +4479,11 @@ const emptyInsuranceProvider = {
   claimsEmail: '',
   claimsPhone: '',
   website: '',
-  commissionRate: 0.15,
+  commissionRate: 0.10,
+  renewalCommissionRate: 0.05,
+  claimsMethod: 'email',
+  claimsCcEmails: '',
+  claimsApiEndpoint: '',
   priority: 0,
   active: true,
   products: [{ ...emptyInsuranceProduct }]
@@ -3922,10 +4498,14 @@ const hydrateInsuranceProviderForm = (provider = null) => {
     description: provider.description || '',
     email: provider.contactInfo?.email || '',
     phone: provider.contactInfo?.phone || '',
-    claimsEmail: provider.contactInfo?.claimsEmail || '',
+    claimsEmail: provider.claimsSubmission?.email || provider.contactInfo?.claimsEmail || '',
     claimsPhone: provider.contactInfo?.claimsPhone || '',
     website: provider.contactInfo?.website || '',
-    commissionRate: provider.commissionRate ?? 0.15,
+    commissionRate: provider.commissionRate ?? 0.10,
+    renewalCommissionRate: provider.renewalCommissionRate ?? 0.05,
+    claimsMethod: provider.claimsSubmission?.method || 'email',
+    claimsCcEmails: (provider.claimsSubmission?.ccEmails || []).join(', '),
+    claimsApiEndpoint: provider.claimsSubmission?.apiEndpoint || '',
     priority: provider.priority ?? 0,
     active: provider.active !== false,
     products: (provider.products?.length ? provider.products : [{ ...emptyInsuranceProduct }]).map(product => ({
@@ -4001,8 +4581,20 @@ const InsuranceView = () => {
     };
 
     try {
-      if (editingProvider) await adminAPI.updateInsuranceProvider(editingProvider._id, payload);
-      else await adminAPI.createInsuranceProvider(payload);
+      const saved = editingProvider
+        ? await adminAPI.updateInsuranceProvider(editingProvider._id, payload)
+        : await adminAPI.createInsuranceProvider(payload);
+      // Commission rates and the claims channel are saved through their own endpoint
+      await adminAPI.updateInsuranceProviderClaimSettings(saved.data?._id || editingProvider._id, {
+        commissionRate: Number(form.commissionRate),
+        renewalCommissionRate: Number(form.renewalCommissionRate),
+        claimsSubmission: {
+          method: form.claimsMethod,
+          email: form.claimsEmail,
+          ccEmails: form.claimsCcEmails,
+          apiEndpoint: form.claimsApiEndpoint
+        }
+      });
       setMessage(editingProvider ? 'Insurance provider updated.' : 'Insurance provider saved.');
       setShowBuilder(false);
       setEditingProvider(null);
@@ -4039,14 +4631,18 @@ const InsuranceView = () => {
         {message && <div className="alert-info">{message}</div>}
         <div className="data-table-container">
           <table className="data-table">
-            <thead><tr><th>Provider</th><th>Products</th><th>Rates</th><th>Claims</th><th>Status</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Provider</th><th>Products</th><th>Rates</th><th>Commission</th><th>Claims</th><th>Status</th><th>Actions</th></tr></thead>
             <tbody>
               {providers.map(provider => (
                 <tr key={provider._id}>
                   <td><strong>{provider.displayName}</strong><br /><small>{provider.contactInfo?.email || provider.code}</small></td>
                   <td>{provider.products?.length || 0}</td>
                   <td>{(provider.products || []).map(product => `${product.coverageType}: ${(Number(product.premiumRate || 0) * 100).toFixed(2)}%`).join(', ')}</td>
-                  <td>{provider.contactInfo?.claimsEmail || provider.contactInfo?.claimsPhone || 'Not set'}</td>
+                  <td>{(Number(provider.commissionRate ?? 0.1) * 100).toFixed(1)}% new<br /><small>{(Number(provider.renewalCommissionRate ?? 0.05) * 100).toFixed(1)}% renewals</small></td>
+                  <td>
+                    {provider.claimsSubmission?.email || provider.contactInfo?.claimsEmail || provider.contactInfo?.claimsPhone || 'Not set'}
+                    <br /><small>{provider.claimsSubmission?.method === 'api' ? 'API (email fallback)' : 'Email'}</small>
+                  </td>
                   <td>{provider.active === false ? 'Inactive' : 'Active'}</td>
                   <td className="action-buttons">
                     <button className="btn-secondary" onClick={() => openBuilder(provider)}><Edit className="icon" /> Edit</button>
@@ -4056,10 +4652,12 @@ const InsuranceView = () => {
                   </td>
                 </tr>
               ))}
-              {!providers.length && <tr><td colSpan="6">{loading ? 'Loading providers...' : 'No insurance providers configured.'}</td></tr>}
+              {!providers.length && <tr><td colSpan="7">{loading ? 'Loading providers...' : 'No insurance providers configured.'}</td></tr>}
             </tbody>
           </table>
         </div>
+
+        <InsuranceClaimsPanel />
       </div>
 
       {showBuilder && (
@@ -4082,7 +4680,11 @@ const InsuranceView = () => {
                 <label>Claims Email<input type="email" value={form.claimsEmail} onChange={(e) => updateField('claimsEmail', e.target.value)} /></label>
                 <label>Claims Phone<input value={form.claimsPhone} onChange={(e) => updateField('claimsPhone', e.target.value)} /></label>
                 <label>Website<input value={form.website} onChange={(e) => updateField('website', e.target.value)} /></label>
-                <label>Commission Rate<input type="number" step="0.001" value={form.commissionRate} onChange={(e) => updateField('commissionRate', e.target.value)} /></label>
+                <label>Commission Rate (new)<input type="number" step="0.005" min="0" max="1" value={form.commissionRate} onChange={(e) => updateField('commissionRate', e.target.value)} /></label>
+                <label>Commission Rate (renewals)<input type="number" step="0.005" min="0" max="1" value={form.renewalCommissionRate} onChange={(e) => updateField('renewalCommissionRate', e.target.value)} /></label>
+                <label>Claims Delivery<select value={form.claimsMethod} onChange={(e) => updateField('claimsMethod', e.target.value)}><option value="email">Email</option><option value="api">Insurer API (email fallback)</option></select></label>
+                <label>Claims CC Emails<input value={form.claimsCcEmails} onChange={(e) => updateField('claimsCcEmails', e.target.value)} placeholder="ops@insurer.co.zw, ..." /></label>
+                <label>Claims API Endpoint<input value={form.claimsApiEndpoint} onChange={(e) => updateField('claimsApiEndpoint', e.target.value)} placeholder="Optional" /></label>
                 <label>Priority<input type="number" value={form.priority} onChange={(e) => updateField('priority', e.target.value)} /></label>
                 <label>Description<textarea value={form.description} onChange={(e) => updateField('description', e.target.value)} rows={3} /></label>
               </div>
@@ -4119,6 +4721,278 @@ const InsuranceView = () => {
         </div>
       )}
     </>
+  );
+};
+
+// ============ Insurance Claims (Palmtrent review -> insurer) ============
+const insuranceClaimStatusLabels = {
+  draft: 'Draft',
+  submitted: 'Submitted',
+  under_review: 'Palmtrent review',
+  additional_info_required: 'Info requested',
+  approved_for_submission: 'Approved, not sent',
+  submitted_to_insurer: 'With insurer',
+  insurer_approved: 'Insurer approved',
+  insurer_partially_approved: 'Insurer part-approved',
+  insurer_rejected: 'Insurer rejected',
+  rejected: 'Rejected by Palmtrent',
+  paid: 'Paid by insurer',
+  withdrawn: 'Withdrawn',
+  closed: 'Closed'
+};
+
+const insuranceClaimFilters = {
+  review: 'submitted,under_review,additional_info_required,approved_for_submission',
+  insurer: 'submitted_to_insurer,insurer_approved,insurer_partially_approved',
+  closed: 'paid,insurer_rejected,rejected,withdrawn,closed',
+  all: ''
+};
+
+const formatClaimMoney = (value) => (value || value === 0 ? `$${Number(value).toFixed(2)}` : '-');
+const formatClaimDate = (value) => (value ? new Date(value).toLocaleString() : '-');
+
+const insurerStatusSummary = (claim) => {
+  const insurer = claim.insurer || {};
+  if (insurer.payment?.amount) return `Paid ${formatClaimMoney(insurer.payment.amount)} (ref ${insurer.payment.reference})`;
+  if (insurer.decision?.outcome === 'rejected') return `Rejected: ${insurer.decision.reason || 'no reason recorded'}`;
+  if (insurer.decision?.outcome) return `${insurer.decision.outcome.replace(/_/g, ' ')} ${formatClaimMoney(insurer.decision.approvedAmount)}`;
+  if (insurer.submittedAt) return `Sent ${formatClaimDate(insurer.submittedAt)}`;
+  if (insurer.lastSubmissionStatus === 'failed') return 'Delivery failed';
+  return 'Not sent';
+};
+
+const emptyClaimActionForm = {
+  notes: '',
+  infoRequested: '',
+  reason: '',
+  outcome: 'approved',
+  approvedAmount: '',
+  insurerReference: '',
+  decisionReason: '',
+  payAmount: '',
+  payReference: '',
+  payMethod: 'bank_transfer',
+  payDate: ''
+};
+
+const InsuranceClaimsPanel = () => {
+  const [claims, setClaims] = useState([]);
+  const [filter, setFilter] = useState('review');
+  const [loading, setLoading] = useState(true);
+  const [message, setMessage] = useState('');
+  const [selected, setSelected] = useState(null);
+  const [claimPackage, setClaimPackage] = useState(null);
+  const [actionForm, setActionForm] = useState(emptyClaimActionForm);
+  const [busy, setBusy] = useState(false);
+
+  const loadClaims = useCallback(async () => {
+    setLoading(true);
+    try {
+      const status = insuranceClaimFilters[filter];
+      const response = await adminAPI.getInsuranceClaims({ limit: 50, ...(status ? { status } : {}) });
+      setClaims(response.data?.claims || []);
+    } catch (error) {
+      setMessage(error.message || 'Unable to load insurance claims.');
+    } finally {
+      setLoading(false);
+    }
+  }, [filter]);
+
+  useEffect(() => {
+    loadClaims();
+  }, [loadClaims]);
+
+  const openClaim = async (claimId) => {
+    setActionForm(emptyClaimActionForm);
+    setClaimPackage(null);
+    try {
+      const [claimResponse, packageResponse] = await Promise.all([
+        adminAPI.getClaim(claimId),
+        adminAPI.getInsuranceClaimPackage(claimId).catch(() => null)
+      ]);
+      setSelected(claimResponse.data);
+      setClaimPackage(packageResponse?.data || null);
+    } catch (error) {
+      setMessage(error.message || 'Unable to open claim.');
+    }
+  };
+
+  const updateAction = (field, value) => setActionForm(current => ({ ...current, [field]: value }));
+
+  const runAction = async (request) => {
+    setBusy(true);
+    try {
+      const response = await request();
+      setMessage(response.message || 'Claim updated.');
+      await openClaim(selected._id);
+      await loadClaims();
+    } catch (error) {
+      setMessage(error.message || 'Unable to update claim.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const review = (action) => runAction(() => adminAPI.reviewInsuranceClaim(selected._id, {
+    action,
+    notes: actionForm.notes,
+    infoRequested: actionForm.infoRequested,
+    reason: actionForm.reason
+  }));
+
+  const status = selected?.status;
+  const inReview = ['submitted', 'under_review', 'additional_info_required'].includes(status);
+  const checklist = claimPackage?.package?.checklist;
+  const channel = claimPackage?.channel;
+
+  return (
+    <div className="data-table-container" style={{ marginTop: 24 }}>
+      <div className="filters-bar">
+        <h3 className="section-title">Insurance Claims</h3>
+        <select className="filter-select" value={filter} onChange={(e) => setFilter(e.target.value)}>
+          <option value="review">Awaiting Palmtrent review</option>
+          <option value="insurer">With insurer</option>
+          <option value="closed">Closed</option>
+          <option value="all">All</option>
+        </select>
+        <button className="btn-secondary" onClick={loadClaims}><RefreshCw className="icon" /> Refresh</button>
+      </div>
+      <p className="page-subtitle">Palmtrent reviews claims and sends approved ones to the insurer. The insurer decides and pays the claimant; record what the insurer reports here.</p>
+      {message && <div className="alert-info">{message}</div>}
+      <table className="data-table">
+        <thead><tr><th>Claim</th><th>Booking</th><th>Claimant</th><th>Insurer</th><th>Claimed</th><th>Status</th><th>Insurer status</th><th>Actions</th></tr></thead>
+        <tbody>
+          {claims.map(claim => (
+            <tr key={claim._id}>
+              <td><strong>{claim.claimReference}</strong><br /><small>{claim.incident?.type}</small></td>
+              <td>{claim.booking?.bookingReference || '-'}</td>
+              <td>{claim.claimant?.name || claim.claimant?.user?.name || '-'}<br /><small>{claim.claimant?.role}</small></td>
+              <td>{claim.insurer?.providerName || claim.policy?.providerName || '-'}</td>
+              <td>{formatClaimMoney(claim.cargo?.claimedValue)}</td>
+              <td><span className={`status-badge status-${String(claim.status).replace(/_/g, '-')}`}>{insuranceClaimStatusLabels[claim.status] || claim.status}</span></td>
+              <td><small>{insurerStatusSummary(claim)}</small></td>
+              <td className="action-buttons">
+                <button className="btn-secondary" onClick={() => openClaim(claim._id)}><Eye className="icon" /> Manage</button>
+              </td>
+            </tr>
+          ))}
+          {!claims.length && <tr><td colSpan="8">{loading ? 'Loading claims...' : 'No insurance claims in this view.'}</td></tr>}
+        </tbody>
+      </table>
+
+      {selected && (
+        <div className="modal-overlay" onClick={() => setSelected(null)}>
+          <div className="modal-content builder-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-header builder-modal-header">
+              <div>
+                <p className="modal-kicker">Insurance claim</p>
+                <h2>{selected.claimReference} - {insuranceClaimStatusLabels[status] || status}</h2>
+              </div>
+              <button className="modal-close" onClick={() => setSelected(null)}><XCircle className="icon" /></button>
+            </div>
+            <div className="modal-body">
+              {message && <div className="alert-info">{message}</div>}
+              <div className="detail-grid">
+                <div><span>Claimant</span><strong>{selected.claimant?.name || '-'} ({selected.claimant?.role})</strong></div>
+                <div><span>Booking</span><strong>{selected.booking?.bookingReference || '-'}</strong></div>
+                <div><span>Policy</span><strong>{selected.policy?.policyNumber || '-'}</strong></div>
+                <div><span>Insurer</span><strong>{selected.insurer?.providerName || selected.policy?.providerName || '-'}</strong></div>
+                <div><span>Incident</span><strong>{selected.incident?.type} on {formatClaimDate(selected.incident?.dateOccurred)}</strong></div>
+                <div><span>Claimed</span><strong>{formatClaimMoney(selected.cargo?.claimedValue)}</strong></div>
+                <div><span>Insurer reference</span><strong>{selected.insurer?.claimReference || '-'}</strong></div>
+                <div><span>Insurer decision due</span><strong>{formatClaimDate(selected.sla?.insurerDecisionDue)}</strong></div>
+                <div><span>Escrow</span><strong>{(selected.metadata?.escrowRelease?.status || selected.metadata?.escrowHold?.status || 'n/a').replace(/_/g, ' ')}</strong></div>
+              </div>
+              <p>{selected.incident?.description}</p>
+
+              <h3>Evidence</h3>
+              <ul>
+                {(selected.documents || []).map((document, index) => (
+                  <li key={index}><a href={resolveApiUrl(document.url)} target="_blank" rel="noreferrer">{document.type}: {document.name || document.url}</a></li>
+                ))}
+                {!selected.documents?.length && <li>No documents uploaded.</li>}
+              </ul>
+
+              {checklist && (
+                <>
+                  <h3>Package for insurer</h3>
+                  <p>
+                    Photos: {checklist.photos ? 'yes' : 'missing'} | POD: {checklist.proofOfDelivery ? 'yes' : 'missing'} | GPS: {checklist.gpsTrack ? 'yes' : 'missing'} | Police report: {checklist.policeReport === 'not_applicable' ? 'n/a' : checklist.policeReport ? 'yes' : 'missing'} | Driver statement: {checklist.driverStatement ? 'yes' : 'missing'}
+                  </p>
+                  <p><small>Sends to: {channel?.email || 'no claims email configured'}{channel?.method === 'api' ? ' (API configured, email fallback)' : ''}</small></p>
+                </>
+              )}
+
+              {!!selected.insurer?.submissions?.length && (
+                <>
+                  <h3>Deliveries to insurer</h3>
+                  <ul>
+                    {selected.insurer.submissions.map((submission, index) => (
+                      <li key={index}>{formatClaimDate(submission.sentAt)} - {submission.method} to {submission.recipient || '-'}: {submission.status}{submission.error ? ` (${submission.error})` : ''}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
+
+              {inReview && (
+                <div className="builder-form-grid">
+                  <label>Review Notes<textarea rows={2} value={actionForm.notes} onChange={(e) => updateAction('notes', e.target.value)} /></label>
+                  <label>Information Needed<textarea rows={2} value={actionForm.infoRequested} onChange={(e) => updateAction('infoRequested', e.target.value)} /></label>
+                  <label>Rejection Reason<textarea rows={2} value={actionForm.reason} onChange={(e) => updateAction('reason', e.target.value)} /></label>
+                </div>
+              )}
+
+              {status === 'submitted_to_insurer' && (
+                <div className="builder-form-grid">
+                  <label>Insurer Decision<select value={actionForm.outcome} onChange={(e) => updateAction('outcome', e.target.value)}><option value="approved">Approved</option><option value="partially_approved">Partially approved</option><option value="rejected">Rejected</option></select></label>
+                  {actionForm.outcome !== 'rejected' && <label>Settlement Amount<input type="number" value={actionForm.approvedAmount} onChange={(e) => updateAction('approvedAmount', e.target.value)} /></label>}
+                  <label>Insurer Claim Reference<input value={actionForm.insurerReference} onChange={(e) => updateAction('insurerReference', e.target.value)} /></label>
+                  <label>{actionForm.outcome === 'rejected' ? 'Rejection Reason' : 'Notes'}<textarea rows={2} value={actionForm.decisionReason} onChange={(e) => updateAction('decisionReason', e.target.value)} /></label>
+                </div>
+              )}
+
+              {['insurer_approved', 'insurer_partially_approved'].includes(status) && (
+                <div className="builder-form-grid">
+                  <label>Amount Paid<input type="number" value={actionForm.payAmount} placeholder={selected.insurer?.decision?.approvedAmount} onChange={(e) => updateAction('payAmount', e.target.value)} /></label>
+                  <label>Payment Reference<input value={actionForm.payReference} onChange={(e) => updateAction('payReference', e.target.value)} /></label>
+                  <label>Payment Method<select value={actionForm.payMethod} onChange={(e) => updateAction('payMethod', e.target.value)}><option value="bank_transfer">Bank transfer</option><option value="ecocash">EcoCash</option><option value="other">Other</option></select></label>
+                  <label>Paid On<input type="date" value={actionForm.payDate} onChange={(e) => updateAction('payDate', e.target.value)} /></label>
+                </div>
+              )}
+            </div>
+            <div className="modal-actions">
+              {status === 'submitted' && <button className="btn-secondary" disabled={busy} onClick={() => review('start')}>Start Review</button>}
+              {inReview && <button className="btn-secondary" disabled={busy} onClick={() => review('request_info')}>Request Info</button>}
+              {inReview && <button className="btn-danger" disabled={busy} onClick={() => review('reject')}>Reject</button>}
+              {['submitted', 'under_review'].includes(status) && <button className="btn-primary" disabled={busy} onClick={() => review('approve')}>Approve &amp; Send to Insurer</button>}
+              {['approved_for_submission', 'submitted_to_insurer'].includes(status) && (
+                <button className="btn-secondary" disabled={busy} onClick={() => runAction(() => adminAPI.submitInsuranceClaimToInsurer(selected._id))}>
+                  {status === 'approved_for_submission' ? 'Send to Insurer' : 'Re-send Package'}
+                </button>
+              )}
+              {status === 'submitted_to_insurer' && (
+                <button className="btn-primary" disabled={busy} onClick={() => runAction(() => adminAPI.recordInsurerDecision(selected._id, {
+                  outcome: actionForm.outcome,
+                  approvedAmount: actionForm.outcome === 'rejected' ? undefined : Number(actionForm.approvedAmount),
+                  insurerReference: actionForm.insurerReference,
+                  reason: actionForm.outcome === 'rejected' ? actionForm.decisionReason : undefined,
+                  notes: actionForm.outcome === 'rejected' ? undefined : actionForm.decisionReason
+                }))}>Record Insurer Decision</button>
+              )}
+              {['insurer_approved', 'insurer_partially_approved'].includes(status) && (
+                <button className="btn-primary" disabled={busy} onClick={() => runAction(() => adminAPI.recordInsurerPayment(selected._id, {
+                  amount: Number(actionForm.payAmount || selected.insurer?.decision?.approvedAmount),
+                  reference: actionForm.payReference,
+                  method: actionForm.payMethod,
+                  paidAt: actionForm.payDate || undefined
+                }))}>Record Insurer Payment</button>
+              )}
+              <button className="btn-secondary" onClick={() => setSelected(null)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
   );
 };
 

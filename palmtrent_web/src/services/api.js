@@ -278,6 +278,27 @@ export const bookingsAPI = {
   }),
 };
 
+// Booking templates for repeat routes. Templates hold the route and cargo only;
+// every booking made from one is still quoted by the server.
+export const bookingTemplatesAPI = {
+  getAll: () => apiFetch('/booking-templates'),
+
+  create: (templateData) => apiFetch('/booking-templates', {
+    method: 'POST',
+    body: JSON.stringify(templateData),
+  }),
+
+  update: (id, templateData) => apiFetch(`/booking-templates/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(templateData),
+  }),
+
+  remove: (id) => apiFetch(`/booking-templates/${id}`, { method: 'DELETE' }),
+
+  // Counts a use and returns the template to prefill the form with.
+  use: (id) => apiFetch(`/booking-templates/${id}/use`, { method: 'POST' }),
+};
+
 // Tracking API (public and authenticated)
 export const trackingAPI = {
   // Public tracking - no auth required
@@ -635,6 +656,9 @@ export const corporateAPI = {
     return response.blob();
   },
 
+  getInvoiceHtml: (id) => downloadAuthorizedBlob(`/corporate/invoices/${id}/download?inline=1`)
+    .then(blob => blob.text()),
+
   getUsers: () => apiFetch('/corporate/users'),
 
   inviteUser: (data) => apiFetch('/corporate/users/invite', {
@@ -841,6 +865,31 @@ export const adminAPI = {
     return apiFetch(`/admin/ratings${queryString ? `?${queryString}` : ''}`);
   },
 
+  // Corporate invoices (all accounts) and per-account invoicing terms
+  getCorporateInvoices: (params = {}) => {
+    const queryString = new URLSearchParams(params).toString();
+    return apiFetch(`/corporate/admin/invoices${queryString ? `?${queryString}` : ''}`);
+  },
+
+  getCorporateInvoiceHtml: (id) => downloadAuthorizedBlob(`/corporate/admin/invoices/${id}/download?inline=1`)
+    .then(blob => blob.text()),
+
+  updateCorporateInvoiceStatus: (id, data) => apiFetch(`/corporate/invoices/${id}/status`, {
+    method: 'PUT',
+    body: JSON.stringify(data),
+  }),
+
+  runCorporateInvoicing: () => apiFetch('/corporate/admin/invoices/run', {
+    method: 'POST',
+  }),
+
+  getCorporateBillingAccounts: () => apiFetch('/corporate/admin/accounts'),
+
+  updateCorporateInvoicingSettings: (id, data) => apiFetch(`/corporate/admin/accounts/${id}/invoicing`, {
+    method: 'PUT',
+    body: JSON.stringify(data),
+  }),
+
   getReports: (type, params = {}) => {
     const queryString = new URLSearchParams(params).toString();
     return apiFetch(`/admin/reports/${type}${queryString ? `?${queryString}` : ''}`);
@@ -950,6 +999,42 @@ export const adminAPI = {
     body: JSON.stringify(data),
   }),
 
+  // Commission rates and where claim packages are sent
+  updateInsuranceProviderClaimSettings: (id, data) => apiFetch(`/insurance/admin/providers/${id}/claim-settings`, {
+    method: 'PUT',
+    body: JSON.stringify(data),
+  }),
+
+  // Insurance claims: Palmtrent review, then the insurer decides and pays
+  getInsuranceClaims: (params = {}) => {
+    const queryString = new URLSearchParams({ caseType: 'insurance_claim', ...params }).toString();
+    return apiFetch(`/claims/admin/all?${queryString}`);
+  },
+
+  getClaim: (id) => apiFetch(`/claims/${id}`),
+
+  getInsuranceClaimPackage: (id) => apiFetch(`/claims/admin/${id}/package`),
+
+  reviewInsuranceClaim: (id, data) => apiFetch(`/claims/admin/${id}/review`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+  }),
+
+  submitInsuranceClaimToInsurer: (id, data = {}) => apiFetch(`/claims/admin/${id}/insurer/submit`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+  }),
+
+  recordInsurerDecision: (id, data) => apiFetch(`/claims/admin/${id}/insurer/decision`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+  }),
+
+  recordInsurerPayment: (id, data) => apiFetch(`/claims/admin/${id}/insurer/payment`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+  }),
+
   getSupportTickets: (params = {}) => {
     const queryString = new URLSearchParams(params).toString();
     return apiFetch(`/support/tickets${queryString ? `?${queryString}` : ''}`);
@@ -1005,6 +1090,7 @@ export const courierAPI = {
 export default {
   auth: authAPI,
   bookings: bookingsAPI,
+  bookingTemplates: bookingTemplatesAPI,
   tracking: trackingAPI,
   payments: paymentsAPI,
   ratings: ratingsAPI,

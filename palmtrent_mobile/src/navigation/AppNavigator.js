@@ -25,6 +25,7 @@ import EarningsScreen from '../screens/transporter/EarningsScreen';
 import HistoryScreen from '../screens/shipper/HistoryScreen';
 import DisputeScreen from '../screens/shipper/DisputeScreen';
 import BusinessDocumentsScreen from '../screens/shipper/BusinessDocumentsScreen';
+import BookingTemplatesScreen from '../screens/shipper/BookingTemplatesScreen';
 import TrackingScreen from '../screens/TrackingScreen';
 import JobDetailsScreen from '../screens/JobDetailsScreen';
 import AvailableJobsScreen from '../screens/AvailableJobs';
@@ -53,6 +54,7 @@ import DriverMarketplaceScreen from '../screens/transporter/DriverMarketplaceScr
 import DriverPortalScreen from '../screens/driver/DriverPortalScreen';
 import RentalStaffScreen from '../screens/trailerOwner/RentalStaffScreen';
 import CorporateTeamScreen from '../screens/corporate/CorporateTeamScreen';
+import CorporateInvoicesScreen from '../screens/corporate/CorporateInvoicesScreen';
 import CourierShipmentsScreen from '../screens/courier/CourierShipmentsScreen';
 import CourierCreateScreen from '../screens/courier/CourierCreateScreen';
 import CourierDetailScreen from '../screens/courier/CourierDetailScreen';
@@ -148,6 +150,7 @@ const AppNavigator = () => {
       <Stack.Screen name="MyBookings" component={HistoryScreen} />
       <Stack.Screen name="Dispute" component={DisputeScreen} />
       <Stack.Screen name="BusinessDocuments" component={BusinessDocumentsScreen} />
+      <Stack.Screen name="BookingTemplates" component={BookingTemplatesScreen} />
       <Stack.Screen name="CorporateAccountSetup" component={CorporateAccountSetup} />
 
        {/* Trailer specific screens */}
@@ -184,6 +187,7 @@ const AppNavigator = () => {
       <Stack.Screen name="ResponderPortal" component={ResponderPortalScreen} />
       <Stack.Screen name="MyRentals" component={FleetRentalRequestsScreen} />
       <Stack.Screen name="CorporateTeam" component={CorporateTeamScreen} />
+      <Stack.Screen name="CorporateInvoices" component={CorporateInvoicesScreen} />
       <Stack.Screen name="CourierShipments" component={CourierShipmentsScreen} />
       <Stack.Screen name="CourierCreate" component={CourierCreateScreen} />
       <Stack.Screen name="CourierDetail" component={CourierDetailScreen} />

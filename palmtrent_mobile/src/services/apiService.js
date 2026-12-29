@@ -262,10 +262,6 @@ class ApiService {
     });
   }
 
-  async uploadVehiclePhoto(vehicleId, formData) {
-    return this.uploadRequest(`/vehicles/${vehicleId}/photos`, formData);
-  }
-
   // Driver APIs (compatible with short version)
   async getDrivers(params = '') {
     let url = '/drivers';
@@ -415,10 +411,31 @@ class ApiService {
     });
   }
 
-  async addVehicleDocument(vehicleId, { docType, url, number, expiryDate, permitType }) {
+  // docType: registration (Blue Book), license (ZINARA), roadworthy (VID), insurance or permit
+  async addVehicleDocument(vehicleId, { docType, url, number, expiryDate, permitType, provider }) {
     return this.request(`/vehicles/${vehicleId}/documents`, {
       method: 'POST',
-      body: JSON.stringify({ docType, url, number, expiryDate, permitType }),
+      body: JSON.stringify({ docType, url, number, expiryDate, permitType, provider }),
+    });
+  }
+
+  async getVehiclePhotos(vehicleId) {
+    return this.request(`/vehicles/${vehicleId}/photos`);
+  }
+
+  // Pre-trip vehicle safety checklist (must pass before pickup can be confirmed)
+  async getPreTripChecklistTemplate() {
+    return this.request('/safety/pre-trip-checklist/template');
+  }
+
+  async getPreTripChecklistStatus(shipmentId) {
+    return this.request(`/safety/pre-trip-checklist/${shipmentId}`);
+  }
+
+  async submitPreTripChecklist({ shipmentId, vehicleId, checklist, notes }) {
+    return this.request('/safety/pre-trip-checklist', {
+      method: 'POST',
+      body: JSON.stringify({ shipmentId, vehicleId, checklist, notes }),
     });
   }
 
@@ -675,6 +692,23 @@ class ApiService {
     return this.request(url);
   }
 
+  async getInvoiceById(id) {
+    return this.request(`/corporate/invoices/${id}`);
+  }
+
+  // The printable invoice is HTML, so it skips request()'s JSON handling.
+  async getInvoiceHtml(id) {
+    const token = await this.getToken();
+    const response = await fetch(`${this.baseURL}/corporate/invoices/${id}/download?inline=1`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.message || 'Unable to load invoice.');
+    }
+    return response.text();
+  }
+
   async getAnalytics(period = 'month') {
     return this.request(`/corporate/analytics?period=${period}`);
   }
@@ -704,6 +738,39 @@ class ApiService {
   async removeCorporateUser(userId) {
     return this.request(`/corporate/users/${userId}`, {
       method: 'DELETE',
+    });
+  }
+
+  // Booking templates for repeat routes. Templates hold the route and cargo
+  // only; prices are always quoted fresh when a booking is made from one.
+  async getBookingTemplates() {
+    return this.request('/booking-templates');
+  }
+
+  async createBookingTemplate(data) {
+    return this.request('/booking-templates', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async updateBookingTemplate(templateId, data) {
+    return this.request(`/booking-templates/${templateId}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async deleteBookingTemplate(templateId) {
+    return this.request(`/booking-templates/${templateId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // Counts a use and returns the template to prefill the booking form with.
+  async useBookingTemplate(templateId) {
+    return this.request(`/booking-templates/${templateId}/use`, {
+      method: 'POST',
     });
   }
 
@@ -1485,6 +1552,8 @@ async calculateCrossBorderPrice(bookingData) {
   });
 }
 
+// Same server path as /bookings/create-with-payment (the backend delegates to
+// it); the mobile booking flow posts there directly with a `crossBorder` block.
 async createCrossBorderBooking(bookingData) {
   return this.request('/cross-border/bookings', {
     method: 'POST',
@@ -1494,6 +1563,22 @@ async createCrossBorderBooking(bookingData) {
 
 async getMyCrossBorderBookings() {
   return this.request('/cross-border/my-bookings');
+}
+
+// Upload a picked file, then attach it to the cross-border booking under its
+// checklist key (document.type) so it appears in compliance/admin review.
+async uploadCrossBorderDocument(bookingId, { type, name, file }) {
+  const uploadRes = await this.uploadFile(file.uri, file.fileName || `${type}-${Date.now()}.jpg`, file.mimeType || 'image/jpeg');
+  const url = uploadRes?.data?.url || uploadRes?.data?.path;
+  if (!url) throw new Error('Upload did not return a file URL.');
+  return this.request(`/cross-border/bookings/${bookingId}/documents`, {
+    method: 'POST',
+    body: JSON.stringify({ type, name, url }),
+  });
+}
+
+async getCrossBorderCompliance(bookingId) {
+  return this.request(`/cross-border/bookings/${bookingId}/compliance`);
 }
 
 // ============ CLAIMS/INSURANCE ENDPOINTS ============
@@ -1596,9 +1681,13 @@ async uploadCargoPhotos(fileUris) {
   return this.uploadRequest('/uploads/cargo/multiple', formData);
 }
 
-// Upload vehicle photo
-async uploadVehiclePhoto(vehicleId, fileUri, photoType) {
-  const formData = this.createFileFormData(fileUri, 'file', { photoType });
+// Upload vehicle photo. Accepts a ready FormData (AddVehicle) or a file URI plus the
+// photo type (front, back, leftSide, rightSide, cargoArea, interior). The vehicle
+// photo route expects the file under the 'photo' field.
+async uploadVehiclePhoto(vehicleId, fileUriOrFormData, photoType) {
+  const formData = typeof fileUriOrFormData === 'string'
+    ? this.createFileFormData(fileUriOrFormData, 'photo', { photoType })
+    : fileUriOrFormData;
   return this.uploadRequest(`/vehicles/${vehicleId}/photos`, formData);
 }
 
