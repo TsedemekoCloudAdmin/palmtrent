@@ -14,7 +14,8 @@ const DEFAULT_RATES = {
   ratePerKg: 0.5,
   deliverySurcharge: 3,
   lastMileShare: 0.4,
-  lastMileMinimum: 5
+  lastMileMinimum: 5,
+  payForwardDepositRate: 0.5
 };
 
 const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
@@ -36,6 +37,7 @@ async function quoteCourier({ totalWeight = 0, deliveryPreference = 'collection'
   const billableWeight = Math.max(1, Math.ceil(Number(totalWeight) || 0));
   const weightCharge = round2(billableWeight * rates.ratePerKg);
   const deliverySurcharge = deliveryPreference === 'delivery' ? rates.deliverySurcharge : 0;
+  const amount = round2(rates.baseFee + weightCharge + deliverySurcharge);
   return {
     currency: 'USD',
     baseFee: rates.baseFee,
@@ -43,8 +45,22 @@ async function quoteCourier({ totalWeight = 0, deliveryPreference = 'collection'
     billableWeight,
     weightCharge,
     deliverySurcharge,
-    amount: round2(rates.baseFee + weightCharge + deliverySurcharge)
+    amount,
+    payForwardDepositRate: Math.min(1, rates.payForwardDepositRate),
+    payForwardDeposit: payForwardDepositFor(amount, rates)
   };
+}
+
+// Deposit the sender pays at hand-in when the recipient pays the balance on collection
+function payForwardDepositFor(amount, rates) {
+  return round2(Number(amount || 0) * Math.min(1, Math.max(0, rates.payForwardDepositRate)));
+}
+
+// What is still owed on a parcel
+function balanceDueOf(shipment) {
+  const pricing = shipment?.pricing || {};
+  const paid = pricing.paymentStatus === 'paid' && !pricing.amountPaid ? Number(pricing.amount || 0) : Number(pricing.amountPaid || 0);
+  return Math.max(0, round2(Number(pricing.amount || 0) - paid));
 }
 
 function pushHistory(shipment, status, userId, note, location) {
@@ -208,6 +224,9 @@ module.exports = {
   DEFAULT_RATES,
   getCourierRates,
   quoteCourier,
+  payForwardDepositFor,
+  balanceDueOf,
+  round2,
   pushHistory,
   notifyCourierParties,
   createLastMileJob,

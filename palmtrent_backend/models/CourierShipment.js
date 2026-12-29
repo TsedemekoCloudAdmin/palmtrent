@@ -74,7 +74,21 @@ const courierShipmentSchema = new mongoose.Schema({
     amount: { type: Number, default: 0 },
     currency: { type: String, default: 'USD' },
     paymentMethod: { type: String, default: 'cash' },
-    paymentStatus: { type: String, enum: ['unpaid', 'paid'], default: 'unpaid' },
+    // Senders pay at hand-in: in full, or a deposit when the recipient pays the
+    // balance on collection ("pay forward")
+    paymentOption: { type: String, enum: ['full', 'pay_forward'], default: 'full' },
+    paymentStatus: { type: String, enum: ['unpaid', 'deposit_paid', 'paid'], default: 'unpaid' },
+    depositRequired: { type: Number, default: 0 },
+    amountPaid: { type: Number, default: 0 },
+    payments: [{
+      _id: false,
+      kind: { type: String, enum: ['full', 'deposit', 'balance'] },
+      amount: Number,
+      method: String,
+      reference: String,
+      receivedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      at: { type: Date, default: Date.now }
+    }],
     paidAt: Date,
     paymentReference: String,
     receivedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }

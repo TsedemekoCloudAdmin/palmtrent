@@ -83,12 +83,15 @@ const CourierDetailScreen = ({ navigation, route }) => {
     }
   };
 
+  const paidSoFar = shipment?.pricing?.amountPaid || (shipment?.pricing?.paymentStatus === 'paid' ? shipment?.pricing?.amount : 0) || 0;
+  const balanceDue = Math.max(0, Math.round((Number(shipment?.pricing?.amount || 0) - Number(paidSoFar)) * 100) / 100);
+
   const submitCollect = async () => {
     if (!collectForm.name.trim() || (!collectForm.idNumber.trim() && !collectForm.idPhotoUrl && !collectForm.facePhotoUrl)) {
       return Alert.alert('Collection', 'Collector name and an ID number or photo are required.');
     }
-    if (shipment.pricing?.paymentStatus !== 'paid' && !collectForm.paymentReceived) {
-      return Alert.alert('Payment', `Collect $${Number(shipment.pricing?.amount || 0).toFixed(2)} and tick "Payment received" before releasing the goods.`);
+    if (balanceDue > 0 && !collectForm.paymentReceived) {
+      return Alert.alert('Payment', `Collect the balance of $${balanceDue.toFixed(2)} and tick "Balance received" before releasing the goods.`);
     }
     await act(async () => {
       await apiService.courierCollect(id, collectForm);
@@ -116,8 +119,8 @@ const CourierDetailScreen = ({ navigation, route }) => {
     if (shipment.status === 'loaded') agentActions.push({ label: 'Mark In Transit', icon: 'directions-bus', fn: () => apiService.courierDepart(id) });
     if (['loaded', 'in_transit'].includes(shipment.status)) agentActions.push({ label: 'Scan Arrival', icon: 'qr-code-scanner', fn: () => apiService.courierArrive(id) });
     if (shipment.status === 'awaiting_collection') agentActions.push({ label: 'Record Collection', icon: 'how-to-reg', modal: 'collect' });
-    if (shipment.pricing?.paymentStatus !== 'paid' && shipment.status !== 'cancelled') {
-      agentActions.push({ label: `Record Payment ($${Number(shipment.pricing?.amount || 0).toFixed(2)})`, icon: 'payments', fn: () => apiService.courierRecordPayment(id, { paymentMethod: 'cash' }) });
+    if (balanceDue > 0 && shipment.status !== 'cancelled') {
+      agentActions.push({ label: `Record Balance Payment ($${balanceDue.toFixed(2)})`, icon: 'payments', fn: () => apiService.courierRecordPayment(id, { paymentMethod: 'cash' }) });
     }
     if (shipment.status === 'awaiting_delivery' && !shipment.deliveryBooking) {
       agentActions.push({ label: 'Arrange Delivery', icon: 'local-shipping', fn: () => apiService.courierDispatchDelivery(id) });
@@ -156,7 +159,7 @@ const CourierDetailScreen = ({ navigation, route }) => {
           <Row label="Sender" value={`${shipment.sender?.name} · ${shipment.sender?.phone}`} />
           <Row label="Recipient" value={`${shipment.recipient?.name} · ${shipment.recipient?.phone}`} />
           {shipment.deliveryPreference === 'delivery' && <Row label="Deliver to" value={shipment.deliveryAddress?.address} />}
-          {shipment.pricing?.amount ? <Row label="Charged" value={`$${shipment.pricing.amount} (${shipment.pricing.paymentStatus})`} /> : null}
+          {shipment.pricing?.amount ? <Row label="Charged" value={`$${Number(shipment.pricing.amount).toFixed(2)} · paid $${Number(paidSoFar).toFixed(2)}${balanceDue > 0 ? ` · balance $${balanceDue.toFixed(2)}` : ''}`} /> : null}
           {shipment.bus?.plateNumber ? <Row label="Bus" value={`${shipment.bus.operator || ''} ${shipment.bus.plateNumber}`} /> : null}
           {shipment.handover?.name ? <Row label="Collected by" value={`${shipment.handover.name}${shipment.handover.idNumber ? ` (ID ${shipment.handover.idNumber})` : ''}`} /> : null}
         </View>
@@ -213,11 +216,11 @@ const CourierDetailScreen = ({ navigation, route }) => {
             <Text style={styles.muted}>Capture the collector's identity for records and disputes.</Text>
             <TextInput style={styles.input} placeholder="Collector full name *" value={collectForm.name} onChangeText={(v) => setCollectForm((p) => ({ ...p, name: v }))} />
             <TextInput style={styles.input} placeholder="ID / passport number" value={collectForm.idNumber} onChangeText={(v) => setCollectForm((p) => ({ ...p, idNumber: v }))} />
-            {shipment.pricing?.paymentStatus !== 'paid' && (
+            {balanceDue > 0 && (
               <TouchableOpacity style={[styles.captureBtn, collectForm.paymentReceived && styles.captureDone, { marginBottom: 10 }]}
                 onPress={() => setCollectForm((p) => ({ ...p, paymentReceived: !p.paymentReceived }))}>
                 <MaterialIcons name={collectForm.paymentReceived ? 'check-box' : 'check-box-outline-blank'} size={18} color={collectForm.paymentReceived ? '#16a34a' : '#0C2D48'} />
-                <Text style={styles.captureText}>Payment of ${Number(shipment.pricing?.amount || 0).toFixed(2)} received</Text>
+                <Text style={styles.captureText}>Balance of ${balanceDue.toFixed(2)} received</Text>
               </TouchableOpacity>
             )}
             <View style={styles.captureRow}>

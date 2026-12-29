@@ -5906,13 +5906,14 @@ const PRICING_SECTIONS = [
   },
   {
     title: 'Bus parcels (courier)',
-    note: 'What senders pay at the depot: base fee plus a rate per kg (rounded up, minimum 1 kg), plus the delivery charge when the parcel goes to an address. The transporter who delivers it is paid the share below, but never less than the minimum.',
+    note: 'What senders pay at the depot: base fee plus a rate per kg (rounded up, minimum 1 kg), plus the delivery charge when the parcel goes to an address. The transporter who delivers it is paid the share below, but never less than the minimum. Senders pay at hand-in: in full, or this deposit when the recipient pays the balance on collection.',
     fields: [
       ['courier.baseFee', 'Base fee (USD)', 'usd'],
       ['courier.ratePerKg', 'Rate per kg (USD)', 'usd'],
       ['courier.deliverySurcharge', 'Delivery to address (USD)', 'usd'],
       ['courier.lastMileShare', 'Transporter share of parcel fee (%)', 'percent'],
-      ['courier.lastMileMinimum', 'Minimum transporter payment (USD)', 'usd']
+      ['courier.lastMileMinimum', 'Minimum transporter payment (USD)', 'usd'],
+      ['courier.payForwardDepositRate', 'Pay-forward deposit at hand-in (%)', 'percent']
     ]
   },
   {

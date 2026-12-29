@@ -9,6 +9,10 @@ const notificationService = require('../services/notificationService');
 const { sendSMS } = require('../utils/sendSMS');
 const {
   quoteCourier,
+  getCourierRates,
+  payForwardDepositFor,
+  balanceDueOf,
+  round2,
   pushHistory,
   notifyCourierParties,
   createLastMileJob,
@@ -79,6 +83,7 @@ function buildLabel(shipment) {
     origin: shipment.originName,
     destination: shipment.destinationName,
     deliveryPreference: shipment.deliveryPreference,
+    balanceDue: balanceDueOf(shipment),
     packageCount: shipment.packageCount,
     totalWeight: shipment.totalWeight,
     items: shipment.items,
@@ -120,6 +125,7 @@ function buildZpl(shipment, copies = 1) {
     '^FO30,995^GB752,4,4^FS',
     `^FO30,1010^A0N,44,44^FD${shipment.packageCount || 1} ITEMS   ${Number(shipment.totalWeight || 0)} KG   ${tag}^FS`,
     `^FO30,1070^A0N,34,34^FDFROM: ${zsafe(shipment.sender?.name, 30)}^FS`,
+    ...(balanceDueOf(shipment) > 0 ? [`^FO30,1120^A0N,44,44^FDBALANCE DUE USD ${balanceDueOf(shipment).toFixed(2)}^FS`] : []),
     '^XZ'
   ].join('\n');
 }
@@ -220,10 +226,45 @@ exports.createShipment = async (req, res) => {
 
     // Charge per weight. The agent may override the computed amount if needed.
     const quote = await quoteCourier({ totalWeight, deliveryPreference });
-    const chargeAmount = Number(pricing.amount) > 0 ? Number(pricing.amount) : quote.amount;
+    const chargeAmount = Number(pricing.amount) > 0 ? round2(pricing.amount) : quote.amount;
+
+    // The sender pays when handing the goods in: in full, or, when the recipient
+    // will pay the balance on collection, at least the platform deposit
+    const paymentOption = pricing.paymentOption === 'pay_forward' ? 'pay_forward' : 'full';
+    if (paymentOption === 'pay_forward' && deliveryPreference !== 'collection') {
+      return res.status(400).json({ success: false, message: 'Pay forward is only available when the recipient collects at the depot. Deliveries are paid in full at hand-in.' });
+    }
+    const depositRequired = paymentOption === 'pay_forward'
+      ? payForwardDepositFor(chargeAmount, await getCourierRates())
+      : chargeAmount;
+    // Older app builds sent paymentStatus 'paid' instead of the amount received
+    const amountReceived = pricing.amountReceived !== undefined
+      ? round2(pricing.amountReceived)
+      : (pricing.paymentStatus === 'paid' ? chargeAmount : 0);
+    if (!(amountReceived > 0) && depositRequired > 0) {
+      return res.status(402).json({
+        success: false,
+        code: 'PAYMENT_REQUIRED',
+        message: paymentOption === 'pay_forward'
+          ? `Take a deposit of at least USD ${depositRequired.toFixed(2)} before accepting the goods.`
+          : `Take payment of USD ${chargeAmount.toFixed(2)} before accepting the goods.`
+      });
+    }
+    if (amountReceived + 0.005 < depositRequired) {
+      return res.status(402).json({
+        success: false,
+        code: 'PAYMENT_REQUIRED',
+        message: paymentOption === 'pay_forward'
+          ? `The deposit must be at least USD ${depositRequired.toFixed(2)} (received USD ${amountReceived.toFixed(2)}).`
+          : `Payment in full is USD ${chargeAmount.toFixed(2)} (received USD ${amountReceived.toFixed(2)}).`
+      });
+    }
+    const amountPaid = Math.min(amountReceived, chargeAmount);
+    const paidInFull = amountPaid + 0.005 >= chargeAmount;
+    const paymentMethod = String(pricing.paymentMethod || 'cash').slice(0, 40);
 
     const reference = generateReference();
-    const qrImage = await generateQrDataUri(`${PUBLIC_TRACKING_BASE}/track/${reference}`);
+    const qrImage = await generateQrDataUri(trackingUrlFor(reference));
 
     const shipment = await CourierShipment.create({
       reference,
@@ -244,18 +285,31 @@ exports.createShipment = async (req, res) => {
       pricing: {
         amount: chargeAmount,
         currency: pricing.currency || 'USD',
-        paymentMethod: pricing.paymentMethod || 'cash',
-        // Payment is taken at the booking/loading point (the depot counter).
-        paymentStatus: pricing.paymentStatus === 'paid' ? 'paid' : 'unpaid',
-        ...(pricing.paymentStatus === 'paid' ? { paidAt: new Date(), receivedBy: req.user.id } : {})
+        paymentMethod,
+        paymentOption,
+        paymentStatus: paidInFull ? 'paid' : 'deposit_paid',
+        depositRequired: paymentOption === 'pay_forward' ? depositRequired : 0,
+        amountPaid,
+        payments: [{
+          kind: paidInFull ? 'full' : 'deposit',
+          amount: amountPaid,
+          method: paymentMethod,
+          reference: pricing.paymentReference ? String(pricing.paymentReference).slice(0, 100) : undefined,
+          receivedBy: req.user.id,
+          at: new Date()
+        }],
+        receivedBy: req.user.id,
+        ...(paidInFull ? { paidAt: new Date() } : {})
       },
       bus,
       status: 'created',
       statusHistory: [{ status: 'created', by: req.user.id, note: 'Shipment captured at origin depot', location: originName || originDepotDoc?.name }]
     });
 
+    const balance = balanceDueOf(shipment);
     await notifyCourierParties(shipment, 'Shipment created',
-      `Your goods (${shipment.reference}) were received at ${shipment.originName || 'the depot'} for ${shipment.destinationName || 'destination'}.`);
+      `Your goods (${shipment.reference}) were received at ${shipment.originName || 'the depot'} for ${shipment.destinationName || 'destination'}.` +
+      (balance > 0 ? ` A balance of USD ${balance.toFixed(2)} is payable on collection.` : ''));
 
     res.status(201).json({ success: true, data: shipment, label: buildLabel(shipment) });
   } catch (error) {
@@ -354,8 +408,8 @@ exports.listShipments = async (req, res) => {
 
     const summary = {
       count: shipments.length,
-      totalCollected: shipments.reduce((sum, s) => sum + (s.pricing?.paymentStatus === 'paid' ? (s.pricing?.amount || 0) : 0), 0),
-      outstanding: shipments.reduce((sum, s) => sum + (s.pricing?.paymentStatus !== 'paid' ? (s.pricing?.amount || 0) : 0), 0)
+      totalCollected: round2(shipments.reduce((sum, s) => sum + (Number(s.pricing?.amount || 0) - balanceDueOf(s)), 0)),
+      outstanding: round2(shipments.reduce((sum, s) => sum + (s.status === 'cancelled' ? 0 : balanceDueOf(s)), 0))
     };
     res.json({ success: true, data: shipments, summary });
   } catch (error) {
@@ -530,7 +584,7 @@ exports.recordPayment = async (req, res) => {
     const shipment = await CourierShipment.findById(req.params.id);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
     if (shipment.status === 'cancelled') return res.status(400).json({ success: false, message: 'This shipment was cancelled' });
-    if (shipment.pricing?.paymentStatus === 'paid') {
+    if (balanceDueOf(shipment) <= 0) {
       return res.status(409).json({ success: false, message: 'This shipment is already paid' });
     }
     markPaid(shipment, req.user, req.body);
@@ -541,14 +595,26 @@ exports.recordPayment = async (req, res) => {
   }
 };
 
+// Settle what is still owed (the pay-forward balance, or an older unpaid parcel)
 function markPaid(shipment, user, { paymentMethod, paymentReference } = {}) {
+  const balance = balanceDueOf(shipment);
+  const method = paymentMethod ? String(paymentMethod).slice(0, 40) : (shipment.pricing.paymentMethod || 'cash');
+  shipment.pricing.payments = shipment.pricing.payments || [];
+  shipment.pricing.payments.push({
+    kind: shipment.pricing.amountPaid > 0 ? 'balance' : 'full',
+    amount: balance,
+    method,
+    reference: paymentReference ? String(paymentReference).slice(0, 100) : undefined,
+    receivedBy: user.id,
+    at: new Date()
+  });
+  shipment.pricing.amountPaid = round2(Number(shipment.pricing.amountPaid || 0) + balance);
   shipment.pricing.paymentStatus = 'paid';
   shipment.pricing.paidAt = new Date();
   shipment.pricing.receivedBy = user.id;
-  if (paymentMethod) shipment.pricing.paymentMethod = String(paymentMethod).slice(0, 40);
   if (paymentReference) shipment.pricing.paymentReference = String(paymentReference).slice(0, 100);
   pushHistory(shipment, shipment.status, user.id,
-    `Payment of ${shipment.pricing.currency || 'USD'} ${Number(shipment.pricing.amount || 0).toFixed(2)} received (${shipment.pricing.paymentMethod || 'cash'})`);
+    `Payment of ${shipment.pricing.currency || 'USD'} ${balance.toFixed(2)} received (${method})`);
 }
 
 // Capture the collector's identity when goods are handed over at the depot.
@@ -566,12 +632,12 @@ exports.markCollected = async (req, res) => {
       return res.status(400).json({ success: false, message: "Collector name and at least an ID number or photo are required for records" });
     }
     // Goods are released only once paid; payment can be taken at the counter now
-    if (shipment.pricing?.paymentStatus !== 'paid') {
+    if (balanceDueOf(shipment) > 0) {
       if (paymentReceived !== true) {
         return res.status(402).json({
           success: false,
           code: 'PAYMENT_REQUIRED',
-          message: `Collect ${shipment.pricing?.currency || 'USD'} ${Number(shipment.pricing?.amount || 0).toFixed(2)} before releasing this shipment.`
+          message: `Collect the balance of ${shipment.pricing?.currency || 'USD'} ${balanceDueOf(shipment).toFixed(2)} before releasing this shipment.`
         });
       }
       markPaid(shipment, req.user, req.body);

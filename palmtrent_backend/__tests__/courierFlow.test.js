@@ -139,7 +139,8 @@ describe('payment at the depot', () => {
 
     await courierController.recordPayment({ params: { id: 'parcel-1' }, user: clerk, body: { paymentMethod: 'ecocash', paymentReference: 'MP1' } }, res);
 
-    expect(shipment.pricing).toMatchObject({ paymentStatus: 'paid', paymentMethod: 'ecocash', paymentReference: 'MP1', receivedBy: 'clerk-1' });
+    expect(shipment.pricing).toMatchObject({ paymentStatus: 'paid', amountPaid: 20, paymentReference: 'MP1', receivedBy: 'clerk-1' });
+    expect(shipment.pricing.payments).toEqual([expect.objectContaining({ amount: 20, method: 'ecocash', reference: 'MP1' })]);
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
   });
 
@@ -162,6 +163,90 @@ describe('payment at the depot', () => {
     await courierController.markCollected({ params: { id: 'parcel-1' }, user: clerk, body: { name: 'Rita', idNumber: '63-1', paymentReceived: true } }, res);
 
     expect(shipment.pricing.paymentStatus).toBe('paid');
+    expect(shipment.status).toBe('delivered');
+  });
+});
+
+describe('payment at hand-in', () => {
+  const body = (pricing, overrides = {}) => ({
+    originName: 'Harare', destinationName: 'Bulawayo',
+    sender: { name: 'Sam', phone: '+263771' },
+    recipient: { name: 'Rita', phone: '+263772' },
+    items: [{ description: 'Box', quantity: 1, weight: 4 }],
+    deliveryPreference: 'collection',
+    pricing,
+    ...overrides
+  });
+
+  beforeEach(() => {
+    CourierShipment.create = jest.fn(async (doc) => ({ _id: 'parcel-9', save: jest.fn(), ...doc }));
+    require('../models/User').findOne.mockReturnValue({ select: jest.fn().mockResolvedValue(null) });
+  });
+
+  test('goods are not accepted without payment', async () => {
+    const res = response();
+    await courierController.createShipment({ user: clerk, body: body({ paymentOption: 'full' }) }, res);
+    expect(res.status).toHaveBeenCalledWith(402);
+    expect(CourierShipment.create).not.toHaveBeenCalled();
+  });
+
+  test('paying in full at hand-in marks the parcel paid', async () => {
+    const res = response();
+    await courierController.createShipment({ user: clerk, body: body({ paymentOption: 'full', amountReceived: 4, paymentMethod: 'ecocash' }) }, res);
+    const created = CourierShipment.create.mock.calls[0][0];
+    expect(created.pricing).toMatchObject({ amount: 4, paymentOption: 'full', paymentStatus: 'paid', amountPaid: 4, paymentMethod: 'ecocash' });
+    expect(created.pricing.payments).toEqual([expect.objectContaining({ kind: 'full', amount: 4 })]);
+  });
+
+  test('a short payment in full is refused', async () => {
+    const res = response();
+    await courierController.createShipment({ user: clerk, body: body({ paymentOption: 'full', amountReceived: 3 }) }, res);
+    expect(res.status).toHaveBeenCalledWith(402);
+  });
+
+  test('pay forward needs at least the platform deposit', async () => {
+    rates({ payForwardDepositRate: 0.5 });
+    const res = response();
+    await courierController.createShipment({ user: clerk, body: body({ paymentOption: 'pay_forward', amountReceived: 1 }) }, res);
+    expect(res.status).toHaveBeenCalledWith(402);
+    expect(res.json.mock.calls[0][0].message).toMatch(/at least USD 2\.00/);
+  });
+
+  test('pay forward with a deposit leaves the balance for collection', async () => {
+    rates({ payForwardDepositRate: 0.5 });
+    const res = response();
+    await courierController.createShipment({ user: clerk, body: body({ paymentOption: 'pay_forward', amountReceived: 2 }) }, res);
+    const created = CourierShipment.create.mock.calls[0][0];
+    expect(created.pricing).toMatchObject({ paymentOption: 'pay_forward', paymentStatus: 'deposit_paid', depositRequired: 2, amountPaid: 2 });
+    expect(res.json.mock.calls[0][0].label.balanceDue).toBe(2);
+  });
+
+  test('pay forward is not offered for delivery to an address', async () => {
+    const res = response();
+    await courierController.createShipment({
+      user: clerk,
+      body: body({ paymentOption: 'pay_forward', amountReceived: 5 }, { deliveryPreference: 'delivery', deliveryAddress: { address: '12 Main' } })
+    }, res);
+    expect(res.status).toHaveBeenCalledWith(400);
+  });
+
+  test('the balance is taken before release at collection', async () => {
+    const shipment = parcel({
+      status: 'awaiting_collection',
+      deliveryPreference: 'collection',
+      pricing: { amount: 20, currency: 'USD', paymentOption: 'pay_forward', paymentStatus: 'deposit_paid', amountPaid: 10, payments: [] }
+    });
+    CourierShipment.findById.mockResolvedValue(shipment);
+
+    const refused = response();
+    await courierController.markCollected({ params: { id: 'parcel-1' }, user: clerk, body: { name: 'Rita', idNumber: '63-1' } }, refused);
+    expect(refused.status).toHaveBeenCalledWith(402);
+    expect(refused.json.mock.calls[0][0].message).toMatch(/balance of USD 10\.00/);
+
+    const res = response();
+    await courierController.markCollected({ params: { id: 'parcel-1' }, user: clerk, body: { name: 'Rita', idNumber: '63-1', paymentReceived: true } }, res);
+    expect(shipment.pricing).toMatchObject({ paymentStatus: 'paid', amountPaid: 20 });
+    expect(shipment.pricing.payments).toEqual([expect.objectContaining({ kind: 'balance', amount: 10 })]);
     expect(shipment.status).toBe('delivered');
   });
 });

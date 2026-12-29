@@ -143,8 +143,10 @@ export default function CourierConsole() {
 
 function Detail({ shipment, label, runAction }) {
   const [collect, setCollect] = useState({ name: '', idNumber: '', paymentReceived: false });
-  const unpaid = shipment.pricing?.paymentStatus !== 'paid';
-  const amountDue = `$${Number(shipment.pricing?.amount || 0).toFixed(2)}`;
+  const paid = shipment.pricing?.amountPaid || (shipment.pricing?.paymentStatus === 'paid' ? shipment.pricing?.amount : 0) || 0;
+  const balance = Math.max(0, Math.round((Number(shipment.pricing?.amount || 0) - Number(paid)) * 100) / 100);
+  const unpaid = balance > 0;
+  const amountDue = `$${balance.toFixed(2)}`;
   const [showCollect, setShowCollect] = useState(false);
   const [copies, setCopies] = useState(shipment.packageCount || 1);
   const st = shipment.status;
@@ -176,7 +178,8 @@ function Detail({ shipment, label, runAction }) {
       <Row k="Sender" v={`${shipment.sender?.name} · ${shipment.sender?.phone}`} />
       <Row k="Recipient" v={`${shipment.recipient?.name} · ${shipment.recipient?.phone}`} />
       {shipment.deliveryPreference === 'delivery' && <Row k="Deliver to" v={shipment.deliveryAddress?.address} />}
-      <Row k="Charge" v={`$${shipment.pricing?.amount} (${shipment.pricing?.paymentStatus})`} />
+      <Row k="Charge" v={`$${Number(shipment.pricing?.amount || 0).toFixed(2)} · paid $${Number(paid).toFixed(2)}${unpaid ? ` · balance ${amountDue}` : ''}`} />
+      {shipment.pricing?.paymentOption === 'pay_forward' && <Row k="Payment" v={unpaid ? 'Pay forward: recipient pays the balance on collection' : 'Pay forward: settled'} />}
       {shipment.bus?.plateNumber && <Row k="Bus" v={`${shipment.bus.operator || ''} ${shipment.bus.plateNumber}`} />}
       {shipment.handover?.name && <Row k="Collected by" v={`${shipment.handover.name}${shipment.handover.idNumber ? ` (ID ${shipment.handover.idNumber})` : ''}`} />}
 
@@ -206,14 +209,14 @@ function Detail({ shipment, label, runAction }) {
             {unpaid && (
               <label style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '4px 0 10px', fontWeight: 700, color: '#b45309' }}>
                 <input type="checkbox" checked={collect.paymentReceived} onChange={(e) => setCollect({ ...collect, paymentReceived: e.target.checked })} />
-                Payment of {amountDue} received now
+                Balance of {amountDue} received now
               </label>
             )}
             <button style={s.btn} disabled={unpaid && !collect.paymentReceived} onClick={() => runAction(() => courierAPI.collect(shipment._id, collect), 'Confirm handover?')}>Confirm Handover</button>
           </div>
         )}
         {unpaid && st !== 'cancelled' && (
-          <button style={s.btn2} onClick={() => runAction(() => courierAPI.recordPayment(shipment._id, { paymentMethod: 'cash' }), `Record payment of ${amountDue}?`)}>Record Payment ({amountDue})</button>
+          <button style={s.btn2} onClick={() => runAction(() => courierAPI.recordPayment(shipment._id, { paymentMethod: 'cash' }), `Record the balance of ${amountDue}?`)}>Record Balance Payment ({amountDue})</button>
         )}
         {st === 'awaiting_delivery' && !shipment.deliveryBooking && (
           <button style={s.btn2} onClick={() => runAction(() => courierAPI.dispatchDelivery(shipment._id), 'Create the delivery job and send it to transporters?')}>Arrange Delivery</button>
@@ -236,7 +239,7 @@ function CreateForm({ onDone }) {
     originDepot: '', destinationDepot: '', originName: '', destinationName: '',
     senderName: '', senderPhone: '', recipientName: '', recipientPhone: '',
     deliveryPreference: 'collection', deliveryAddress: '', deliveryCity: '',
-    amount: '', paymentReceived: true, busOperator: '', busPlate: '', altName: '', altPhone: ''
+    amount: '', paymentOption: 'full', amountReceived: '', paymentMethod: 'cash', busOperator: '', busPlate: '', altName: '', altPhone: ''
   });
   const [items, setItems] = useState([{ description: '', quantity: '1', weight: '' }]);
   const [quote, setQuote] = useState(null);
@@ -254,12 +257,23 @@ function CreateForm({ onDone }) {
   const set = (k, v) => setForm((p) => ({ ...p, [k]: v }));
   const setItem = (i, k, v) => setItems((p) => p.map((it, idx) => (idx === i ? { ...it, [k]: v } : it)));
 
+  // The sender pays at hand-in: everything, or a deposit when the recipient will
+  // pay the balance on collection (pay forward, collection only)
+  const charge = form.amount ? Number(form.amount) : Number(quote?.amount || 0);
+  const payForward = form.paymentOption === 'pay_forward' && form.deliveryPreference === 'collection';
+  const dueNow = payForward ? Math.round(charge * Number(quote?.payForwardDepositRate ?? 0.5) * 100) / 100 : charge;
+  const received = form.amountReceived === '' ? dueNow : Number(form.amountReceived);
+  const balanceOnCollection = Math.max(0, Math.round((charge - Math.min(received, charge)) * 100) / 100);
+
   const submit = async () => {
     if (!form.senderName || !form.senderPhone) return setErr('Sender name and phone required.');
     if (!form.recipientName || !form.recipientPhone) return setErr('Recipient name and phone required.');
     if (form.deliveryPreference === 'delivery' && !form.deliveryAddress) return setErr('Delivery address required.');
     const cleanItems = items.filter((it) => it.description.trim());
     if (!cleanItems.length) return setErr('Add at least one item.');
+    if (!(received + 0.005 >= dueNow)) {
+      return setErr(payForward ? `Take a deposit of at least $${dueNow.toFixed(2)} before accepting the goods.` : `Take payment of $${dueNow.toFixed(2)} before accepting the goods.`);
+    }
     setSaving(true); setErr('');
     try {
       const r = await courierAPI.createShipment({
@@ -271,7 +285,7 @@ function CreateForm({ onDone }) {
         items: cleanItems.map((it) => ({ description: it.description, quantity: Number(it.quantity) || 1, weight: Number(it.weight) || 0 })),
         deliveryPreference: form.deliveryPreference,
         deliveryAddress: form.deliveryPreference === 'delivery' ? { address: form.deliveryAddress, city: form.deliveryCity } : undefined,
-        pricing: { amount: Number(form.amount) || 0, paymentStatus: form.paymentReceived ? 'paid' : 'unpaid' },
+        pricing: { amount: Number(form.amount) || 0, paymentOption: payForward ? 'pay_forward' : 'full', amountReceived: received, paymentMethod: form.paymentMethod },
         bus: { operator: form.busOperator, plateNumber: form.busPlate }
       });
       onDone(r.data?._id);
@@ -309,7 +323,7 @@ function CreateForm({ onDone }) {
 
       <h3>At destination</h3>
       <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-        {['collection', 'delivery'].map((o) => <button key={o} style={s.chip(form.deliveryPreference === o)} onClick={() => set('deliveryPreference', o)}>{o === 'collection' ? 'Collect at depot' : 'Deliver to address'}</button>)}
+        {['collection', 'delivery'].map((o) => <button key={o} style={s.chip(form.deliveryPreference === o)} onClick={() => { set('deliveryPreference', o); if (o === 'delivery') set('paymentOption', 'full'); }}>{o === 'collection' ? 'Collect at depot' : 'Deliver to address'}</button>)}
       </div>
       {form.deliveryPreference === 'delivery' && (
         <>
@@ -328,7 +342,7 @@ function CreateForm({ onDone }) {
       ))}
       <button style={{ ...s.chip(false), marginBottom: 10 }} onClick={() => setItems((p) => [...p, { description: '', quantity: '1', weight: '' }])}>+ Add item</button>
 
-      <h3>Payment (collected at counter)</h3>
+      <h3>Payment (taken at hand-in)</h3>
       {quote && (
         <div style={{ background: '#f1f5f9', borderRadius: 10, padding: 12, marginBottom: 8 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Billable weight</span><b>{quote.billableWeight} kg</b></div>
@@ -338,9 +352,18 @@ function CreateForm({ onDone }) {
         </div>
       )}
       <input style={s.input} placeholder={`Override amount (optional)${quote ? ` — auto $${quote.amount}` : ''}`} value={form.amount} onChange={(e) => set('amount', e.target.value)} />
-      <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}>
-        <input type="checkbox" checked={form.paymentReceived} onChange={(e) => set('paymentReceived', e.target.checked)} /> Payment collected at the counter
-      </label>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+        <button style={s.chip(!payForward)} onClick={() => { set('paymentOption', 'full'); set('amountReceived', ''); }}>Pay in full now</button>
+        {form.deliveryPreference === 'collection' && (
+          <button style={s.chip(payForward)} onClick={() => { set('paymentOption', 'pay_forward'); set('amountReceived', ''); }}>Pay forward (deposit)</button>
+        )}
+      </div>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+        {['cash', 'ecocash', 'card'].map((m) => <button key={m} style={s.chip(form.paymentMethod === m)} onClick={() => set('paymentMethod', m)}>{m === 'ecocash' ? 'EcoCash' : m === 'card' ? 'Card' : 'Cash'}</button>)}
+      </div>
+      <span style={s.label}>{payForward ? `Deposit received now (minimum $${dueNow.toFixed(2)}) *` : `Amount received now ($${dueNow.toFixed(2)}) *`}</span>
+      <input style={s.input} placeholder={dueNow.toFixed(2)} value={form.amountReceived} onChange={(e) => set('amountReceived', e.target.value)} />
+      {payForward && <div style={{ color: '#b45309', fontWeight: 700, marginBottom: 8 }}>The recipient pays the balance of ${balanceOnCollection.toFixed(2)} on collection.</div>}
       <div style={{ display: 'flex', gap: 6 }}>
         <input style={{ ...s.input, flex: 1 }} placeholder="Bus operator" value={form.busOperator} onChange={(e) => set('busOperator', e.target.value)} />
         <input style={{ ...s.input, flex: 1 }} placeholder="Bus plate" value={form.busPlate} onChange={(e) => set('busPlate', e.target.value)} />

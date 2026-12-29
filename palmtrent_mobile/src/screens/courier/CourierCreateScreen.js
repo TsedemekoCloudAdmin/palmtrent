@@ -17,7 +17,7 @@ const CourierCreateScreen = ({ navigation }) => {
     recipientName: '', recipientPhone: '',
     deliveryPreference: 'collection',
     deliveryAddress: '', deliveryCity: '',
-    amount: '', paymentReceived: true,
+    amount: '', paymentOption: 'full', amountReceived: '', paymentMethod: 'cash',
     busOperator: '', busPlate: '',
     altName: '', altPhone: ''
   });
@@ -40,6 +40,14 @@ const CourierCreateScreen = ({ navigation }) => {
   }, [items, form.deliveryPreference]);
 
   const set = (k, v) => setForm((p) => ({ ...p, [k]: v }));
+
+  // The sender pays at hand-in: everything, or a deposit when the recipient will
+  // pay the balance on collection (pay forward, collection only)
+  const charge = form.amount ? Number(form.amount) : Number(quote?.amount || 0);
+  const payForward = form.paymentOption === 'pay_forward' && form.deliveryPreference === 'collection';
+  const dueNow = payForward ? Math.round(charge * Number(quote?.payForwardDepositRate ?? 0.5) * 100) / 100 : charge;
+  const received = form.amountReceived === '' ? dueNow : Number(form.amountReceived);
+  const balanceOnCollection = Math.max(0, Math.round((charge - Math.min(received, charge)) * 100) / 100);
   const setItem = (i, k, v) => setItems((prev) => prev.map((it, idx) => (idx === i ? { ...it, [k]: v } : it)));
   const addItem = () => setItems((prev) => [...prev, emptyItem()]);
   const removeItem = (i) => setItems((prev) => prev.filter((_, idx) => idx !== i));
@@ -51,6 +59,11 @@ const CourierCreateScreen = ({ navigation }) => {
 
   const submit = async () => {
     if (!form.senderName.trim() || !form.senderPhone.trim()) return Alert.alert('Courier', 'Sender name and phone are required.');
+    if (!(received + 0.005 >= dueNow)) {
+      return Alert.alert('Payment', payForward
+        ? `Take a deposit of at least $${dueNow.toFixed(2)} before accepting the goods.`
+        : `Take payment of $${dueNow.toFixed(2)} before accepting the goods.`);
+    }
     if (!form.recipientName.trim() || !form.recipientPhone.trim()) return Alert.alert('Courier', 'Recipient name and phone are required.');
     if (form.deliveryPreference === 'delivery' && !form.deliveryAddress.trim()) return Alert.alert('Courier', 'A delivery address is required.');
     const cleanItems = items.filter((it) => it.description.trim());
@@ -69,7 +82,12 @@ const CourierCreateScreen = ({ navigation }) => {
         items: cleanItems.map((it) => ({ description: it.description.trim(), quantity: Number(it.quantity) || 1, weight: Number(it.weight) || 0 })),
         deliveryPreference: form.deliveryPreference,
         deliveryAddress: form.deliveryPreference === 'delivery' ? { address: form.deliveryAddress.trim(), city: form.deliveryCity.trim() } : undefined,
-        pricing: { amount: Number(form.amount) || 0, paymentStatus: form.paymentReceived ? 'paid' : 'unpaid' },
+        pricing: {
+          amount: Number(form.amount) || 0,
+          paymentOption: payForward ? 'pay_forward' : 'full',
+          amountReceived: received,
+          paymentMethod: form.paymentMethod
+        },
         bus: { operator: form.busOperator.trim(), plateNumber: form.busPlate.trim() }
       };
       const response = await apiService.createCourierShipment(payload);
@@ -112,7 +130,7 @@ const CourierCreateScreen = ({ navigation }) => {
           <Text style={styles.section}>At destination</Text>
           <View style={styles.toggleRow}>
             {['collection', 'delivery'].map((opt) => (
-              <TouchableOpacity key={opt} style={[styles.toggle, form.deliveryPreference === opt && styles.toggleActive]} onPress={() => set('deliveryPreference', opt)}>
+              <TouchableOpacity key={opt} style={[styles.toggle, form.deliveryPreference === opt && styles.toggleActive]} onPress={() => { set('deliveryPreference', opt); if (opt === 'delivery') set('paymentOption', 'full'); }}>
                 <Text style={[styles.toggleText, form.deliveryPreference === opt && styles.toggleTextActive]}>
                   {opt === 'collection' ? 'Collect at depot' : 'Deliver to address'}
                 </Text>
@@ -152,10 +170,34 @@ const CourierCreateScreen = ({ navigation }) => {
             </View>
           )}
           <Input label="Override amount (optional)" value={form.amount} onChangeText={(v) => set('amount', v)} keyboardType="numeric" placeholder={quote ? `${quote.amount}` : 'Auto from weight'} />
-          <TouchableOpacity style={styles.checkRow} onPress={() => set('paymentReceived', !form.paymentReceived)}>
-            <MaterialIcons name={form.paymentReceived ? 'check-box' : 'check-box-outline-blank'} size={22} color="#0C2D48" />
-            <Text style={styles.checkText}>Payment collected at the counter</Text>
-          </TouchableOpacity>
+          <View style={styles.toggleRow}>
+            {[
+              { key: 'full', label: 'Pay in full now' },
+              ...(form.deliveryPreference === 'collection' ? [{ key: 'pay_forward', label: 'Pay forward (deposit)' }] : [])
+            ].map((opt) => (
+              <TouchableOpacity key={opt.key} style={[styles.toggle, form.paymentOption === opt.key && styles.toggleActive]}
+                onPress={() => { set('paymentOption', opt.key); set('amountReceived', ''); }}>
+                <Text style={[styles.toggleText, form.paymentOption === opt.key && styles.toggleTextActive]}>{opt.label}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+          <View style={styles.toggleRow}>
+            {['cash', 'ecocash', 'card'].map((method) => (
+              <TouchableOpacity key={method} style={[styles.toggle, form.paymentMethod === method && styles.toggleActive]} onPress={() => set('paymentMethod', method)}>
+                <Text style={[styles.toggleText, form.paymentMethod === method && styles.toggleTextActive]}>{method === 'ecocash' ? 'EcoCash' : method === 'card' ? 'Card' : 'Cash'}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+          <Input
+            label={payForward ? `Deposit received now (minimum $${dueNow.toFixed(2)}) *` : `Amount received now ($${dueNow.toFixed(2)}) *`}
+            value={form.amountReceived}
+            onChangeText={(v) => set('amountReceived', v)}
+            keyboardType="numeric"
+            placeholder={dueNow.toFixed(2)}
+          />
+          {payForward && (
+            <Text style={styles.checkText}>The recipient pays the balance of ${balanceOnCollection.toFixed(2)} on collection.</Text>
+          )}
           <View style={styles.row}>
             <View style={{ flex: 1 }}><Input label="Bus operator" value={form.busOperator} onChangeText={(v) => set('busOperator', v)} /></View>
             <View style={{ width: 10 }} />

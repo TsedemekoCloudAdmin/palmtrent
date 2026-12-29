@@ -60,7 +60,8 @@ const validBody = {
   sender: { name: 'Tariro', phone: '+263771111111' },
   recipient: { name: 'Rudo', phone: '+263772222222' },
   items: [{ description: 'Box of clothes', quantity: 1, weight: 5 }],
-  deliveryPreference: 'collection'
+  deliveryPreference: 'collection',
+  pricing: { paymentOption: 'full', amountReceived: 100, paymentMethod: 'cash' }
 };
 
 beforeEach(() => {

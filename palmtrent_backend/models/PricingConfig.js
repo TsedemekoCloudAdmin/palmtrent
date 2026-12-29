@@ -148,7 +148,9 @@ const pricingConfigSchema = new mongoose.Schema({
     ratePerKg: { type: Number, default: 0.5, min: 0 },
     deliverySurcharge: { type: Number, default: 3, min: 0 },
     lastMileShare: { type: Number, default: 0.4, min: 0 },
-    lastMileMinimum: { type: Number, default: 5, min: 0 }
+    lastMileMinimum: { type: Number, default: 5, min: 0 },
+    // Share of the fee paid at hand-in when the recipient pays the rest on collection
+    payForwardDepositRate: { type: Number, default: 0.5, min: 0, max: 1 }
   },
 
   // Return load discount (when driver has return load guaranteed)
