@@ -57,6 +57,12 @@ const SubscriptionOnboardingScreen = ({ navigation }) => {
     loadSubscriptionOptions();
   }, [loadSubscriptionOptions]);
 
+  // Amount due now: the period fee plus a joining fee that has not been paid yet.
+  const getAmountDue = (selected, plan) => {
+    const joiningFee = selected?.joiningFee?.status === 'pending' ? Number(selected.joiningFee.amount || 0) : 0;
+    return Number(selected?.amount ?? plan?.price ?? 0) + joiningFee;
+  };
+
   const selectPlan = async (plan) => {
     const planId = plan.id || plan._id || plan.code;
     setSelectingPlanId(planId);
@@ -64,7 +70,7 @@ const SubscriptionOnboardingScreen = ({ navigation }) => {
       const response = await apiService.createMySubscription(plan);
       if (response.success) {
         const selectedSubscription = response.data;
-        const amount = Number(selectedSubscription?.amount || plan?.price || 0);
+        const amount = getAmountDue(selectedSubscription, plan);
         const paymentStatus = selectedSubscription?.payment?.status;
         setSubscription(selectedSubscription);
         await AsyncStorage.removeItem(POST_REGISTRATION_SUBSCRIPTION_KEY);
@@ -93,9 +99,11 @@ const SubscriptionOnboardingScreen = ({ navigation }) => {
 
   const formatPrice = (plan) => {
     const price = Number(plan?.price || 0);
+    const joiningFee = Number(plan?.joiningFee || 0);
     const currency = plan?.currency || 'USD';
-    if (price <= 0) return 'Included';
-    return `${currency} ${price.toLocaleString()} / ${plan.billingCycle || 'month'}`;
+    const joining = joiningFee > 0 ? ` + ${currency} ${joiningFee.toLocaleString()} joining fee` : '';
+    if (price <= 0) return joiningFee > 0 ? `No monthly fee${joining}` : 'Included';
+    return `${currency} ${price.toLocaleString()} / ${plan.billingCycle || 'month'}${joining}`;
   };
 
   const isSelected = (plan) => {
@@ -120,7 +128,7 @@ const SubscriptionOnboardingScreen = ({ navigation }) => {
         paymentContext: 'subscription',
         subscriptionId: subscription._id || subscription.id,
         subscriptionName: subscription.plan?.name || requiredPlan.label,
-        amount: Number(subscription.amount || subscription.plan?.price || 0),
+        amount: getAmountDue(subscription, subscription.plan),
         paymentMethod: 'clicknpay',
         paymentReference: subscription.payment?.reference
       });

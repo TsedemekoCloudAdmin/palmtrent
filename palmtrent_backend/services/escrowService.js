@@ -132,9 +132,70 @@ class EscrowService {
     }
 
     escrow.transporter = transporterId;
+    await this.applySubscriptionCommissionDiscount(escrow, transporterId);
     await escrow.save();
 
     return escrow;
+  }
+
+  /**
+   * Waive part of the transporter commission when the assigned transporter is on
+   * a plan with a reduced rate. Any discount from an earlier assignment is undone
+   * first so a reassigned job never keeps another transporter's rate.
+   */
+  async applySubscriptionCommissionDiscount(escrow, transporterId) {
+    const previous = escrow.metadata?.commissionDiscount;
+    if (previous && String(previous.transporter) === String(transporterId)) return;
+
+    const booking = await Booking.findById(escrow.booking).select('pricing bookingReference');
+    const rate = await monetizationService.getSubscriptionCommissionDiscount(transporterId);
+    const amount = monetizationService.commissionDiscountAmount(booking, rate);
+    const previousAmount = Number(previous?.amount || 0);
+    const delta = amount - previousAmount;
+
+    if (delta !== 0) {
+      escrow.transporterPayout = Number(escrow.transporterPayout || 0) + delta;
+      escrow.platformFee = Math.max(0, Number(escrow.platformFee || 0) - delta);
+    }
+
+    if (previousAmount > 0) {
+      await monetizationService.recordLedgerEntry({
+        sourceType: 'booking',
+        sourceId: escrow.booking,
+        user: previous.transporter,
+        direction: 'credit',
+        category: 'adjustment',
+        amount: previousAmount,
+        currency: escrow.currency || 'USD',
+        status: 'posted',
+        metadata: { reason: 'subscription_commission_discount_reversed', escrowReference: escrow.escrowReference }
+      });
+    }
+
+    if (amount > 0) {
+      await monetizationService.recordLedgerEntry({
+        sourceType: 'booking',
+        sourceId: escrow.booking,
+        user: transporterId,
+        direction: 'debit',
+        category: 'adjustment',
+        amount,
+        currency: escrow.currency || 'USD',
+        status: 'posted',
+        metadata: {
+          reason: 'subscription_commission_discount',
+          rate,
+          bookingReference: booking?.bookingReference,
+          escrowReference: escrow.escrowReference
+        }
+      });
+    }
+
+    escrow.metadata = {
+      ...(escrow.metadata || {}),
+      commissionDiscount: amount > 0 ? { transporter: transporterId, rate, amount } : undefined
+    };
+    escrow.markModified('metadata');
   }
 
   /**

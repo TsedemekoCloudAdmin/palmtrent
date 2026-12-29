@@ -25,6 +25,7 @@ function serializePlan(plan) {
     description: plan.description,
     billingCycle: plan.billingCycle,
     price: plan.price,
+    joiningFee: plan.joiningFee || 0,
     currency: plan.currency,
     trialDays: 0,
     features: plan.features || [],
@@ -32,6 +33,14 @@ function serializePlan(plan) {
     active: plan.active,
     sortOrder: plan.sortOrder
   };
+}
+
+// Total due on the next subscription payment, including an unpaid joining fee.
+function getSubscriptionAmountDue(subscription) {
+  const joiningFee = subscription.joiningFee?.status === 'pending'
+    ? Number(subscription.joiningFee.amount || 0)
+    : 0;
+  return Number(subscription.amount || 0) + joiningFee;
 }
 
 function isPlanCompatibleWithUser(planAudience, userType) {
@@ -115,6 +124,14 @@ async function createMySubscription(req, res) {
       });
     }
 
+    // The joining fee is charged once per user, whichever plan they move to later
+    const joiningFeePaid = await Subscription.exists({
+      user: req.user._id,
+      'joiningFee.status': { $in: ['paid', 'waived'] }
+    });
+    const joiningFee = joiningFeePaid ? 0 : Number(plan.joiningFee || 0);
+    const amountDue = Number(plan.price || 0) + joiningFee;
+
     const now = new Date();
     const periodEnd = getPeriodEnd(now, plan.billingCycle);
     const subscriptionData = {
@@ -131,7 +148,7 @@ async function createMySubscription(req, res) {
       nextBillingAt: periodEnd,
       trialEndsAt: undefined,
       payment: {
-        status: plan.price > 0 ? 'pending' : 'not_required'
+        status: amountDue > 0 ? 'pending' : 'not_required'
       },
       seats: {
         included: plan.limits?.corporateSeats || 1,
@@ -141,6 +158,13 @@ async function createMySubscription(req, res) {
         source: 'public_landing'
       }
     };
+
+    if (!joiningFeePaid) {
+      subscriptionData.joiningFee = {
+        amount: joiningFee,
+        status: joiningFee > 0 ? 'pending' : 'not_required'
+      };
+    }
 
     const subscription = await Subscription.findOneAndUpdate(
       {
@@ -153,7 +177,7 @@ async function createMySubscription(req, res) {
 
     res.status(201).json({
       success: true,
-      message: plan.price > 0
+      message: amountDue > 0
         ? 'Subscription selected. Payment is pending confirmation.'
         : 'Subscription activated.',
       data: subscription
@@ -182,7 +206,8 @@ async function createSubscriptionPayment(req, res) {
       return res.status(404).json({ success: false, message: 'Subscription not found' });
     }
 
-    if (subscription.amount <= 0 || subscription.payment?.status === 'not_required') {
+    const amountDue = getSubscriptionAmountDue(subscription);
+    if (amountDue <= 0 || subscription.payment?.status === 'not_required') {
       subscription.payment = {
         ...(subscription.payment || {}),
         status: 'not_required'
@@ -223,7 +248,7 @@ async function createSubscriptionPayment(req, res) {
     const payment = existingPayment || await Payment.create({
       subscription: subscription._id,
       paymentReference: `PAY-${timestamp}-${random}`,
-      amount: subscription.amount,
+      amount: amountDue,
       currency: subscription.currency || 'USD',
       paymentMethod,
       gateway: paymentService.getGatewayForMethod(paymentMethod),
@@ -236,7 +261,9 @@ async function createSubscriptionPayment(req, res) {
       metadata: {
         type: 'subscription',
         planCode: subscription.plan?.code,
-        planName: subscription.plan?.name
+        planName: subscription.plan?.name,
+        subscriptionFee: Number(subscription.amount || 0),
+        joiningFee: amountDue - Number(subscription.amount || 0)
       }
     });
 
@@ -298,5 +325,6 @@ module.exports = {
   createMySubscription,
   createSubscriptionPayment,
   getMySubscription,
+  getSubscriptionAmountDue,
   isPlanCompatibleWithUser
 };

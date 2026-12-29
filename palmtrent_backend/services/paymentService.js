@@ -5,6 +5,7 @@ const Subscription = require('../models/Subscription');
 const Emergency = require('../models/Emergency');
 const Payout = require('../models/Payout');
 const escrowService = require('./escrowService');
+const monetizationService = require('./monetizationService');
 const {
   assertPaymentTransition,
   isTerminalPaymentStatus,
@@ -272,7 +273,38 @@ class PaymentService {
       reference: payment.paymentReference
     };
     subscription.status = 'active';
+
+    const joiningFee = subscription.joiningFee?.status === 'pending'
+      ? Number(subscription.joiningFee.amount || 0)
+      : 0;
+    if (subscription.joiningFee?.status === 'pending') {
+      subscription.joiningFee.status = 'paid';
+      subscription.joiningFee.paidAt = payment.confirmedAt || new Date();
+    }
     await subscription.save();
+
+    // Split the payment between the one-time joining fee and the period fee
+    const currency = payment.currency || subscription.currency || 'USD';
+    const metadata = { paymentReference: payment.paymentReference, plan: subscription.plan };
+    const subscriptionFee = Math.max(0, Number(payment.amount || 0) - joiningFee);
+    if (joiningFee > 0) {
+      await monetizationService.recordLedgerEntryOnce(
+        { sourceType: 'subscription', sourceId: subscription._id, category: 'joining_fee', status: 'posted' },
+        {
+          sourceType: 'subscription', sourceId: subscription._id, user: subscription.user,
+          direction: 'credit', category: 'joining_fee', amount: joiningFee, currency, status: 'posted', metadata
+        }
+      );
+    }
+    if (subscriptionFee > 0) {
+      await monetizationService.recordLedgerEntryOnce(
+        { sourceType: 'subscription', sourceId: subscription._id, category: 'subscription_fee', 'metadata.paymentReference': payment.paymentReference },
+        {
+          sourceType: 'subscription', sourceId: subscription._id, user: subscription.user,
+          direction: 'credit', category: 'subscription_fee', amount: subscriptionFee, currency, status: 'posted', metadata
+        }
+      );
+    }
   }
 
   async finalizeConfirmedEmergencyPayment(payment) {

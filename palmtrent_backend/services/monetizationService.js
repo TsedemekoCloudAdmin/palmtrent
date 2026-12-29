@@ -84,25 +84,43 @@ const DEFAULT_RULES = [
   }
 ];
 
+// Transporter tiers follow the business summary: the 15% base commission is
+// reduced to 12% (Basic) and 10% (Premium) through shipmentCommissionDiscount.
 const DEFAULT_PLANS = [
   {
-    code: 'transporter_starter',
-    name: 'Transporter Starter',
+    code: 'transporter_pay_per_job',
+    name: 'Transporter Pay-Per-Job',
     audience: 'transporter',
-    price: 15,
+    price: 0,
+    joiningFee: 20,
     billingCycle: 'monthly',
-    features: ['Accept shipment jobs', 'Manage one vehicle', 'Basic earnings dashboard'],
+    sortOrder: 10,
+    features: ['Accept shipment jobs', 'No monthly subscription', '15% commission per completed job'],
     limits: { vehicles: 1, drivers: 1, monthlyBookings: 20, fleetAssets: 0, corporateSeats: 0, apiAccess: false, priorityMatching: false }
   },
   {
-    code: 'transporter_growth',
-    name: 'Transporter Growth',
+    code: 'transporter_starter',
+    name: 'Transporter Basic',
     audience: 'transporter',
-    price: 49,
+    price: 10,
+    joiningFee: 50,
     billingCycle: 'monthly',
-    features: ['Manage fleet', 'Priority matching', 'Lower commission'],
-    limits: { vehicles: 10, drivers: 10, monthlyBookings: 150, fleetAssets: 0, corporateSeats: 0, apiAccess: false, priorityMatching: true },
+    sortOrder: 20,
+    features: ['12% commission per job', 'Priority in search results', 'Basic earnings dashboard'],
+    limits: { vehicles: 3, drivers: 3, monthlyBookings: 60, fleetAssets: 0, corporateSeats: 0, apiAccess: false, priorityMatching: true },
     commissionAdjustments: { shipmentCommissionDiscount: 0.03 }
+  },
+  {
+    code: 'transporter_growth',
+    name: 'Transporter Premium',
+    audience: 'transporter',
+    price: 25,
+    joiningFee: 50,
+    billingCycle: 'monthly',
+    sortOrder: 30,
+    features: ['10% commission per job', 'Featured listings', 'Advanced analytics', 'Dedicated support', 'First access to corporate contracts'],
+    limits: { vehicles: 10, drivers: 10, monthlyBookings: 150, fleetAssets: 0, corporateSeats: 0, apiAccess: false, priorityMatching: true },
+    commissionAdjustments: { shipmentCommissionDiscount: 0.05 }
   },
   {
     code: 'fleet_owner',
@@ -236,6 +254,27 @@ async function recordLedgerEntry(entry) {
   return PlatformLedger.create(entry);
 }
 
+const PAID_SUBSCRIPTION_STATUSES = ['paid', 'not_required', 'waived'];
+
+// Commission discount a transporter earns from an active, paid-up plan.
+async function getSubscriptionCommissionDiscount(userId) {
+  if (!userId) return 0;
+  const subscription = await Subscription.findOne({
+    user: userId,
+    status: 'active',
+    'payment.status': { $in: PAID_SUBSCRIPTION_STATUSES }
+  }).populate('plan');
+  return Math.max(0, Number(subscription?.plan?.commissionAdjustments?.shipmentCommissionDiscount || 0));
+}
+
+// Amount of a booking's transporter commission waived at the given discount rate.
+function commissionDiscountAmount(booking, rate) {
+  const gross = Number(booking?.pricing?.breakdown?.transporterGrossEarnings || 0);
+  const commission = Number(booking?.pricing?.breakdown?.transporterCommission || 0);
+  if (!(rate > 0) || !(gross > 0)) return 0;
+  return Math.min(commission, Math.round(gross * rate * 100) / 100);
+}
+
 async function recordLedgerEntryOnce(match, entry) {
   const existing = await PlatformLedger.findOne(match);
   if (existing) return existing;
@@ -284,6 +323,8 @@ module.exports = {
   calculateRentalSettlement,
   recordLedgerEntry,
   recordLedgerEntryOnce,
+  getSubscriptionCommissionDiscount,
+  commissionDiscountAmount,
   createPayout,
   createPayoutOnce,
   listMonetizationSummary

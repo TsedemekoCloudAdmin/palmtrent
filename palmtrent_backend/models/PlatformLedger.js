@@ -31,7 +31,7 @@ const platformLedgerSchema = new mongoose.Schema({
   },
   category: {
     type: String,
-    enum: ['platform_fee', 'commission', 'subscription_fee', 'payout', 'refund', 'adjustment'],
+    enum: ['platform_fee', 'commission', 'subscription_fee', 'joining_fee', 'payout', 'refund', 'adjustment'],
     required: true
   },
   amount: {

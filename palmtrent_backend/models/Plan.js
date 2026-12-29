@@ -30,6 +30,12 @@ const planSchema = new mongoose.Schema({
     default: 0,
     min: 0
   },
+  // One-time fee charged with a user's first subscription payment
+  joiningFee: {
+    type: Number,
+    default: 0,
+    min: 0
+  },
   currency: {
     type: String,
     default: 'USD'

@@ -1,5 +1,6 @@
 const { randomUUID } = require('crypto');
 const pricingService = require('../services/pricingService');
+const monetizationService = require('../services/monetizationService');
 const distanceService = require('../services/distanceService');
 const PricingConfig = require('../models/PricingConfig');
 const Booking = require('../models/Booking');
@@ -123,6 +124,13 @@ const commissionAmountFor = (booking) => Number(
   0
 );
 
+// Commission a specific transporter owes, after their plan's commission discount.
+const commissionDueFor = async (booking, transporterId) => {
+  const rate = await monetizationService.getSubscriptionCommissionDiscount(transporterId);
+  const discount = monetizationService.commissionDiscountAmount(booking, rate);
+  return Math.max(0, Math.round((commissionAmountFor(booking) - discount) * 100) / 100);
+};
+
 // Business documents (Purchase Order, Delivery Note, Goods Received Voucher, etc.)
 // attached to a booking for compliance and audit purposes.
 const BUSINESS_DOCUMENT_TYPES = ['purchase_order', 'delivery_note', 'grv', 'invoice', 'other'];
@@ -161,7 +169,7 @@ exports.payBookingCommission = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Commission has already been paid for this booking.' });
     }
 
-    const amount = commissionAmountFor(booking);
+    const amount = await commissionDueFor(booking, req.user._id || req.user.id);
     if (!(amount > 0)) {
       return res.status(400).json({ success: false, message: 'Commission amount could not be determined for this booking.' });
     }
@@ -212,7 +220,7 @@ exports.getBookingCommission = async (req, res) => {
       success: true,
       data: {
         required,
-        amount: booking.commission?.amount || commissionAmountFor(booking),
+        amount: booking.commission?.amount || await commissionDueFor(booking, req.user._id || req.user.id),
         status: booking.commission?.status || (required ? 'pending' : 'not_required'),
         paymentReference: booking.commission?.paymentReference || null
       }

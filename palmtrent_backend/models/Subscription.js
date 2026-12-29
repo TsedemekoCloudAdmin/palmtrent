@@ -46,6 +46,15 @@ const subscriptionSchema = new mongoose.Schema({
   cancelledAt: Date,
   suspendedAt: Date,
   nextBillingAt: Date,
+  joiningFee: {
+    amount: { type: Number, default: 0 },
+    status: {
+      type: String,
+      enum: ['not_required', 'pending', 'paid', 'waived'],
+      default: 'not_required'
+    },
+    paidAt: Date
+  },
   payment: {
     lastPayment: {
       type: mongoose.Schema.Types.ObjectId,

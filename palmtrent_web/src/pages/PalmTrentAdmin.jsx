@@ -2843,6 +2843,7 @@ const MonetizationView = () => {
     audience: 'transporter',
     description: '',
     price: 25,
+    joiningFee: 0,
     currency: 'USD',
     billingCycle: 'monthly',
     trialDays: 0,
@@ -2926,6 +2927,7 @@ const MonetizationView = () => {
       audience: 'transporter',
       description: '',
       price: 25,
+      joiningFee: 0,
       currency: 'USD',
       billingCycle: 'monthly',
       trialDays: 0,
@@ -2958,6 +2960,7 @@ const MonetizationView = () => {
       audience: plan.audience || 'transporter',
       description: plan.description || '',
       price: plan.price ?? 0,
+      joiningFee: plan.joiningFee ?? 0,
       currency: plan.currency || 'USD',
       billingCycle: plan.billingCycle || 'monthly',
       trialDays: plan.trialDays ?? 0,
@@ -3095,6 +3098,7 @@ const MonetizationView = () => {
       const payload = {
         ...planForm,
         price: Number(planForm.price),
+        joiningFee: Number(planForm.joiningFee || 0),
         trialDays: Number(planForm.trialDays),
         sortOrder: Number(planForm.sortOrder || 100),
         currency: String(planForm.currency || 'USD').toUpperCase(),
@@ -3581,6 +3585,10 @@ const MonetizationView = () => {
                 <label>
                   Price
                   <input type="number" min="0" value={planForm.price} onChange={e => updatePlanField('price', e.target.value)} placeholder="25" />
+                </label>
+                <label>
+                  Joining Fee (one-time)
+                  <input type="number" min="0" value={planForm.joiningFee} onChange={e => updatePlanField('joiningFee', e.target.value)} placeholder="0" />
                 </label>
                 <label>
                   Currency
