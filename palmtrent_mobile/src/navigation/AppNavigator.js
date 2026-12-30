@@ -28,6 +28,7 @@ import MyClaimsScreen from '../screens/claims/MyClaimsScreen';
 import ClaimDetailScreen from '../screens/claims/ClaimDetailScreen';
 import FileInsuranceClaimScreen from '../screens/claims/FileInsuranceClaimScreen';
 import BusinessDocumentsScreen from '../screens/shipper/BusinessDocumentsScreen';
+import CrossBorderDocumentsScreen from '../screens/shipper/CrossBorderDocumentsScreen';
 import BookingTemplatesScreen from '../screens/shipper/BookingTemplatesScreen';
 import TrackingScreen from '../screens/TrackingScreen';
 import JobDetailsScreen from '../screens/JobDetailsScreen';
@@ -158,6 +159,7 @@ const AppNavigator = () => {
       <Stack.Screen name="ClaimDetail" component={ClaimDetailScreen} />
       <Stack.Screen name="FileInsuranceClaim" component={FileInsuranceClaimScreen} />
       <Stack.Screen name="BusinessDocuments" component={BusinessDocumentsScreen} />
+      <Stack.Screen name="CrossBorderDocuments" component={CrossBorderDocumentsScreen} />
       <Stack.Screen name="BookingTemplates" component={BookingTemplatesScreen} />
       <Stack.Screen name="CorporateAccountSetup" component={CorporateAccountSetup} />
 

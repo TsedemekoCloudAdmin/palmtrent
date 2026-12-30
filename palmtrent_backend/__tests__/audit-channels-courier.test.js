@@ -3,7 +3,7 @@ jest.mock('../models/Booking', () => ({ create: jest.fn(), findOne: jest.fn(), f
 jest.mock('../models/Escrow', () => ({ create: jest.fn() }));
 jest.mock('../models/Payment', () => ({ create: jest.fn() }));
 jest.mock('../models/PricingConfig', () => ({ findOne: jest.fn() }));
-jest.mock('../models/Depot', () => ({}));
+jest.mock('../models/Depot', () => ({ findById: jest.fn(id => Promise.resolve({ _id: id, name: 'Depot', city: 'Harare' })) }));
 jest.mock('../models/User', () => ({ findOne: jest.fn() }));
 jest.mock('../services/notificationService', () => ({
   notify: jest.fn().mockResolvedValue(undefined),
@@ -20,7 +20,9 @@ const { sendSMS } = require('../utils/sendSMS');
 const courierService = require('../services/courierService');
 const courierController = require('../controllers/courierController');
 
-const clerk = { id: 'clerk-1', _id: 'clerk-1', userType: 'clerk' };
+const ORIGIN_DEPOT = '64b000000000000000000001';
+const DEST_DEPOT = '64b000000000000000000002';
+const clerk = { id: 'clerk-1', _id: 'clerk-1', userType: 'clerk', depot: ORIGIN_DEPOT };
 
 function response() {
   return { status: jest.fn().mockReturnThis(), json: jest.fn(), headersSent: false };
@@ -72,6 +74,7 @@ describe('phone numbers', () => {
     await courierController.createShipment({
       user: clerk,
       body: {
+        destinationDepot: DEST_DEPOT,
         sender: { name: 'Sam', phone: '0771111111' },
         recipient: { name: 'Rita', phone: '0772222222' },
         deliveryPreference: 'collection',
@@ -91,6 +94,7 @@ describe('parcel validation', () => {
     await courierController.createShipment({
       user: clerk,
       body: {
+        destinationDepot: DEST_DEPOT,
         sender: { name: 'Sam', phone: '+263771111111' },
         recipient: { name: 'Rita', phone: '+263772222222' },
         deliveryPreference: 'collection',
@@ -201,11 +205,12 @@ describe('shipment lookups and printing', () => {
   test('the depot filter survives a search', async () => {
     const chain = { sort: jest.fn().mockReturnThis(), limit: jest.fn().mockReturnThis(), populate: jest.fn().mockResolvedValue([]) };
     CourierShipment.find.mockReturnValue(chain);
-    await courierController.listShipments({ user: clerk, query: { depot: 'depot-1', search: '0771' } }, response());
+    const admin = { id: 'admin-1', userType: 'admin', platformRole: 'admin' };
+    await courierController.listShipments({ user: admin, query: { depot: DEST_DEPOT, search: '0771' } }, response());
 
     const query = CourierShipment.find.mock.calls[0][0];
     expect(query.$and).toHaveLength(2);
-    expect(query.$and[0].$or).toEqual([{ originDepot: 'depot-1' }, { destinationDepot: 'depot-1' }]);
+    expect(query.$and[0].$or).toEqual([{ originDepot: DEST_DEPOT }, { destinationDepot: DEST_DEPOT }]);
   });
 
   test('labels are only sent to raw-print ports on IP addresses', async () => {

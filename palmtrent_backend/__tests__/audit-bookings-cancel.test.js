@@ -16,7 +16,7 @@ jest.mock('../services/escrowService', () => ({
 jest.mock('../services/notificationService', () => ({ notify: jest.fn() }));
 jest.mock('../services/matchingService', () => ({ findAndNotifyTransporters: jest.fn() }));
 jest.mock('../services/auditService', () => ({ recordAudit: jest.fn() }));
-jest.mock('../services/pricingService', () => ({}));
+jest.mock('../services/pricingService', () => ({ getActivePricingConfig: jest.fn() }));
 jest.mock('../services/distanceService', () => ({}));
 jest.mock('../controllers/whatsappController', () => ({}));
 jest.mock('../services/flowControlService', () => ({
@@ -88,8 +88,18 @@ test('cancelling after assignment keeps the late cancellation fee', async () => 
   await cancelBooking({ params: { id: 'booking-1' }, body: {}, user: shipper }, res);
 
   expect(res.status).toHaveBeenCalledWith(200);
-  expect(escrowService.cancelAfterMatch).toHaveBeenCalledWith('booking-1', 20);
+  expect(escrowService.cancelAfterMatch).toHaveBeenCalledWith('booking-1', 20, 0.5);
   expect(escrowService.processRefund).not.toHaveBeenCalled();
+});
+
+test('the late cancellation fee and transporter share come from admin settings', async () => {
+  require('../services/pricingService').getActivePricingConfig
+    .mockResolvedValueOnce({ cancellation: { lateFeeRate: 0.3, transporterShare: 0.25 } });
+  Booking.findById.mockResolvedValue(bookingAt('transporter_assigned', { transporter: 'transporter-1' }));
+
+  await cancelBooking({ params: { id: 'booking-1' }, body: {}, user: shipper }, response());
+
+  expect(escrowService.cancelAfterMatch).toHaveBeenCalledWith('booking-1', 30, 0.25);
 });
 
 test('corporate-billed bookings release their reserved credit', async () => {

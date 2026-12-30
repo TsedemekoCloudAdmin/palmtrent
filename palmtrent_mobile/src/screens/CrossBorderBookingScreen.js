@@ -52,6 +52,8 @@ const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, 
   // { [documentKey]: { confirmed, file } } - file is a picked image, uploaded
   // to the booking once it has been created (BookingReviewScreen)
   const [documents, setDocuments] = useState({});
+  // Admin setting: pickup waits until every required document is uploaded
+  const [uploadsBlockPickup, setUploadsBlockPickup] = useState(false);
   const [declaration, setDeclaration] = useState({
     hsCode: bookingData?.crossBorderDetails?.cargoDeclaration?.hsCode || '',
     description: bookingData?.crossBorderDetails?.cargoDeclaration?.description || bookingData?.cargoType || '',
@@ -88,6 +90,7 @@ const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, 
 
       if (response.success) {
         setCountries(response.data);
+        setUploadsBlockPickup(response.documentsRequiredBeforePickup === true);
       }
     } catch (err) {
       console.error('Error fetching destinations:', err);
@@ -228,6 +231,23 @@ const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, 
       return;
     }
 
+    // Ticked but not attached: allowed, but the trip cannot start until uploaded
+    const notAttached = requiredDocs.filter(doc => !documents[documentKey(doc)]?.file);
+    if (uploadsBlockPickup && notAttached.length > 0) {
+      Alert.alert(
+        'Uploads needed before pickup',
+        `The driver cannot collect this load until these are uploaded: ${notAttached.map(doc => doc.name).join(', ')}. You can attach them now, or upload them later from the booking.`,
+        [
+          { text: 'Attach now', style: 'cancel' },
+          { text: 'Upload later', onPress: continueToReview }
+        ]
+      );
+      return;
+    }
+    continueToReview();
+  };
+
+  const continueToReview = () => {
     const documentChecklist = {};
     Object.entries(documents).forEach(([key, value]) => {
       documentChecklist[key] = Boolean(value?.confirmed);
@@ -401,7 +421,9 @@ const CrossBorderBookingScreen = ({ navigation, route, onNavigate, bookingData, 
                       );
                     })}
                     <Text style={styles.hintText}>
-                      Tick documents you will hand to the driver, or attach a photo or PDF to upload it with the booking.
+                      {uploadsBlockPickup
+                        ? 'Attach a photo or PDF of each document. Pickup cannot start until every required document is uploaded.'
+                        : 'Tick documents you will hand to the driver, or attach a photo or PDF to upload it with the booking.'}
                     </Text>
                   </View>
                 </View>

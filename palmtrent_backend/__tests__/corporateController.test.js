@@ -5,6 +5,12 @@ jest.mock('../models/User', () => ({
 }));
 
 jest.mock('../models/Booking', () => ({}));
+// Seat limits are covered in adminControlledRules.test.js
+jest.mock('../services/corporateSeatService', () => ({
+  assertSeatAvailable: jest.fn().mockResolvedValue(null),
+  syncSeatsUsed: jest.fn().mockResolvedValue(null),
+  getSeatUsage: jest.fn().mockResolvedValue({ used: 1, limit: 5, available: 4, plan: null })
+}));
 jest.mock('../models/CorporateReportSchedule', () => ({}));
 jest.mock('../models/Invoice', () => ({}));
 

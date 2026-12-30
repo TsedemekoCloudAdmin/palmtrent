@@ -81,7 +81,10 @@ const pricingConfigSchema = new mongoose.Schema({
     baseSurcharge: { type: Number, default: 50 },   // USD
     documentationFee: { type: Number, default: 30 }, // USD
     insurancePremium: { type: Number, default: 50 }, // Additional insurance
-    platformFeeIncrease: { type: Number, default: 0.02 } // +2% platform fee
+    platformFeeIncrease: { type: Number, default: 0.02 }, // +2% platform fee
+    // When on, pickup is blocked until every required document is uploaded and
+    // none is rejected. When off, shippers may hand paper copies to the driver.
+    requireDocumentsBeforePickup: { type: Boolean, default: false }
   },
   
   // Volume discounts for multiple vehicles
@@ -130,6 +133,21 @@ const pricingConfigSchema = new mongoose.Schema({
   // the commission before they are blocked from new jobs
   cashCommission: {
     graceHours: { type: Number, default: 48, min: 0 }
+  },
+
+  // Cancelling after a transporter is assigned: the shipper is charged
+  // lateFeeRate of the escrowed fare and refunded the rest; transporterShare of
+  // that fee goes to the assigned transporter, the remainder to Palmtrent.
+  // Cancelling before assignment, or by an admin, is always a full refund.
+  cancellation: {
+    lateFeeRate: { type: Number, default: 0.2, min: 0, max: 1 },
+    transporterShare: { type: Number, default: 0.5, min: 0, max: 1 }
+  },
+
+  // Corporate team seats: the plan's seats apply while the account has an
+  // active corporate subscription; otherwise this many (the owner counts as one)
+  corporate: {
+    seatsWithoutPlan: { type: Number, default: 1, min: 1 }
   },
 
   // Job offers (how it works §3.1 Step 3): each batch of transporters has

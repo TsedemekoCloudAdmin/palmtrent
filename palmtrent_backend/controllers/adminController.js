@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const Booking = require('../models/Booking');
 const Vehicle = require('../models/Vehicle');
@@ -372,6 +373,23 @@ exports.getUsers = async (req, res) => {
   }
 };
 
+const isClerkRole = (userType, platformRole) => (
+  platformRole === 'clerk' || (userType === 'clerk' && !['main_admin', 'admin'].includes(platformRole))
+);
+
+// The depot a clerk works at. Other users never have one.
+async function resolveStaffDepot(depot, userType, platformRole) {
+  if (!isClerkRole(userType, platformRole)) return { depot: undefined };
+  if (depot === null || depot === undefined || depot === '') return { depot: undefined };
+  const id = String(depot._id || depot);
+  if (!mongoose.Types.ObjectId.isValid(id)) return { error: 'Choose a valid depot' };
+  const Depot = require('../models/Depot');
+  const found = await Depot.findById(id).select('_id isActive');
+  if (!found) return { error: 'That depot does not exist' };
+  if (found.isActive === false) return { error: 'That depot is closed. Choose an active depot.' };
+  return { depot: found._id };
+}
+
 // @desc    Create a platform or customer user from the admin portal
 // @route   POST /api/v1/admin/users
 // @access  Private/Admin
@@ -386,7 +404,8 @@ exports.createUser = async (req, res) => {
       roles,
       platformRole,
       status = 'active',
-      governmentId
+      governmentId,
+      depot
     } = req.body;
 
     if (!fullName || !email || !phone || !password) {
@@ -406,7 +425,11 @@ exports.createUser = async (req, res) => {
     if (safePlatformRole === 'main_admin' && !(await canManageMainAdmin(req.user))) {
       return res.status(403).json({ success: false, message: 'Only a main administrator can create another main administrator' });
     }
+    const depotResult = await resolveStaffDepot(depot, safeUserType, safePlatformRole);
+    if (depotResult.error) return res.status(400).json({ success: false, message: depotResult.error });
+
     const user = await User.create({
+      depot: depotResult.depot,
       fullName,
       email,
       phone,
@@ -501,7 +524,7 @@ exports.getUserById = async (req, res) => {
 // @access  Private/Admin
 exports.updateUser = async (req, res) => {
   try {
-    const { fullName, email, phone, userType, roles, platformRole, status, verification, governmentId } = req.body;
+    const { fullName, email, phone, userType, roles, platformRole, status, verification, governmentId, depot } = req.body;
 
     const user = await User.findById(req.params.id);
 
@@ -556,6 +579,12 @@ exports.updateUser = async (req, res) => {
       user.isActive = status === 'active';
     }
     if (governmentId !== undefined) user.governmentId = String(governmentId || '').trim();
+    // A clerk's depot; it is cleared when the person is no longer a clerk
+    if (depot !== undefined || !isClerkRole(user.userType, user.platformRole)) {
+      const depotResult = await resolveStaffDepot(depot === undefined ? user.depot : depot, user.userType, user.platformRole);
+      if (depotResult.error) return res.status(400).json({ success: false, message: depotResult.error });
+      user.depot = depotResult.depot;
+    }
     // Only the personal details may be edited here. Verification status,
     // documents and approval go through PUT /users/:id/verify, which enforces the
     // document checks and records the decision.

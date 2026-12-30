@@ -691,10 +691,13 @@ const TeamTab = () => {
     permissions: TEAM_ROLE_DEFAULT_PERMISSIONS.manager
   });
   const [teamMessage, setTeamMessage] = useState('');
+  // Seats on the account's plan: { used, limit, available, plan }
+  const [seats, setSeats] = useState(null);
 
   const loadTeam = async () => {
     try {
       const response = await corporateAPI.getUsers();
+      setSeats(response.seats || null);
       setTeamMembers((response.data || []).map(member => {
         const user = member.user || member;
         return {
@@ -823,8 +826,25 @@ const TeamTab = () => {
           <div className="team-stat"><span className="stat-value">{teamMembers.length}</span><span className="stat-label">Total Members</span></div>
           <div className="team-stat"><span className="stat-value">{teamMembers.filter(m => m.status === 'active').length}</span><span className="stat-label">Active</span></div>
           <div className="team-stat"><span className="stat-value">{teamMembers.filter(m => String(m.role).toLowerCase() === 'admin').length}</span><span className="stat-label">Admins</span></div>
+          {seats && (
+            <div className="team-stat" title={seats.plan ? `Seats on your ${seats.plan} plan, including the account owner` : 'Seats without a corporate plan, including the account owner'}>
+              <span className="stat-value">{seats.used}/{seats.limit}</span>
+              <span className="stat-label">Seats Used</span>
+            </div>
+          )}
         </div>
-        <button className="btn-primary" onClick={() => setShowAddMember(true)}><UserPlus className="icon" /> Add Member</button>
+        <button
+          className="btn-primary"
+          onClick={() => {
+            if (seats && seats.available <= 0) {
+              setTeamMessage(seats.plan
+                ? `All ${seats.limit} seats on your ${seats.plan} plan are in use. Remove a team member or contact Palmtrent to add seats.`
+                : 'All seats are in use. Subscribe to a corporate plan to add team members.');
+              return;
+            }
+            setShowAddMember(true);
+          }}
+        ><UserPlus className="icon" /> Add Member</button>
       </div>
 
       <div className="team-grid">

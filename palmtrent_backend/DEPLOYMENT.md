@@ -44,7 +44,8 @@ Upload, routing, and geocoding code paths also fail closed at runtime in product
 2. Run `npm ci`.
 3. Run `npm test -- --runInBand`.
 4. Run `node --check server.js`.
-5. Run seeds once: `node scripts/seedAll.js`. For bus parcels (courier), also run `node scripts/seedDepots.js` to create the depots.
+5. Run seeds once: `node scripts/seedAll.js`. For bus parcels (courier), also run `node scripts/seedDepots.js` to create the depots. Then assign each clerk their depot in admin Users (Edit role > Depot). A clerk without a depot cannot use the courier desk, and a clerk only handles parcels leaving from or arriving at their own depot.
+   - Admin-controlled rules in Settings > Pricing: the late-cancellation fee and the transporter's share of it (Cancellations), seats for corporate accounts without a plan (Corporate teams), and whether cross-border pickup waits for every required document to be uploaded (Cross-border).
 6. Configure daily `scripts/backup-mongo.ps1`.
 7. Configure maintenance jobs:
    - Run `npm run jobs:maintenance -- escrow` frequently enough to release eligible escrow payouts after their grace period.

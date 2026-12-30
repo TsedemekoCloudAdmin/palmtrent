@@ -31,6 +31,7 @@ const {
 const { claimBookingForTransporter } = require('../services/jobClaimService');
 const { syncCourierFromBooking } = require('../services/courierService');
 const { canOperateShipment } = require('./shipmentsController');
+const { assertCrossBorderDocumentsReady } = require('../services/crossBorderComplianceService');
 const {
   isCashCollectionBooking,
   broadcastablePaymentQuery,
@@ -1271,6 +1272,9 @@ exports.confirmPickup = async (req, res) => {
     // pre-trip safety checklist (no failed critical item) for this shipment.
     if (shipment.status === 'en_route_pickup' || shipment.status === 'assigned') {
       await assertPreTripChecklistPassed(shipment);
+      // Cross-border trips may also need their documents uploaded first (admin setting)
+      const bookingForDocuments = await Booking.findById(shipment.booking).select('crossBorder');
+      await assertCrossBorderDocumentsReady(bookingForDocuments);
     }
 
     const evidence = validateShipmentEvidence({

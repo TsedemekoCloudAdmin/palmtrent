@@ -498,8 +498,14 @@ exports.getUsers = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Corporate account not found' });
     }
 
+    const { getSeatUsage } = require('../services/corporateSeatService');
+    const seats = await getSeatUsage(corporateAccount);
     await corporateAccount.populate('settings.allowedUsers.user', 'fullName email phone userType status');
-    res.json({ success: true, data: corporateAccount.settings.allowedUsers || [] });
+    res.json({
+      success: true,
+      data: corporateAccount.settings.allowedUsers || [],
+      seats: { used: seats.used, limit: seats.limit, available: seats.available, plan: seats.plan }
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Error fetching corporate users', error: error.message });
   }
@@ -531,6 +537,17 @@ exports.inviteUser = async (req, res) => {
       if (otherAccount && String(otherAccount._id) !== String(corporateAccount._id)) {
         return res.status(409).json({ success: false, message: 'This person already belongs to another corporate account.' });
       }
+    }
+
+    // Each team member takes a seat on the account's plan (checked before any
+    // login is created for a new member)
+    const { assertSeatAvailable, syncSeatsUsed } = require('../services/corporateSeatService');
+    try {
+      await assertSeatAvailable(corporateAccount, user?._id);
+    } catch (seatError) {
+      if (seatError.code !== 'SEAT_LIMIT_REACHED') throw seatError;
+      const { subscriptionId, ...seats } = seatError.seats || {};
+      return res.status(403).json({ success: false, code: seatError.code, message: seatError.message, seats });
     }
 
     // Provision a login for a brand-new team member (no app registration needed).
@@ -585,6 +602,7 @@ exports.inviteUser = async (req, res) => {
         permissions: normalizedPermissions
       });
       await corporateAccount.save();
+      await syncSeatsUsed(corporateAccount);
     }
 
     user.corporateAccount = corporateAccount._id;
@@ -682,6 +700,7 @@ exports.removeUser = async (req, res) => {
       item.user.toString() !== userId
     );
     await corporateAccount.save();
+    await require('../services/corporateSeatService').syncSeatsUsed(corporateAccount);
     const removedUser = await User.findOneAndUpdate(
       { _id: userId, corporateAccount: corporateAccount._id },
       { $unset: { corporateAccount: 1 } },

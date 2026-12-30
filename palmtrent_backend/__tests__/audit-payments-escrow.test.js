@@ -197,6 +197,36 @@ describe('late cancellation (after a transporter was matched)', () => {
   });
 });
 
+describe('late cancellation split set by admin', () => {
+  test('the fee is shared between transporter and platform; nothing is kept for cover', async () => {
+    const initial = escrow({ status: 'held', platformFee: 10, transporterPayout: 85 });
+    const store = escrowStore(initial);
+    Escrow.findOne.mockResolvedValue(JSON.parse(JSON.stringify(initial)));
+
+    await escrowService.cancelAfterMatch('booking-1', 20, 0.25);
+
+    // 20% of 100 kept: 5 to the transporter, 15 to Palmtrent, 80 back to the shipper
+    expect(store.current.refund.amount).toBe(80);
+    expect(store.current.transporterPayout).toBe(5);
+    expect(store.current.platformFee).toBe(15);
+    expect(monetizationService.createPayoutOnce).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ amount: 5 })
+    );
+  });
+
+  test('with no transporter on the escrow the whole fee stays with the platform', async () => {
+    const initial = escrow({ status: 'held', platformFee: 10, transporterPayout: 90, transporter: null });
+    const store = escrowStore(initial);
+    Escrow.findOne.mockResolvedValue(JSON.parse(JSON.stringify(initial)));
+
+    await escrowService.cancelAfterMatch('booking-1', 20, 0.5);
+
+    expect(store.current.transporterPayout).toBe(0);
+    expect(store.current.platformFee).toBe(20);
+  });
+});
+
 describe('escrow release', () => {
   test('is refused when no transporter is assigned, instead of marking money released with no payout', async () => {
     const store = escrowStore(escrow({ status: 'pending_release', transporter: undefined }));

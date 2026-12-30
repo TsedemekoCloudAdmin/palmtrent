@@ -193,7 +193,7 @@ const handleConfirmBooking = async () => {
       if (failed.length > 0) {
         Alert.alert(
           'Some documents were not uploaded',
-          `${failed.join(', ')} could not be uploaded. Please hand them to the driver or contact support to add them.`
+          `${failed.join(', ')} could not be uploaded. Open the booking and use Cross-Border Documents to try again.`
         );
       }
     }

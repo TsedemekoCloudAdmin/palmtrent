@@ -222,6 +222,7 @@ describe('transporterController.confirmPickup', () => {
     Shipment.findById.mockResolvedValue(shipment);
     latestReport({ vehicle: 'vehicle-1', createdAt: new Date(), preTrip: { passed: true, criticalFailures: [] } });
     Booking.findOneAndUpdate.mockResolvedValue(null);
+    Booking.findById.mockReturnValue({ select: jest.fn().mockResolvedValue({ crossBorder: { enabled: false } }) });
     const res = response();
 
     await confirmPickup(request, res);

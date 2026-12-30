@@ -6,6 +6,7 @@ const Depot = require('../models/Depot');
 const Booking = require('../models/Booking');
 const User = require('../models/User');
 const notificationService = require('../services/notificationService');
+const { isPlatformAdministrator } = require('../middleware/auth');
 const { sendSMS } = require('../utils/sendSMS');
 const {
   quoteCourier,
@@ -35,10 +36,11 @@ const trackingUrlFor = (reference) => `${PUBLIC_TRACKING_BASE}/tracking/${refere
 
 const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-// Agents, the sender and users the sender shared with may see a shipment
+// Agents (clerks only at their own depot), the sender and users the sender
+// shared with may see a shipment
 const canViewShipment = (shipment, user) => {
   const uid = String(user.id || user._id);
-  return canAgentManage(user)
+  return (canAgentManage(user) && !depotAccessError(user, shipment, 'either'))
     || String(shipment.sender?.user || '') === uid
     || (shipment.sharedWith || []).some(id => String(id) === uid);
 };
@@ -163,12 +165,58 @@ function canAgentManage(user) {
   return ['clerk', 'admin'].includes(user.userType);
 }
 
+// Platform admins handle any parcel. A clerk handles only parcels that leave
+// from or arrive at the depot on their account (set in admin Users).
+function isDepotScoped(user) {
+  return canAgentManage(user) && !isPlatformAdministrator(user);
+}
+
+// An id, ObjectId or populated document as a string ('' when there is none)
+const idOf = (value) => {
+  if (!value) return '';
+  if (typeof value === 'object' && typeof value.toHexString !== 'function') return value._id ? String(value._id) : '';
+  return String(value);
+};
+
+const NO_DEPOT_MESSAGE = 'Your account is not linked to a depot yet. Ask an administrator to assign your depot.';
+const DEPOT_MESSAGES = {
+  origin: 'Only the depot this parcel was booked in at can do this.',
+  destination: 'Only the destination depot can do this.',
+  either: 'This parcel does not leave from or arrive at your depot.'
+};
+
+// null when allowed, otherwise the reason. side: 'origin', 'destination' or
+// 'either'. Parcels booked before depots were required may have no depot on a
+// side; that side can still be handled by any clerk.
+function depotAccessError(user, shipment, side = 'either') {
+  if (!isDepotScoped(user)) return null;
+  const depot = idOf(user.depot);
+  if (!depot) return NO_DEPOT_MESSAGE;
+  const origin = idOf(shipment.originDepot);
+  const destination = idOf(shipment.destinationDepot);
+  const atOrigin = !origin || origin === depot;
+  const atDestination = !destination || destination === depot;
+  const allowed = side === 'origin' ? atOrigin
+    : side === 'destination' ? atDestination
+      : origin === depot || destination === depot || (!origin && !destination);
+  return allowed ? null : DEPOT_MESSAGES[side];
+}
+
+// Sends the 403 and returns true when the clerk is at the wrong depot
+function denyOtherDepot(res, user, shipment, side) {
+  const message = depotAccessError(user, shipment, side);
+  if (!message) return false;
+  res.status(403).json({ success: false, code: message === NO_DEPOT_MESSAGE ? 'DEPOT_NOT_ASSIGNED' : 'OTHER_DEPOT', message });
+  return true;
+}
+
 // ---- depots ----------------------------------------------------------------
 
 exports.listDepots = async (req, res) => {
   try {
     const depots = await Depot.find({ isActive: true }).sort({ city: 1, name: 1 });
-    res.json({ success: true, data: depots });
+    // A clerk's own depot, so the forms can fix the origin to it
+    res.json({ success: true, data: depots, myDepot: isDepotScoped(req.user) ? (idOf(req.user.depot) || null) : undefined });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -176,7 +224,7 @@ exports.listDepots = async (req, res) => {
 
 exports.createDepot = async (req, res) => {
   try {
-    if (req.user.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({ success: false, message: 'Only admins can create depots' });
     }
     const depot = await Depot.create({ ...req.body, createdBy: req.user.id });
@@ -205,6 +253,19 @@ exports.createShipment = async (req, res) => {
   try {
     if (!canAgentManage(req.user)) {
       return res.status(403).json({ success: false, message: 'Only PalmTrent agents can create courier shipments' });
+    }
+    // A clerk books parcels in at their own depot, for a named destination depot
+    const scoped = isDepotScoped(req.user);
+    if (scoped) {
+      const ownDepot = idOf(req.user.depot);
+      if (!ownDepot) return res.status(403).json({ success: false, code: 'DEPOT_NOT_ASSIGNED', message: NO_DEPOT_MESSAGE });
+      if (req.body.originDepot && idOf(req.body.originDepot) !== ownDepot) {
+        return res.status(403).json({ success: false, code: 'OTHER_DEPOT', message: 'Parcels can only be booked in at your own depot.' });
+      }
+      if (!req.body.destinationDepot) {
+        return res.status(400).json({ success: false, message: 'Choose the destination depot so it can receive the parcel.' });
+      }
+      req.body.originDepot = ownDepot;
     }
 
     const {
@@ -243,10 +304,17 @@ exports.createShipment = async (req, res) => {
     let senderUser = null;
     if (sender.phone) senderUser = await User.findOne({ phone: sender.phone }).select('_id');
 
+    const validId = (value) => value && mongoose.Types.ObjectId.isValid(String(value));
     const [originDepotDoc, destinationDepotDoc] = await Promise.all([
-      originDepot ? Depot.findById(originDepot) : null,
-      destinationDepot ? Depot.findById(destinationDepot) : null
+      validId(req.body.originDepot) ? Depot.findById(req.body.originDepot) : null,
+      validId(destinationDepot) ? Depot.findById(destinationDepot) : null
     ]);
+    if (destinationDepot && !destinationDepotDoc) {
+      return res.status(400).json({ success: false, message: 'The destination depot was not found.' });
+    }
+    if (scoped && !originDepotDoc) {
+      return res.status(403).json({ success: false, code: 'DEPOT_NOT_ASSIGNED', message: NO_DEPOT_MESSAGE });
+    }
 
     const totalWeight = totalWeightOf(items);
     const packageCount = items.reduce((sum, it) => sum + (Number(it.quantity) || 1), 0);
@@ -365,6 +433,7 @@ exports.getZpl = async (req, res) => {
     if (!canAgentManage(req.user)) return res.status(403).json({ success: false, message: 'Agents only' });
     const shipment = await CourierShipment.findById(req.params.id);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (denyOtherDepot(res, req.user, shipment, 'either')) return;
     // Default to one label per package; allow an explicit override.
     const copies = req.query.copies ? Number(req.query.copies) : (shipment.packageCount || 1);
     const zpl = buildZpl(shipment, copies);
@@ -385,6 +454,7 @@ exports.printZpl = async (req, res) => {
     if (!canAgentManage(req.user)) return res.status(403).json({ success: false, message: 'Agents only' });
     const shipment = await CourierShipment.findById(req.params.id);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (denyOtherDepot(res, req.user, shipment, 'either')) return;
     const printerIp = req.body.printerIp;
     const port = Number(req.body.port) || 9100;
     if (!printerIp) return res.status(400).json({ success: false, message: 'printerIp is required' });
@@ -424,7 +494,13 @@ exports.listShipments = async (req, res) => {
     // Depot and search filters both use $or, so combine them rather than let the
     // search silently drop the depot restriction
     const conditions = [];
-    if (depot) conditions.push({ $or: [{ originDepot: depot }, { destinationDepot: depot }] });
+    if (depot && mongoose.Types.ObjectId.isValid(String(depot))) conditions.push({ $or: [{ originDepot: depot }, { destinationDepot: depot }] });
+    // Clerks only ever see parcels leaving from or arriving at their depot
+    if (isDepotScoped(req.user)) {
+      const ownDepot = idOf(req.user.depot);
+      if (!ownDepot) return res.status(403).json({ success: false, code: 'DEPOT_NOT_ASSIGNED', message: NO_DEPOT_MESSAGE });
+      conditions.push({ $or: [{ originDepot: ownDepot }, { destinationDepot: ownDepot }] });
+    }
     if (search) {
       const pattern = new RegExp(escapeRegex(search), 'i');
       conditions.push({ $or: [
@@ -487,12 +563,13 @@ exports.getShipment = async (req, res) => {
 
 // Agent transitions ----------------------------------------------------------
 
-async function transition(req, res, { from, to, statusNote, buildBody, mutate }) {
+async function transition(req, res, { from, to, statusNote, buildBody, mutate, side = 'either' }) {
   if (!canAgentManage(req.user)) {
     return res.status(403).json({ success: false, message: 'Agents only' });
   }
   const shipment = await CourierShipment.findById(req.params.id);
   if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+  if (denyOtherDepot(res, req.user, shipment, side)) return null;
   if (from && !from.includes(shipment.status)) {
     return res.status(400).json({ success: false, message: `Cannot move from '${shipment.status}'` });
   }
@@ -511,6 +588,7 @@ exports.markLoaded = async (req, res) => {
     const shipment = await transition(req, res, {
       from: ['created'],
       to: 'loaded',
+      side: 'origin',
       statusNote: 'Loaded on bus',
       buildBody: (s) => `Your goods ${s.reference} have been loaded onto the bus${s.bus?.plateNumber ? ` (${s.bus.plateNumber})` : ''}.`,
       mutate: async (s) => { if (req.body.bus) s.bus = { ...s.bus?.toObject?.() || s.bus, ...req.body.bus }; }
@@ -526,6 +604,7 @@ exports.markDeparted = async (req, res) => {
     const shipment = await transition(req, res, {
       from: ['loaded'],
       to: 'in_transit',
+      side: 'origin',
       statusNote: 'In transit',
       buildBody: (s) => `Your shipment ${s.reference} is now in transit to ${s.destinationName || 'destination'}.`,
       mutate: async (s) => { if (req.body.departureTime) s.bus = { ...(s.bus?.toObject?.() || s.bus || {}), departureTime: req.body.departureTime }; }
@@ -542,6 +621,7 @@ exports.markArrived = async (req, res) => {
     if (!canAgentManage(req.user)) return res.status(403).json({ success: false, message: 'Agents only' });
     const shipment = await CourierShipment.findById(req.params.id);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (denyOtherDepot(res, req.user, shipment, 'destination')) return;
     if (!['in_transit', 'loaded'].includes(shipment.status)) {
       return res.status(400).json({ success: false, message: `Cannot arrive from '${shipment.status}'` });
     }
@@ -601,6 +681,7 @@ exports.dispatchDelivery = async (req, res) => {
     if (!canAgentManage(req.user)) return res.status(403).json({ success: false, message: 'Agents only' });
     const shipment = await CourierShipment.findById(req.params.id);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (denyOtherDepot(res, req.user, shipment, 'destination')) return;
     if (shipment.status !== 'awaiting_delivery') {
       return res.status(400).json({ success: false, message: `Delivery can only be arranged for shipments awaiting delivery (this one is '${shipment.status}')` });
     }
@@ -623,6 +704,7 @@ exports.recordPayment = async (req, res) => {
     if (!canAgentManage(req.user)) return res.status(403).json({ success: false, message: 'Agents only' });
     const shipment = await CourierShipment.findById(req.params.id);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (denyOtherDepot(res, req.user, shipment, 'either')) return;
     if (shipment.status === 'cancelled') return res.status(400).json({ success: false, message: 'This shipment was cancelled' });
     if (balanceDueOf(shipment) <= 0) {
       return res.status(409).json({ success: false, message: 'This shipment is already paid' });
@@ -663,6 +745,7 @@ exports.markCollected = async (req, res) => {
     if (!canAgentManage(req.user)) return res.status(403).json({ success: false, message: 'Agents only' });
     const shipment = await CourierShipment.findById(req.params.id);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (denyOtherDepot(res, req.user, shipment, 'destination')) return;
     if (shipment.status !== 'awaiting_collection') {
       return res.status(400).json({ success: false, message: `Cannot collect from '${shipment.status}'` });
     }
@@ -710,6 +793,7 @@ exports.cancelShipment = async (req, res) => {
     if (!canAgentManage(req.user)) return res.status(403).json({ success: false, message: 'Agents only' });
     const shipment = await CourierShipment.findById(req.params.id);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (denyOtherDepot(res, req.user, shipment, 'either')) return;
     if (['delivered', 'collected', 'cancelled'].includes(shipment.status)) {
       return res.status(400).json({ success: false, message: `Cannot cancel a ${shipment.status} shipment` });
     }
@@ -788,6 +872,7 @@ exports.recordRefund = async (req, res) => {
     if (!canAgentManage(req.user)) return res.status(403).json({ success: false, message: 'Agents only' });
     const shipment = await CourierShipment.findById(req.params.id);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
+    if (denyOtherDepot(res, req.user, shipment, 'either')) return;
     if (shipment.status !== 'cancelled' || shipment.pricing?.refundStatus !== 'due') {
       return res.status(409).json({ success: false, message: 'There is no refund due on this shipment' });
     }
@@ -819,7 +904,7 @@ exports.addContact = async (req, res) => {
     const shipment = await CourierShipment.findById(req.params.id);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
     const uid = String(req.user.id);
-    if (String(shipment.sender?.user || '') !== uid && !canAgentManage(req.user)) {
+    if (String(shipment.sender?.user || '') !== uid && !(canAgentManage(req.user) && !depotAccessError(req.user, shipment, 'either'))) {
       return res.status(403).json({ success: false, message: 'Only the sender can add contacts' });
     }
     if (['delivered', 'collected', 'cancelled'].includes(shipment.status)) {
@@ -855,7 +940,7 @@ exports.shareShipment = async (req, res) => {
     const shipment = await CourierShipment.findById(req.params.id);
     if (!shipment) return res.status(404).json({ success: false, message: 'Shipment not found' });
     const uid = String(req.user.id);
-    if (String(shipment.sender?.user || '') !== uid && !canAgentManage(req.user)) {
+    if (String(shipment.sender?.user || '') !== uid && !(canAgentManage(req.user) && !depotAccessError(req.user, shipment, 'either'))) {
       return res.status(403).json({ success: false, message: 'Only the sender can share this shipment' });
     }
     const { phone, email } = req.body;

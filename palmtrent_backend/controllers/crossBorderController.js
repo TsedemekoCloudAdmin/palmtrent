@@ -8,7 +8,7 @@ const { isUploadOwnedByUser } = require('../services/resourceAccessService');
 const locationAddress = (location) => location?.address || (typeof location === 'string' ? location : '');
 
 // Booking.crossBorder.requiredDocuments only has flags for these four documents
-const LEGACY_REQUIRED_FLAGS = ['commercialInvoice', 'packingList', 'certificateOrigin', 'cargoManifest'];
+const { LEGACY_REQUIRED_FLAGS, getCrossBorderCompliance } = require('../services/crossBorderComplianceService');
 const LEGACY_DOCUMENT_KEYS = { certificateOfOrigin: 'certificateOrigin' };
 
 // Stable key for a destination document: its `key`, else the camel-cased name
@@ -211,10 +211,13 @@ exports.getDestinations = async (req, res) => {
       .sort({ isPopular: -1, popularityScore: -1, countryName: 1 })
       .select('-__v');
 
+    const { requiresDocumentsBeforePickup } = require('../services/crossBorderComplianceService');
     res.status(200).json({
       success: true,
       count: destinations.length,
-      data: destinations
+      data: destinations,
+      // When true, pickup waits until every required document is uploaded
+      documentsRequiredBeforePickup: await requiresDocumentsBeforePickup()
     });
   } catch (error) {
     console.error('Error fetching destinations:', error);
@@ -649,28 +652,13 @@ exports.getBookingCompliance = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
-    // Destination checklist captured at booking; older bookings only have the flags
-    const checklist = booking.crossBorder.requiredDocumentList || [];
-    const legacyFlags = booking.crossBorder.requiredDocuments || {};
-    const required = checklist.length
-      ? checklist.filter(doc => doc.required).map(doc => doc.key)
-      : LEGACY_REQUIRED_FLAGS.filter(flag => legacyFlags[flag] === true);
-    const documents = booking.crossBorder.documents || [];
-    const uploadedTypes = new Set(documents.filter(doc => ['uploaded', 'verified'].includes(doc.status)).map(doc => doc.type));
-    const missing = required.filter(type => !uploadedTypes.has(type));
-    // A rejected copy only blocks while no newer copy of that type is uploaded
-    const rejected = documents.filter(doc => doc.status === 'rejected' && !uploadedTypes.has(doc.type));
-    const verifiedCount = documents.filter(doc => doc.status === 'verified').length;
-
+    const { requiresDocumentsBeforePickup } = require('../services/crossBorderComplianceService');
     res.json({
       success: true,
       data: {
-        ready: missing.length === 0 && rejected.length === 0,
-        required,
-        missing,
-        rejected,
-        verifiedCount,
-        documents
+        ...getCrossBorderCompliance(booking),
+        // Whether pickup waits for these uploads (admin setting)
+        blocksPickup: await requiresDocumentsBeforePickup()
       }
     });
   } catch (error) {

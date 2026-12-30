@@ -263,7 +263,19 @@ function CreateForm({ onDone }) {
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState('');
 
-  useEffect(() => { courierAPI.getDepots().then((r) => setDepots(r.data || [])).catch(() => {}); }, []);
+  // A clerk books parcels in at their own depot only
+  const [myDepot, setMyDepot] = useState(null);
+  useEffect(() => {
+    courierAPI.getDepots().then((r) => {
+      const list = r.data || [];
+      setDepots(list);
+      if (r.myDepot) {
+        const own = list.find((x) => x._id === r.myDepot);
+        setMyDepot(r.myDepot);
+        setForm((p) => ({ ...p, originDepot: r.myDepot, originName: own ? `${own.name} (${own.city})` : p.originName }));
+      }
+    }).catch(() => {});
+  }, []);
 
   useEffect(() => {
     const totalWeight = items.reduce((sum, it) => sum + (Number(it.weight) || 0) * (Number(it.quantity) || 1), 0);
@@ -288,6 +300,7 @@ function CreateForm({ onDone }) {
     if (form.deliveryPreference === 'delivery' && !form.deliveryAddress) return setErr('Delivery address required.');
     const cleanItems = items.filter((it) => it.description.trim());
     if (!cleanItems.length) return setErr('Add at least one item.');
+    if (myDepot && !form.destinationDepot) return setErr('Choose the destination depot.');
     if (!(received + 0.005 >= dueNow)) {
       return setErr(payForward ? `Take a deposit of at least $${dueNow.toFixed(2)} before accepting the goods.` : `Take payment of $${dueNow.toFixed(2)} before accepting the goods.`);
     }
@@ -317,7 +330,7 @@ function CreateForm({ onDone }) {
       {depots.length > 0 && (
         <>
           <span style={s.label}>Origin depot</span>
-          <select style={s.input} value={form.originDepot} onChange={(e) => { const d = depots.find((x) => x._id === e.target.value); set('originDepot', e.target.value); if (d) set('originName', `${d.name} (${d.city})`); }}>
+          <select style={s.input} value={form.originDepot} disabled={Boolean(myDepot)} onChange={(e) => { const d = depots.find((x) => x._id === e.target.value); set('originDepot', e.target.value); if (d) set('originName', `${d.name} (${d.city})`); }}>
             <option value="">— select —</option>
             {depots.map((d) => <option key={d._id} value={d._id}>{d.name} ({d.city})</option>)}
           </select>
@@ -328,7 +341,7 @@ function CreateForm({ onDone }) {
           </select>
         </>
       )}
-      <span style={s.label}>Origin name (if not a depot)</span><input style={s.input} value={form.originName} onChange={(e) => set('originName', e.target.value)} />
+      {!myDepot && <><span style={s.label}>Origin name (if not a depot)</span><input style={s.input} value={form.originName} onChange={(e) => set('originName', e.target.value)} /></>}
       <span style={s.label}>Destination name</span><input style={s.input} value={form.destinationName} onChange={(e) => set('destinationName', e.target.value)} />
 
       <h3>Sender</h3>

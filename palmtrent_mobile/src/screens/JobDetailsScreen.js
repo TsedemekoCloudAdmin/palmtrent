@@ -558,6 +558,17 @@ const JobDetailsScreenInner = ({ navigation, route }) => {
                 </TouchableOpacity>
               )}
 
+              {/* Cross-border documents: upload or replace after booking */}
+              {!isTransporter && (jobData.crossBorder?.enabled || jobData.booking?.crossBorder?.enabled) && (
+                <TouchableOpacity
+                  style={styles.secondaryButton}
+                  onPress={() => navigateTo('CrossBorderDocuments', { bookingId: jobData.booking?._id || jobData.booking || bookingId || jobData._id })}
+                >
+                  <MaterialIcons name="public" size={20} color="#0C2D48" />
+                  <Text style={styles.secondaryButtonText}>Cross-Border Documents</Text>
+                </TouchableOpacity>
+              )}
+
               {/* Business Documents (PO, Delivery Note, GRV) */}
               <TouchableOpacity
                 style={styles.secondaryButton}

@@ -3,7 +3,7 @@ jest.mock('../models/Booking', () => ({ create: jest.fn(), findOne: jest.fn(), f
 jest.mock('../models/Escrow', () => ({ create: jest.fn() }));
 jest.mock('../models/Payment', () => ({ create: jest.fn() }));
 jest.mock('../models/PricingConfig', () => ({ findOne: jest.fn() }));
-jest.mock('../models/Depot', () => ({}));
+jest.mock('../models/Depot', () => ({ findById: jest.fn(id => Promise.resolve({ _id: id, name: 'Depot', city: 'Harare' })) }));
 jest.mock('../models/User', () => ({ findOne: jest.fn() }));
 jest.mock('../services/notificationService', () => ({
   notify: jest.fn().mockResolvedValue(undefined),
@@ -21,7 +21,9 @@ const notificationService = require('../services/notificationService');
 const courierService = require('../services/courierService');
 const courierController = require('../controllers/courierController');
 
-const clerk = { id: 'clerk-1', _id: 'clerk-1', userType: 'clerk' };
+const ORIGIN_DEPOT = '64b000000000000000000001';
+const DEST_DEPOT = '64b000000000000000000002';
+const clerk = { id: 'clerk-1', _id: 'clerk-1', userType: 'clerk', depot: ORIGIN_DEPOT };
 
 function rates(courier) {
   PricingConfig.findOne.mockReturnValue({ select: () => ({ lean: () => Promise.resolve(courier ? { courier } : null) }) });
@@ -169,7 +171,7 @@ describe('payment at the depot', () => {
 
 describe('payment at hand-in', () => {
   const body = (pricing, overrides = {}) => ({
-    originName: 'Harare', destinationName: 'Bulawayo',
+    originName: 'Harare', destinationName: 'Bulawayo', destinationDepot: DEST_DEPOT,
     sender: { name: 'Sam', phone: '+263771' },
     recipient: { name: 'Rita', phone: '+263772' },
     items: [{ description: 'Box', quantity: 1, weight: 4 }],

@@ -24,7 +24,7 @@ jest.mock('../models/CourierShipment', () => {
   return CourierShipment;
 });
 
-jest.mock('../models/Depot', () => ({ findById: jest.fn().mockResolvedValue(null), find: jest.fn() }));
+jest.mock('../models/Depot', () => ({ findById: jest.fn(id => Promise.resolve({ _id: id, name: 'Depot', city: 'Harare' })), find: jest.fn() }));
 jest.mock('../models/User', () => ({ findOne: jest.fn(() => ({ select: jest.fn().mockResolvedValue(null) })) }));
 jest.mock('../models/Booking', () => ({
   create: jest.fn().mockResolvedValue({ _id: 'b1', pricing: {}, save: jest.fn().mockResolvedValue(true) }),
@@ -52,11 +52,14 @@ function res() {
   return { status: jest.fn().mockReturnThis(), json: jest.fn() };
 }
 
-const agent = { id: 'agent1', userType: 'clerk' };
+const ORIGIN_DEPOT = '64b000000000000000000001';
+const DEST_DEPOT = '64b000000000000000000002';
+const agent = { id: 'agent1', userType: 'clerk', depot: ORIGIN_DEPOT };
 
 const validBody = {
   originName: 'Mbare',
   destinationName: 'Bulawayo Depot',
+  destinationDepot: DEST_DEPOT,
   sender: { name: 'Tariro', phone: '+263771111111' },
   recipient: { name: 'Rudo', phone: '+263772222222' },
   items: [{ description: 'Box of clothes', quantity: 1, weight: 5 }],

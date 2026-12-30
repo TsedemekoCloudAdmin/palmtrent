@@ -24,8 +24,18 @@ const CourierCreateScreen = ({ navigation }) => {
   const [items, setItems] = useState([emptyItem()]);
   const [quote, setQuote] = useState(null);
 
+  // A clerk books parcels in at their own depot only
+  const [myDepot, setMyDepot] = useState(null);
   useEffect(() => {
-    apiService.getCourierDepots().then((r) => setDepots(r.data || [])).catch(() => {});
+    apiService.getCourierDepots().then((r) => {
+      const list = r.data || [];
+      setDepots(list);
+      if (r.myDepot) {
+        const own = list.find((d) => d._id === r.myDepot);
+        setMyDepot(own || { _id: r.myDepot, name: 'Your depot', city: '' });
+        setForm((p) => ({ ...p, originDepot: r.myDepot, originName: own ? `${own.name} (${own.city})` : p.originName }));
+      }
+    }).catch(() => {});
   }, []);
 
   // Live weight-based price (charged at the booking/loading point).
@@ -68,6 +78,7 @@ const CourierCreateScreen = ({ navigation }) => {
     if (form.deliveryPreference === 'delivery' && !form.deliveryAddress.trim()) return Alert.alert('Courier', 'A delivery address is required.');
     const cleanItems = items.filter((it) => it.description.trim());
     if (!cleanItems.length) return Alert.alert('Courier', 'Add at least one item.');
+    if (myDepot && !form.destinationDepot) return Alert.alert('Courier', 'Choose the destination depot.');
 
     setSaving(true);
     try {
@@ -114,8 +125,14 @@ const CourierCreateScreen = ({ navigation }) => {
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         <ScrollView contentContainerStyle={styles.content}>
           <Text style={styles.section}>Route</Text>
-          <DepotPicker label="Origin depot" depots={depots} selected={form.originDepot} onPick={(d) => pickDepot('originDepot', d)} />
-          <Input label="Origin name (if not a depot)" value={form.originName} onChangeText={(v) => set('originName', v)} placeholder="e.g. Mbare Musika rank" />
+          {myDepot ? (
+            <Input label="Origin depot (your depot)" value={form.originName || myDepot.name} editable={false} />
+          ) : (
+            <>
+              <DepotPicker label="Origin depot" depots={depots} selected={form.originDepot} onPick={(d) => pickDepot('originDepot', d)} />
+              <Input label="Origin name (if not a depot)" value={form.originName} onChangeText={(v) => set('originName', v)} placeholder="e.g. Mbare Musika rank" />
+            </>
+          )}
           <DepotPicker label="Destination depot" depots={depots} selected={form.destinationDepot} onPick={(d) => pickDepot('destinationDepot', d)} />
           <Input label="Destination name" value={form.destinationName} onChangeText={(v) => set('destinationName', v)} placeholder="e.g. Bulawayo depot" />
 

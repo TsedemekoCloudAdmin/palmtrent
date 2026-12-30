@@ -6,7 +6,7 @@ import {
   ChevronLeft, ChevronRight, MoreVertical, Phone, Mail, Calendar,
   CreditCard, Building, MessageSquare, FileText, Shield, Check
 } from 'lucide-react';
-import { adminAPI, authAPI, trackingAPI, resolveApiUrl } from '../services/api';
+import { adminAPI, authAPI, trackingAPI, courierAPI, resolveApiUrl } from '../services/api';
 import './styles/AdminDashboard.css';
 import logo from '../assets/logo3.png';
 
@@ -504,6 +504,9 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
   const [roleEditValue, setRoleEditValue] = useState('shipper');
   const [roleEditRoles, setRoleEditRoles] = useState([]);
   const [roleEditPlatformRole, setRoleEditPlatformRole] = useState('');
+  const [roleEditDepot, setRoleEditDepot] = useState('');
+  // Depots a clerk can be assigned to (clerks only handle their own depot's parcels)
+  const [depots, setDepots] = useState([]);
   const [showCreateUserModal, setShowCreateUserModal] = useState(false);
   const [creatingUser, setCreatingUser] = useState(false);
   const [createUserForm, setCreateUserForm] = useState({
@@ -512,6 +515,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
     phone: '',
     password: '',
     platformRole: 'admin',
+    depot: '',
     roles: []
   });
   const [shipperNationalId, setShipperNationalId] = useState('');
@@ -547,6 +551,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
           userType: u.userType || '',
           roles: u.roles || (u.userType && !['admin', 'clerk'].includes(u.userType) ? [u.userType] : []),
           platformRole: u.platformRole || '',
+          depot: u.depot?._id || u.depot || '',
           isPlatformStaff: u.isPlatformStaff || ['admin', 'clerk'].includes(u.userType),
           status: verificationMode
             ? (u.verification?.status || (u.isVerified ? 'approved' : 'not_started'))
@@ -578,6 +583,15 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
   useEffect(() => {
     loadUsers();
   }, [loadUsers]);
+
+  useEffect(() => {
+    courierAPI.getDepots().then(response => setDepots(response.data || [])).catch(() => setDepots([]));
+  }, []);
+
+  const depotName = (depotId) => {
+    const depot = depots.find(item => item._id === depotId);
+    return depot ? `${depot.name} (${depot.city})` : '';
+  };
 
   const filteredUsers = users.filter(user => {
     const matchesSearch = user.fullName.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -820,12 +834,17 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
   };
 
   const createPlatformUser = async () => {
+    if (createUserForm.platformRole === 'clerk' && !createUserForm.depot) {
+      window.alert('Choose the depot this clerk works at.');
+      return;
+    }
     try {
       setCreatingUser(true);
       setUserMessage('');
       const response = await adminAPI.createUser({
         ...createUserForm,
         userType: createUserForm.platformRole === 'clerk' ? 'clerk' : 'admin',
+        depot: createUserForm.platformRole === 'clerk' ? createUserForm.depot : undefined,
         isPlatformStaff: true
       });
       setShowCreateUserModal(false);
@@ -835,6 +854,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
         phone: '',
         password: '',
         platformRole: 'admin',
+        depot: '',
         roles: []
       });
       await loadUsers();
@@ -863,16 +883,24 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
     setRoleEditValue(user.userType || 'shipper');
     setRoleEditRoles(user.roles || (user.userType && !['admin', 'clerk'].includes(user.userType) ? [user.userType] : []));
     setRoleEditPlatformRole(user.platformRole || (['admin', 'clerk'].includes(user.userType) ? user.userType : ''));
+    setRoleEditDepot(user.depot || '');
     setUserMessage('');
   };
 
+  const isClerkSelection = roleEditPlatformRole === 'clerk' || (roleEditValue === 'clerk' && !['main_admin', 'admin'].includes(roleEditPlatformRole));
+
   const saveUserRole = async () => {
     if (!roleEditUser) return;
+    if (isClerkSelection && !roleEditDepot) {
+      window.alert('Choose the depot this clerk works at.');
+      return;
+    }
     try {
       await adminAPI.updateUser(roleEditUser.id, {
         userType: roleEditValue,
         roles: roleEditRoles,
-        platformRole: roleEditPlatformRole || null
+        platformRole: roleEditPlatformRole || null,
+        depot: isClerkSelection ? roleEditDepot : null
       });
       await loadUsers();
       setUserMessage(`${roleEditUser.fullName} access updated.`);
@@ -997,6 +1025,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
                         {getUserTypeIcon(user.userType)}
                         <span>
                           {user.platformRole || user.userType.replace(/_/g, ' ')}
+                          {user.depot && depotName(user.depot) ? ` at ${depotName(user.depot)}` : ''}
                           {user.roles?.length ? ` (${user.roles.map(role => role.replace('_', ' ')).join(', ')})` : ''}
                         </span>
                       </div>
@@ -1359,6 +1388,17 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
                   <option value="clerk">Clerk</option>
                 </select>
 
+                {createUserForm.platformRole === 'clerk' && (
+                  <>
+                    <label>Depot</label>
+                    <select value={createUserForm.depot} onChange={(event) => updateCreateUserForm('depot', event.target.value)}>
+                      <option value="">Choose a depot</option>
+                      {depots.map(depot => <option key={depot._id} value={depot._id}>{depot.name} ({depot.city})</option>)}
+                    </select>
+                    <small>Clerks can only book in, release and view parcels at this depot.</small>
+                  </>
+                )}
+
                 <label>Customer Roles Also Allowed</label>
                 <div className="role-checkbox-grid">
                   {customerRoleOptions.map(option => (
@@ -1414,6 +1454,17 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
                   <option value="admin">Administrator</option>
                   <option value="clerk">Clerk</option>
                 </select>
+
+                {isClerkSelection && (
+                  <>
+                    <label>Depot</label>
+                    <select value={roleEditDepot} onChange={(event) => setRoleEditDepot(event.target.value)}>
+                      <option value="">Choose a depot</option>
+                      {depots.map(depot => <option key={depot._id} value={depot._id}>{depot.name} ({depot.city})</option>)}
+                    </select>
+                    <small>Clerks can only book in, release and view parcels at this depot.</small>
+                  </>
+                )}
 
                 <label>Customer Roles</label>
                 <div className="role-checkbox-grid">
@@ -5932,6 +5983,19 @@ const PRICING_SECTIONS = [
     fields: [['cashCommission.graceHours', 'Commission grace period (hours)', 'number']]
   },
   {
+    title: 'Cancellations',
+    note: 'When a shipper cancels after a transporter has been assigned, this share of the fare is kept and the rest is refunded. The transporter receives their share of the kept amount and Palmtrent keeps the remainder. Cancelling before a transporter is assigned, or by an admin, is always a full refund.',
+    fields: [
+      ['cancellation.lateFeeRate', 'Late cancellation fee (% of fare)', 'percent'],
+      ['cancellation.transporterShare', 'Transporter share of the fee (%)', 'percent']
+    ]
+  },
+  {
+    title: 'Corporate teams',
+    note: 'A corporate account with an active plan gets the seats on its plan (set per plan in Monetization). Accounts without a plan get this many seats, counting the account owner. Existing members are never removed; only new invitations are refused once the account is full.',
+    fields: [['corporate.seatsWithoutPlan', 'Seats without a plan', 'number']]
+  },
+  {
     title: 'Bus parcels (courier)',
     note: 'What senders pay at the depot: base fee plus a rate per kg (rounded up, minimum 1 kg), plus the delivery charge when the parcel goes to an address. The transporter who delivers it is paid the share below, but never less than the minimum. Senders pay at hand-in: in full, or this deposit when the recipient pays the balance on collection.',
     fields: [
@@ -5962,7 +6026,9 @@ const PRICING_SECTIONS = [
   },
   {
     title: 'Cross-border',
+    note: 'With uploads required, the driver cannot confirm pickup until every required document is uploaded and none is rejected. With it off, shippers may hand paper copies to the driver instead.',
     fields: [
+      ['crossBorder.requireDocumentsBeforePickup', 'Require document uploads before pickup', 'toggle'],
       ['crossBorder.baseSurcharge', 'Border surcharge (USD)', 'usd'],
       ['crossBorder.documentationFee', 'Documentation fee (USD)', 'usd'],
       ['crossBorder.insurancePremium', 'Yellow Card premium (USD)', 'usd'],
@@ -6029,7 +6095,8 @@ const PricingSettings = () => {
   const save = async () => {
     // A cleared box would be saved as null and break quoting for that fee
     const invalid = PRICING_SECTIONS.flatMap(section => section.fields)
-      .filter(([path]) => {
+      .filter(([path, , kind]) => {
+        if (kind === 'toggle') return false;
         const value = getPath(config, path);
         if (value === undefined || value === null) return false;
         return value === '' || !Number.isFinite(Number(value)) || Number(value) < 0;
@@ -6037,6 +6104,19 @@ const PricingSettings = () => {
       .map(([, label]) => label);
     if (invalid.length) {
       setMessage(`Enter a number (0 or more) for: ${invalid.join(', ')}`);
+      return;
+    }
+    // Shares of a whole cannot be more than 100%
+    const overHundred = PRICING_SECTIONS.flatMap(section => section.fields)
+      .filter(([path, , kind]) => kind === 'percent' && ['cancellation.', 'courier.payForwardDepositRate'].some(prefix => path.startsWith(prefix)))
+      .filter(([path]) => Number(getPath(config, path)) > 1)
+      .map(([, label]) => label);
+    if (overHundred.length) {
+      setMessage(`These cannot be more than 100%: ${overHundred.join(', ')}`);
+      return;
+    }
+    if (Number(getPath(config, 'corporate.seatsWithoutPlan')) < 1) {
+      setMessage('Seats without a plan must be at least 1 (the account owner).');
       return;
     }
     try {
@@ -6074,16 +6154,29 @@ const PricingSettings = () => {
           {section.note && <p>{section.note}</p>}
           <div className="settings-grid">
             {section.fields.map(([path, label, kind]) => (
-              <div className="setting-item" key={path}>
-                <label>{label}</label>
-                <input
-                  type="number"
-                  min="0"
-                  step="any"
-                  value={displayValue(path, kind)}
-                  onChange={event => updateField(path, kind, event.target.value)}
-                />
-              </div>
+              kind === 'toggle' ? (
+                <div className="setting-item" key={path}>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={getPath(config, path) === true}
+                      onChange={event => setConfig(current => setPath(current, path, event.target.checked))}
+                    />
+                    <span>{label}</span>
+                  </label>
+                </div>
+              ) : (
+                <div className="setting-item" key={path}>
+                  <label>{label}</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={displayValue(path, kind)}
+                    onChange={event => updateField(path, kind, event.target.value)}
+                  />
+                </div>
+              )
             ))}
           </div>
         </div>

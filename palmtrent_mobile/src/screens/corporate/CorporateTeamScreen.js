@@ -22,6 +22,8 @@ const emptyForm = { fullName: '', email: '', phone: '', role: 'manager' };
 
 const CorporateTeamScreen = ({ navigation }) => {
   const [members, setMembers] = useState([]);
+  // Seats on the account's plan: { used, limit, available, plan }
+  const [seats, setSeats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
@@ -34,6 +36,7 @@ const CorporateTeamScreen = ({ navigation }) => {
       setError('');
       const response = await apiService.getCorporateUsers();
       setMembers(response.data || []);
+      setSeats(response.seats || null);
     } catch (err) {
       setError(err.message || 'Unable to load your team.');
     } finally {
@@ -131,7 +134,18 @@ const CorporateTeamScreen = ({ navigation }) => {
         <TouchableOpacity onPress={() => navigation.navigate('CorporateInvoices')} style={styles.addButton}>
           <MaterialIcons name="receipt-long" size={22} color="#fff" />
         </TouchableOpacity>
-        <TouchableOpacity onPress={() => setShowInvite(true)} style={styles.addButton}>
+        <TouchableOpacity
+          onPress={() => {
+            if (seats && seats.available <= 0) {
+              Alert.alert('No seats left', seats.plan
+                ? `All ${seats.limit} seats on your ${seats.plan} plan are in use. Remove a team member or contact Palmtrent to add seats.`
+                : 'All seats are in use. Subscribe to a corporate plan to add team members.');
+              return;
+            }
+            setShowInvite(true);
+          }}
+          style={styles.addButton}
+        >
           <MaterialIcons name="person-add" size={22} color="#fff" />
         </TouchableOpacity>
       </View>
@@ -147,6 +161,11 @@ const CorporateTeamScreen = ({ navigation }) => {
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
         >
           {error ? <Text style={styles.error}>{error}</Text> : null}
+          {seats ? (
+            <Text style={styles.muted}>
+              {seats.used} of {seats.limit} seat{seats.limit === 1 ? '' : 's'} used{seats.plan ? ` on your ${seats.plan} plan` : ' (no corporate plan)'}, including the account owner.
+            </Text>
+          ) : null}
           {members.length === 0 && !error ? (
             <Text style={styles.muted}>No team members yet. Tap the icon above to add one.</Text>
           ) : null}

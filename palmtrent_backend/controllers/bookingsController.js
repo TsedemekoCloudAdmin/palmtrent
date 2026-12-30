@@ -928,9 +928,30 @@ async function buildAgentPaymentDetails(payment) {
     }
   };
 }
-// Cancelling after a transporter has been assigned keeps this share of the
+// Cancelling after a transporter has been assigned keeps a share of the
 // escrowed fare (escrowService.cancelAfterMatch); before that the refund is full.
-const LATE_CANCELLATION_FEE_PERCENT = 20;
+// The rate and the transporter's part of it are set in admin Settings > Pricing.
+const DEFAULT_LATE_CANCELLATION = { lateFeeRate: 0.2, transporterShare: 0.5 };
+
+const fractionOr = (value, fallback) => {
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 && number <= 1 ? number : fallback;
+};
+
+async function getLateCancellationTerms() {
+  let settings = {};
+  try {
+    const config = await pricingService.getActivePricingConfig();
+    settings = config?.cancellation || {};
+  } catch (error) {
+    console.error('Cancellation settings unavailable, using defaults:', error.message);
+  }
+  const rate = fractionOr(settings.lateFeeRate, DEFAULT_LATE_CANCELLATION.lateFeeRate);
+  return {
+    feePercent: Math.round(rate * 10000) / 100,
+    transporterShare: fractionOr(settings.transporterShare, DEFAULT_LATE_CANCELLATION.transporterShare)
+  };
+}
 const SHIPMENT_FINAL_STATUSES = ['delivered', 'completed', 'cancelled'];
 
 // Refund a paid booking's escrow when it is cancelled. Admin cancellations and
@@ -946,7 +967,8 @@ async function refundCancelledBooking(booking, { hadTransporter, isAdmin, reason
     booking.paymentStatus = 'refunded';
     return refunded;
   }
-  const refunded = await escrowService.cancelAfterMatch(booking._id, LATE_CANCELLATION_FEE_PERCENT);
+  const terms = await getLateCancellationTerms();
+  const refunded = await escrowService.cancelAfterMatch(booking._id, terms.feePercent, terms.transporterShare);
   booking.paymentStatus = 'partially_refunded';
   return refunded;
 }

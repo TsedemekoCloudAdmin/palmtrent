@@ -590,9 +590,12 @@ class EscrowService {
   }
 
   /**
-   * Cancel booking after transporter assignment - partial refund
+   * Cancel booking after transporter assignment - partial refund.
+   * transporterShare (0-1) is the part of the fee paid to the assigned
+   * transporter; the rest is Palmtrent's. Left out, the fee is split the old
+   * way (the refund comes out of the transporter's share first).
    */
-  async cancelAfterMatch(bookingId, cancellationFeePercentage = 20) {
+  async cancelAfterMatch(bookingId, cancellationFeePercentage = 20, transporterShare = null) {
     const escrow = await Escrow.findOne({ booking: bookingId });
 
     if (!escrow) {
@@ -613,6 +616,27 @@ class EscrowService {
     // than left "partially refunded" with no way to ever pay it out.
     const refunded = await this.processPartialRefund(escrow._id, refundAmount, reason);
     refunded.refundedAt = new Date();
+
+    const share = Number(transporterShare);
+    if (transporterShare !== null && transporterShare !== undefined && Number.isFinite(share)) {
+      // The trip never ran, so nothing is kept for cover: the whole fee is split
+      // between the transporter and the platform. With no transporter on the
+      // escrow there is nobody to pay, so it all stays with the platform.
+      const keptByTransporter = refunded.transporter
+        ? roundMoney(cancellationFee * Math.min(1, Math.max(0, share)))
+        : 0;
+      refunded.transporterPayout = keptByTransporter;
+      refunded.platformFee = roundMoney(cancellationFee - keptByTransporter);
+      refunded.metadata = {
+        ...(refunded.metadata || {}),
+        lateCancellation: {
+          feePercent: cancellationFeePercentage,
+          fee: cancellationFee,
+          transporterShare: keptByTransporter,
+          platformShare: refunded.platformFee
+        }
+      };
+    }
 
     // Update booking
     await Booking.findByIdAndUpdate(escrow.booking, {

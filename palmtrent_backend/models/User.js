@@ -67,6 +67,12 @@ const userSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  // Clerks work at one depot and may only handle parcels leaving from or
+  // arriving at it (see courierController). Unset for everyone else.
+  depot: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Depot'
+  },
   isVerified: {
     type: Boolean,
     default: false
