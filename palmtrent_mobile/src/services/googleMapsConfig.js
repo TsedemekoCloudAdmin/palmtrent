@@ -58,7 +58,21 @@ const mapsScriptTag = () =>
   `<script async src="https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(apiKey || '')}&v=weekly&loading=async&callback=initMap&region=ZW&language=en"></script>`;
 
 // Shared WebView `source` props so every map page reports the same origin.
-export const mapsWebViewSource = (html) => ({ html, baseUrl: MAPS_WEBVIEW_BASE_URL });
+// The same object must be handed back for the same page. A new `source`
+// object on every render can make the WebView load the page again, which
+// resets the map and (for the pin picker) re-reports the centre, starting yet
+// another address lookup and render — the "Looking up address…" flicker.
+const sourceCache = new Map();
+const SOURCE_CACHE_LIMIT = 6;
+export const mapsWebViewSource = (html) => {
+  let source = sourceCache.get(html);
+  if (!source) {
+    source = { html, baseUrl: MAPS_WEBVIEW_BASE_URL };
+    sourceCache.set(html, source);
+    if (sourceCache.size > SOURCE_CACHE_LIMIT) sourceCache.delete(sourceCache.keys().next().value);
+  }
+  return source;
+};
 
 /**
  * Build the self-contained HTML document for a tracking map.
@@ -250,6 +264,16 @@ export const buildLocationPickerHtml = ({ center, zoom = 16, reportOnLoad = true
     #pin { transition: transform 140ms ease-out; }
     body.dragging #pin { transform: translateY(-8px); }
     body.dragging #shadow { transform: scale(1.5); }
+    /* Address bubble above the pin, filled in by the app once it is known. */
+    #label { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -100%);
+             margin-top: -54px; max-width: 78%; z-index: 6; pointer-events: none;
+             background: #fff; color: #0C2D48; border-radius: 10px; padding: 7px 11px;
+             font: 600 13px/1.3 -apple-system, Roboto, sans-serif; text-align: center;
+             box-shadow: 0 2px 8px rgba(0,0,0,0.25); display: none; }
+    #label.pending { color: #6b7280; font-weight: 500; }
+    #label:after { content: ''; position: absolute; left: 50%; bottom: -6px; margin-left: -6px;
+                   border: 6px solid transparent; border-bottom: 0; border-top-color: #fff; }
+    body.dragging #label { display: none !important; }
     #err { padding: 16px; font-family: sans-serif; color: #6b7280; }
   </style>
 </head>
@@ -257,10 +281,21 @@ export const buildLocationPickerHtml = ({ center, zoom = 16, reportOnLoad = true
   <div id="map"></div>
   <div id="shadow"></div>
   <div id="pin"><div class="head"></div><div class="stem"></div></div>
+  <div id="label"></div>
   <script>
     var CFG = ${data};
     var map = null;
     var loaded = false;
+    var lastReported = null;
+
+    // Called by the app with the address for the current pin position.
+    window.setLabel = function (text, pending) {
+      var el = document.getElementById('label');
+      if (!el) return;
+      el.textContent = text || '';
+      el.className = pending ? 'pending' : '';
+      el.style.display = text ? 'block' : 'none';
+    };
 
     function send(payload) {
       if (window.ReactNativeWebView) {
@@ -279,7 +314,12 @@ export const buildLocationPickerHtml = ({ center, zoom = 16, reportOnLoad = true
       if (!map) return;
       var c = map.getCenter();
       if (!c) return;
-      send({ type: 'moved', lat: c.lat(), lng: c.lng() });
+      var lat = c.lat(), lng = c.lng();
+      // 'idle' also fires after a zoom or a tile redraw with the centre where
+      // it was; only a real move (about 1 m) needs a new address.
+      if (lastReported && Math.abs(lastReported.lat - lat) < 0.00001 && Math.abs(lastReported.lng - lng) < 0.00001) return;
+      lastReported = { lat: lat, lng: lng };
+      send({ type: 'moved', lat: lat, lng: lng });
     }
 
     window.initMap = function () {
@@ -295,6 +335,9 @@ export const buildLocationPickerHtml = ({ center, zoom = 16, reportOnLoad = true
 
         map.addListener('dragstart', function () {
           document.body.classList.add('dragging');
+          // The app clears the address on 'moving', so the next settle must
+          // always report, even if the pin lands back where it was.
+          lastReported = null;
           send({ type: 'moving' });
         });
         // 'idle' fires once the camera settles after any pan or zoom, and once

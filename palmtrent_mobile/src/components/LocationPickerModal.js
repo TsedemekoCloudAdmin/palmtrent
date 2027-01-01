@@ -86,6 +86,20 @@ const LocationPickerModal = ({
 
   useEffect(() => () => clearTimeout(lookupTimerRef.current), []);
 
+  // Show the address in a bubble above the pin on the map itself, not only in
+  // the footer.
+  const pushLabel = useCallback((text, pending) => {
+    if (!mapReadyRef.current) return;
+    webRef.current?.injectJavaScript(
+      `window.setLabel && window.setLabel(${JSON.stringify(text || '')}, ${pending ? 'true' : 'false'}); true;`
+    );
+  }, []);
+
+  useEffect(() => {
+    if (addressLoading) pushLabel('Looking up address…', true);
+    else pushLabel(address, false);
+  }, [address, addressLoading, pushLabel]);
+
   const lookUpAddress = useCallback((latitude, longitude) => {
     clearTimeout(lookupTimerRef.current);
     setAddressLoading(true);
@@ -147,6 +161,7 @@ const LocationPickerModal = ({
         const pending = pendingCenterRef.current;
         pendingCenterRef.current = null;
         if (pending) recenterMap(pending.latitude, pending.longitude);
+        pushLabel(address, false);
         return;
       }
 
@@ -169,7 +184,7 @@ const LocationPickerModal = ({
         setMapError(payload.message || 'The map could not be loaded.');
       }
     },
-    [lookUpAddress, recenterMap]
+    [address, lookUpAddress, pushLabel, recenterMap]
   );
 
   const confirm = () => {

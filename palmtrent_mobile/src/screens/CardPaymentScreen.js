@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   View,
   Text,
@@ -56,6 +56,9 @@ const CardPaymentScreen = ({ route, navigation, onNavigate, bookingData, updateB
   const [paymentStatus, setPaymentStatus] = useState('pending');
   const [showWebView, setShowWebView] = useState(false);
   const [redirectUrl, setRedirectUrl] = useState('');
+  // One source object per payment page, so a re-render never reloads the
+  // gateway page and wipes what the customer has typed.
+  const paymentSource = useMemo(() => ({ uri: redirectUrl }), [redirectUrl]);
   
   // Form state
   const [phoneNumber, setPhoneNumber] = useState(normalizeLocalPhone(user?.phone));
@@ -329,7 +332,7 @@ const CardPaymentScreen = ({ route, navigation, onNavigate, bookingData, updateB
           <Text style={styles.webViewTitle}>Complete Payment</Text>
         </View>
         <WebView
-          source={{ uri: redirectUrl }}
+          source={paymentSource}
           onNavigationStateChange={handleWebViewNavigation}
           startInLoadingState={true}
           renderLoading={() => (
