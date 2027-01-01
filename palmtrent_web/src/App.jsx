@@ -1,6 +1,7 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import LandingPage from './pages/LandingPage';
+import { clearSession, expireSessionIfIdle, SESSION_EXPIRED_PATH, startIdleWatcher } from './utils/session';
 import './App.css';
 
 const PalmTrentAdmin = lazy(() => import('./pages/PalmTrentAdmin'));
@@ -55,6 +56,9 @@ const userHasRole = (user, allowed) => {
 // Each dashboard is only for the account types that use it. Signed-out
 // visitors go to the sign-in form; signed-in users of another type go home.
 const RequireRole = ({ allow, path, children }) => {
+  // A session left unused too long (e.g. the admin link opened a day later)
+  // must sign in again.
+  if (expireSessionIfIdle()) return <Navigate to={SESSION_EXPIRED_PATH} replace />;
   const user = readStoredUser();
   const token = localStorage.getItem('palmtrent_token');
   if (!token || !user) return <Navigate to="/?login=1" replace />;
@@ -69,8 +73,7 @@ const RequireRole = ({ allow, path, children }) => {
         <button
           type="button"
           onClick={() => {
-            localStorage.removeItem('palmtrent_token');
-            localStorage.removeItem('palmtrent_user');
+            clearSession();
             window.location.href = '/';
           }}
         >
@@ -83,6 +86,7 @@ const RequireRole = ({ allow, path, children }) => {
 };
 
 const RoleRedirect = () => {
+  if (expireSessionIfIdle()) return <Navigate to={SESSION_EXPIRED_PATH} replace />;
   const user = readStoredUser();
   const token = localStorage.getItem('palmtrent_token');
   if (!token || !user) return <LandingPage />;
@@ -119,6 +123,9 @@ const HelpFab = () => {
 };
 
 function App() {
+  // Signs an open tab out once it has gone unused past the idle limit.
+  useEffect(() => startIdleWatcher(), []);
+
   return (
     <Router>
       <HelpFab />

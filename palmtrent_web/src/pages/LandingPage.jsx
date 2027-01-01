@@ -77,7 +77,11 @@ const LandingPage = () => {
   const [verificationVerified, setVerificationVerified] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
-  const [authError, setAuthError] = useState('');
+  const [authError, setAuthError] = useState(
+    () => (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('expired')
+      ? 'You were signed out because you had not used Palmtrent for a while. Please sign in again.'
+      : '')
+  );
   const [authSuccess, setAuthSuccess] = useState('');
   const [showForgotPassword, setShowForgotPassword] = useState(false);
   const [forgotEmail, setForgotEmail] = useState('');

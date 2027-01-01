@@ -1,4 +1,6 @@
 // API Service for Palmtrent Web
+import { clearSession, isSessionStale, markActive, SESSION_EXPIRED_PATH } from '../utils/session';
+
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api/v1';
 const DEFAULT_REQUEST_TIMEOUT_MS = Number(import.meta.env.VITE_API_TIMEOUT_MS || 20000);
 
@@ -14,8 +16,11 @@ export const resolveApiUrl = (url) => {
 
 // Token management
 const getToken = () => localStorage.getItem('palmtrent_token');
-const setToken = (token) => localStorage.setItem('palmtrent_token', token);
-const removeToken = () => localStorage.removeItem('palmtrent_token');
+const setToken = (token) => {
+  localStorage.setItem('palmtrent_token', token);
+  // A fresh sign-in starts the inactivity clock again.
+  markActive(true);
+};
 
 // User management
 const getUser = () => {
@@ -23,16 +28,14 @@ const getUser = () => {
   return user ? JSON.parse(user) : null;
 };
 const setUser = (user) => localStorage.setItem('palmtrent_user', JSON.stringify(user));
-const removeUser = () => localStorage.removeItem('palmtrent_user');
 
 // There is no /login route: the sign-in modal lives on the landing page and
 // opens when the URL carries ?login=1.
 const LOGIN_PATH = '/?login=1';
 
-const endSession = () => {
-  removeToken();
-  removeUser();
-  window.location.href = LOGIN_PATH;
+const endSession = (path = LOGIN_PATH) => {
+  clearSession();
+  window.location.href = path;
 };
 
 const authHeaders = () => {
@@ -60,6 +63,11 @@ export const downloadAuthorizedBlob = async (url) => {
 
 // Base fetch wrapper
 const apiFetch = async (endpoint, options = {}) => {
+  // A session left unused too long is not sent to the server at all.
+  if (isSessionStale()) {
+    endSession(SESSION_EXPIRED_PATH);
+    throw new Error('You were signed out after a period of inactivity. Please sign in again.');
+  }
   const token = getToken();
   const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...fetchOptions } = options;
   const controller = new AbortController();
@@ -178,12 +186,7 @@ export const authAPI = {
   }),
 
   logout: () => {
-    removeToken();
-    removeUser();
-    sessionStorage.removeItem('palmtrent_pending_payment_reference');
-    sessionStorage.removeItem('palmtrent_pending_booking_reference');
-    sessionStorage.removeItem('palmtrent_pending_payment_context');
-    sessionStorage.removeItem('palmtrent_pending_subscription_name');
+    clearSession();
     window.location.href = '/';
   },
 
