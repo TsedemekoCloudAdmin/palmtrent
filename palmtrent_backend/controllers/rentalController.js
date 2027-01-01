@@ -12,6 +12,7 @@ const {
   assertRentalOwnerCanList,
   getUsableRentalOwnerIds
 } = require('../services/flowControlService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 const TRAILER_FLEET_ITEM_TYPES = ['trailer', 'tractor_unit', 'truck', 'full_rig'];
 const VEHICLE_RENTAL_ITEM_TYPES = ['vehicle', 'small_vehicle', 'car'];
@@ -251,7 +252,7 @@ function assertRentalAccess(rental, user) {
     rental.renter?.toString?.() === userId ||
     rental.owner?._id?.toString?.() === userId ||
     rental.renter?._id?.toString?.() === userId ||
-    user.userType === 'admin';
+    isPlatformAdministrator(user);
 }
 
 function formatRentalTracking(rental) {
@@ -548,7 +549,7 @@ exports.confirmRentalPayment = async (req, res) => {
 
     // Only Palmtrent admins may confirm by hand. Renters and owners can only ask
     // the gateway for the real status, so an unpaid rental cannot be marked paid.
-    if (req.user.userType === 'admin') {
+    if (isPlatformAdministrator(req.user)) {
       const confirmed = await rentalPaymentService.confirmRentalPayment(paymentReference, {
         source: 'manual_confirmation',
         confirmedBy: req.user.id

@@ -7,6 +7,7 @@ const escrowService = require('../services/escrowService');
 const notificationService = require('../services/notificationService');
 const { finalizeUploadedFiles } = require('../services/uploadFinalizationService');
 const insurerClaimService = require('../services/insurerClaimService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 // Statuses after which a case no longer holds escrow or blocks a new claim
 const CLOSED_CLAIM_STATUSES = ['closed', 'withdrawn', 'rejected', 'paid', 'insurer_rejected'];
@@ -802,7 +803,7 @@ exports.getClaim = async (req, res) => {
     // Check access
     const isClaimant = idOf(claim.claimant?.user) === userId;
     const isRespondent = idOf(claim.respondent?.user) === userId;
-    const isAdmin = req.user.userType === 'admin';
+    const isAdmin = isPlatformAdministrator(req.user);
     const isBookingParty = Boolean(claim.booking) && canAccessBooking(claim.booking, userId);
 
     if (!isClaimant && !isRespondent && !isAdmin && !isBookingParty) {
@@ -894,7 +895,7 @@ exports.addCommunication = async (req, res) => {
 
     const isClaimant = claim.claimant.user.toString() === userId;
     const isRespondent = claim.respondent?.user?.toString() === userId;
-    const isAdmin = req.user.userType === 'admin';
+    const isAdmin = isPlatformAdministrator(req.user);
 
     if (!isClaimant && !isRespondent && !isAdmin) {
       return res.status(403).json({
@@ -1616,7 +1617,7 @@ exports.toPartyView = toPartyView;
 function insuranceAdminHandler(work, failureMessage) {
   return async (req, res) => {
     try {
-      if (req.user.userType !== 'admin') {
+      if (!isPlatformAdministrator(req.user)) {
         return res.status(403).json({ success: false, message: 'Admin access required' });
       }
       const claim = await InsuranceClaim.findById(req.params.claimId);
@@ -1658,7 +1659,7 @@ exports.adminRecordInsurerPayment = insuranceAdminHandler(recordInsurerPayment, 
 // Admin: preview the package that would be sent to the insurer
 exports.adminGetClaimPackage = async (req, res) => {
   try {
-    if (req.user.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({ success: false, message: 'Admin access required' });
     }
     const claim = await InsuranceClaim.findById(req.params.claimId);
@@ -1688,7 +1689,7 @@ exports.adminUpdateStatus = async (req, res) => {
     const { claimId } = req.params;
     const { status } = req.body;
 
-    if (req.user.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Admin access required'
@@ -1742,7 +1743,7 @@ exports.adminUpdateStatus = async (req, res) => {
 // Admin: Get all claims
 exports.adminGetClaims = async (req, res) => {
   try {
-    if (req.user.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Admin access required'

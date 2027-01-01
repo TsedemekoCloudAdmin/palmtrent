@@ -30,6 +30,10 @@ For `STORAGE_DRIVER=s3` or `STORAGE_DRIVER=r2`, also set `STORAGE_BUCKET`, `STOR
 
 ClicknPay/OpenAPI Africa is the primary hosted payment gateway, including EcoCash/OneMoney where enabled on that provider account. The Paynow direct rail remains available for dedicated EcoCash/OneMoney processing; set `ENABLE_PAYNOW_DIRECT_RAIL=true` and configure `PAYNOW_INTEGRATION_ID`, `PAYNOW_INTEGRATION_KEY`, `PAYNOW_RESULT_URL`, and `PAYNOW_RETURN_URL` only when that direct rail is intentionally used in production.
 
+## Emergency super user (optional)
+
+Set `SUPERUSER_EMAIL` and `SUPERUSER_PASSWORD` (at least 16 characters) or `SUPERUSER_PASSWORD_HASH` (a bcrypt hash) on Render to create an administrator that exists only in the environment. It signs in on the normal web sign-in form with main admin access, sessions last 8 hours, and every sign-in is written to the audit log as `super_user.login`. Changing or removing these variables ends all super user sessions immediately. Never set them on Vercel: the web build exposes its environment to every visitor.
+
 ## Health
 - `GET /api/v1/health`
 - `GET /api/v1/ops/readiness`

@@ -14,7 +14,7 @@ async function recordAudit({
   try {
     return await AuditLog.create({
       actor: actor?._id || actor?.id || actor,
-      actorType: actor?.userType || 'system',
+      actorType: actor?.isSuperUser ? 'super_user' : (actor?.userType || 'system'),
       action,
       entityType,
       entityId,

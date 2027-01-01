@@ -3,6 +3,7 @@ const InsurancePolicy = require('../models/InsurancePolicy');
 const InsuranceProvider = require('../models/InsuranceProvider');
 const { recordAudit } = require('../services/auditService');
 const monetizationService = require('../services/monetizationService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 // Fallbacks when a provider has no rate set (insurance doc: 8-10% new, 5% renewals)
 const DEFAULT_COMMISSION_RATES = { new: 0.10, renewal: 0.05 };
@@ -71,7 +72,7 @@ exports.issuePolicy = async (req, res) => {
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found' });
 
     const isOwner = booking.user?.toString() === req.user.id || booking.shipper?.toString() === req.user.id;
-    if (!isOwner && req.user.userType !== 'admin') {
+    if (!isOwner && !isPlatformAdministrator(req.user)) {
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
@@ -93,7 +94,7 @@ exports.issuePolicy = async (req, res) => {
     const cargoValue = booking.cargoDetails?.value || 0;
 
     // Premium and excess are priced by the server; only admins may override them
-    const isAdmin = req.user.userType === 'admin';
+    const isAdmin = isPlatformAdministrator(req.user);
     const quote = provider ? provider.getQuote(cargoValue, booking.cargoDetails?.type || 'general', coverageType) : null;
     if (provider && !quote && !isAdmin) {
       return res.status(400).json({ success: false, message: 'This provider does not cover this cargo.' });
@@ -157,7 +158,7 @@ exports.renewPolicy = async (req, res) => {
   try {
     const current = await InsurancePolicy.findById(req.params.id);
     if (!current) return res.status(404).json({ success: false, message: 'Policy not found' });
-    if (current.holder.toString() !== req.user.id && req.user.userType !== 'admin') {
+    if (current.holder.toString() !== req.user.id && !isPlatformAdministrator(req.user)) {
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
@@ -168,7 +169,7 @@ exports.renewPolicy = async (req, res) => {
     }
 
     // Premium is priced by Palmtrent: only admins may override it on renewal
-    const isAdmin = req.user.userType === 'admin';
+    const isAdmin = isPlatformAdministrator(req.user);
     const requestedPremium = Number(req.body.premium);
     const premium = isAdmin && req.body.premium !== undefined && Number.isFinite(requestedPremium) && requestedPremium >= 0
       ? requestedPremium
@@ -208,7 +209,7 @@ exports.renewPolicy = async (req, res) => {
 
 exports.getMyPolicies = async (req, res) => {
   try {
-    const query = req.user.userType === 'admin' ? {} : { holder: req.user.id };
+    const query = isPlatformAdministrator(req.user) ? {} : { holder: req.user.id };
     const policies = await InsurancePolicy.find(query).populate('booking', 'bookingReference').sort({ createdAt: -1 });
     res.json({ success: true, data: policies });
   } catch (error) {

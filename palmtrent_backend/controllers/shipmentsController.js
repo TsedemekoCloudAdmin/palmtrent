@@ -16,6 +16,7 @@ const { recordAudit } = require('../services/auditService');
 const { finalizeUploadedFiles } = require('../services/uploadFinalizationService');
 const podService = require('../services/podService');
 const notificationService = require('../services/notificationService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 const idOf = (value) => {
   if (!value) return null;
@@ -35,7 +36,7 @@ const getDriverIdForUser = async (user) => {
 // async and should be awaited.
 const canAccessShipment = async (shipment, user) => {
   if (!shipment || !user) return false;
-  if (user.userType === 'admin') return true;
+  if (isPlatformAdministrator(user)) return true;
   const userId = idOf(user._id || user.id);
   if ([shipment.shipper, shipment.transporter].some(party => idOf(party) === userId)) return true;
   if (user.userType === 'driver' && shipment.assignedDriver) {
@@ -49,7 +50,7 @@ const canAccessShipment = async (shipment, user) => {
 // assigned transporter, the assigned driver, or an admin — not the shipper.
 const canOperateShipment = async (shipment, user) => {
   if (!shipment || !user) return false;
-  if (user.userType === 'admin') return true;
+  if (isPlatformAdministrator(user)) return true;
   const userId = idOf(user._id || user.id);
   if (idOf(shipment.transporter) === userId) return true;
   if (user.userType === 'driver' && shipment.assignedDriver) {
@@ -60,7 +61,7 @@ const canOperateShipment = async (shipment, user) => {
 };
 
 const canReadShipment = (shipment, user) => {
-  if (user.userType === 'admin') return true;
+  if (isPlatformAdministrator(user)) return true;
   const userId = user._id?.toString() || user.id?.toString();
   return [shipment.shipper, shipment.transporter]
     .filter(Boolean)
@@ -532,7 +533,7 @@ exports.assignVehicle = async (req, res) => {
 
     const userId = idOf(req.user._id || req.user.id);
     const isTransporter = idOf(shipment.transporter) === userId;
-    if (req.user.userType !== 'admin' && !isTransporter) {
+    if (!isPlatformAdministrator(req.user) && !isTransporter) {
       return res.status(403).json({ success: false, message: 'Not authorized to assign a vehicle to this shipment' });
     }
 
@@ -597,7 +598,7 @@ exports.createShipment = async (req, res) => {
 
     // Shipments are created from paid or accepted bookings; this manual route is
     // for Palmtrent staff only
-    if (user.userType !== 'admin') {
+    if (!isPlatformAdministrator(user)) {
       return res.status(403).json({
         success: false,
         message: 'Shipments are created from bookings. Create a booking instead.'

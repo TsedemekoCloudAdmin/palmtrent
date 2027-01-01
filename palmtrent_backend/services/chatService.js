@@ -3,6 +3,7 @@ const Booking = require('../models/Booking');
 const ChatMessage = require('../models/ChatMessage');
 const Driver = require('../models/Driver');
 const Shipment = require('../models/Shipment');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 // Accepts either a Booking ObjectId or a bookingReference (e.g. "PT-mr56awe8-66TPLD"),
 // so callers that only hold a reference (driver flows) can still open the conversation.
@@ -24,7 +25,7 @@ const isParticipant = (booking, user) => {
     booking.user?.toString() === userId ||
     booking.transporter?.toString() === userId ||
     (user.corporateAccount && booking.corporateAccount?.toString() === user.corporateAccount.toString()) ||
-    user.userType === 'admin';
+    isPlatformAdministrator(user);
 };
 
 // The driver assigned to carry a booking's shipment is also a chat participant,

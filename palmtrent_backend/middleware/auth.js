@@ -1,5 +1,7 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const superUserService = require('../services/superUserService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 const platformRoleAliases = {
   main_admin: 'admin',
@@ -29,12 +31,8 @@ const isTokenIssuedBeforePasswordChange = (decoded, user) => {
 };
 
 // Clerks are platform staff for the courier desk only. Admin-console routes
-// (users, payments, integrations, monetization) need an administrator.
-const isPlatformAdministrator = (user) => {
-  if (!user) return false;
-  if (['main_admin', 'admin'].includes(user.platformRole)) return true;
-  return user.userType === 'admin' && user.platformRole !== 'clerk';
-};
+// (users, payments, integrations, monetization) need an administrator; the
+// rule lives in utils/platformAccess.js.
 
 const requirePlatformAdmin = (req, res, next) => {
   if (isPlatformAdministrator(req.user)) return next();
@@ -60,6 +58,20 @@ const protect = async (req, res, next) => {
 
     try {
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+      // The environment-only super user has no database record.
+      if (superUserService.isSuperUserId(decoded.id)) {
+        if (!superUserService.isValidSuperUserToken(decoded)) {
+          return res.status(401).json({
+            success: false,
+            code: 'SESSION_EXPIRED',
+            message: 'This super user session is no longer valid. Please sign in again.'
+          });
+        }
+        req.user = superUserService.buildSuperUser();
+        return next();
+      }
+
       const user = await User.findById(decoded.id);
 
       if (!user) {

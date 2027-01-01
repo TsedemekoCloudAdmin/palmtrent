@@ -41,6 +41,19 @@ const getPaymentMethodLabel = (method) => {
   }
 };
 
+// Rough share of the trip done, for the Dashboard's active job cards.
+const JOB_PROGRESS = {
+  matched: 10,
+  transporter_assigned: 10,
+  confirmed: 10,
+  en_route_pickup: 25,
+  pickup_started: 35,
+  picked_up: 45,
+  in_progress: 65,
+  in_transit: 65,
+  arrived_delivery: 90
+};
+
 const AUTHORITY_OPTIONS = [
   { value: 'Civil Registry', label: 'Civil Registry' },
   { value: 'CVR', label: 'CVR' },
@@ -369,7 +382,7 @@ const DashboardView = ({ timeRange, setTimeRange, setActiveTab }) => {
         }
 
         const [bookingsRes, activityRes] = await Promise.all([
-          adminAPI.getBookings({ status: 'in_transit,picked_up,accepted', limit: 5 }),
+          adminAPI.getBookings({ status: 'active', limit: 5 }),
           adminAPI.getAuditLogs({ limit: 5 })
         ]);
         if (bookingsRes.data) {
@@ -379,14 +392,15 @@ const DashboardView = ({ timeRange, setTimeRange, setActiveTab }) => {
             driver: b.transporter?.fullName || 'Pending',
             route: `${b.route?.pickup?.city || b.route?.pickup?.address || 'N/A'} → ${b.route?.delivery?.city || b.route?.delivery?.address || 'N/A'}`,
             status: b.status,
-            progress: b.status === 'in_transit' ? 50 : b.status === 'picked_up' ? 75 : 15,
+            progress: JOB_PROGRESS[b.status] ?? 10,
             eta: b.estimatedDelivery ? new Date(b.estimatedDelivery).toLocaleTimeString() : 'TBD'
           })));
         }
         setRecentActivity((activityRes.data || []).map(log => ({
           time: log.createdAt ? new Date(log.createdAt).toLocaleString() : '',
           event: log.action,
-          user: log.actor?.fullName || log.actor?.email || 'System',
+          // The emergency super user has no database record to populate.
+          user: log.actorType === 'super_user' ? 'Super user (emergency)' : (log.actor?.fullName || log.actor?.email || 'System'),
           type: String(log.entityType || 'audit').toLowerCase()
         })));
 
@@ -1380,6 +1394,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
 
                 <label>Temporary Password</label>
                 <input type="password" value={createUserForm.password} onChange={(event) => updateCreateUserForm('password', event.target.value)} />
+                <small>At least 8 characters. They must replace it with their own password the first time they sign in.</small>
 
                 <label>Platform Access</label>
                 <select value={createUserForm.platformRole} onChange={(event) => updateCreateUserForm('platformRole', event.target.value)}>
@@ -6314,8 +6329,7 @@ const SettingsView = () => {
     },
     notifications: {
       email: true,
-      sms: true,
-      whatsapp: true
+      smsAlerts: false
     }
   });
   const [savingPreferences, setSavingPreferences] = useState(false);
@@ -6339,8 +6353,7 @@ const SettingsView = () => {
         },
         notifications: {
           email: data.notifications?.email !== false,
-          sms: data.notifications?.sms !== false,
-          whatsapp: data.notifications?.whatsapp !== false
+          smsAlerts: data.notifications?.smsAlerts === true
         }
       });
     } catch (error) {
@@ -6556,10 +6569,11 @@ const SettingsView = () => {
           {activeSettingsTab === 'preferences' && (
             <>
           <div className="settings-section">
-            <h3>Notifications</h3>
+            <h3>Admin alerts</h3>
+            <p>Alerts about failed pre-trip checks, safety alerts, overdue corporate invoices and failed courier deliveries. They always appear in the app; choose where else you receive them. These settings are yours only.</p>
             <div className="settings-toggle-list">
               <div className="toggle-item">
-                <span>Email Notifications</span>
+                <span>Email me admin alerts</span>
                 <input
                   type="checkbox"
                   checked={preferences.notifications.email}
@@ -6567,19 +6581,11 @@ const SettingsView = () => {
                 />
               </div>
               <div className="toggle-item">
-                <span>SMS Notifications</span>
+                <span>Text (SMS) me admin alerts</span>
                 <input
                   type="checkbox"
-                  checked={preferences.notifications.sms}
-                  onChange={event => updateNotificationPreference('sms', event.target.checked)}
-                />
-              </div>
-              <div className="toggle-item">
-                <span>WhatsApp Notifications</span>
-                <input
-                  type="checkbox"
-                  checked={preferences.notifications.whatsapp}
-                  onChange={event => updateNotificationPreference('whatsapp', event.target.checked)}
+                  checked={preferences.notifications.smsAlerts}
+                  onChange={event => updateNotificationPreference('smsAlerts', event.target.checked)}
                 />
               </div>
             </div>

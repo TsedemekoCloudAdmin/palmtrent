@@ -573,9 +573,56 @@ class NotificationService {
   }
 
   async notifyRole(userType, type, title, body, data = {}) {
+    if (userType === 'admin') return this.notifyAdmins(type, title, body, data);
     const User = require('../models/User');
     const users = await User.find({ userType, status: 'active' }).select('_id');
     return Promise.allSettled(users.map(user => this.notify(user._id, type, title, body, data)));
+  }
+
+  /**
+   * Alert every active Palmtrent administrator: in-app and push always, plus
+   * email and SMS as each admin chose in Settings > Preferences. Administrators
+   * are found by Platform Access, not only by Primary Role, and clerks are left
+   * out.
+   */
+  async notifyAdmins(type, title, body, data = {}) {
+    const User = require('../models/User');
+    const AdminPreference = require('../models/AdminPreference');
+    const admins = await User.find({
+      status: 'active',
+      $or: [
+        { platformRole: { $in: ['main_admin', 'admin'] } },
+        { userType: 'admin', platformRole: { $ne: 'clerk' } }
+      ]
+    }).select('_id email phone');
+
+    const ids = admins.map(admin => admin._id);
+    const preferences = ids.length
+      ? await AdminPreference.find({ user: { $in: ids } }).select('user notifications').lean()
+      : [];
+    const byUser = new Map(preferences.map(pref => [String(pref.user), pref.notifications || {}]));
+
+    return Promise.allSettled(admins.map(async (admin) => {
+      await this.notify(admin._id, type, title, body, data);
+      const pref = byUser.get(String(admin._id)) || {};
+
+      if (pref.email !== false && admin.email) {
+        try {
+          await this.sendEmail({ to: admin.email, subject: `Palmtrent admin alert: ${title}`, text: body });
+        } catch (error) {
+          console.error('Admin alert email failed:', error.message);
+        }
+      }
+
+      if (pref.smsAlerts === true && admin.phone) {
+        try {
+          const { sendSMS } = require('../utils/sendSMS');
+          await sendSMS(admin.phone, `Palmtrent admin alert: ${title}. ${body}`.slice(0, 480));
+        } catch (error) {
+          console.error('Admin alert SMS failed:', error.message);
+        }
+      }
+    }));
   }
 
   async notifyBookingEvent(booking, eventType, extraData = {}) {

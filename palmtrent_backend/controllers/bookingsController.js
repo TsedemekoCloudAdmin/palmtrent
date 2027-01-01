@@ -27,6 +27,7 @@ const {
   releaseCorporateCredit,
   releaseIdleVehicles
 } = require('../services/flowControlService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 // Get all bookings for current user - Merged
 exports.getAllBookings = async (req, res) => {
@@ -96,7 +97,7 @@ exports.getBookingById = async (req, res) => {
       booking.shipper?.toString?.() === req.user.id ||
       booking.transporter?._id?.toString() === req.user.id ||
       (req.user.corporateAccount && booking.corporateAccount?.toString() === req.user.corporateAccount.toString()) ||
-      req.user.userType === 'admin';
+      isPlatformAdministrator(req.user);
 
     if (!isOwner) {
       return res.status(403).json({
@@ -130,7 +131,7 @@ const userOwnsBooking = (booking, user) => {
     String(booking.shipper || '') === userId ||
     String(booking.transporter?._id || booking.transporter || '') === userId ||
     (user.corporateAccount && String(booking.corporateAccount || '') === String(user.corporateAccount)) ||
-    user.userType === 'admin';
+    isPlatformAdministrator(user);
 };
 
 // Commission remittance for cash jobs. The transporter collects the fare in cash
@@ -1049,7 +1050,7 @@ exports.cancelBooking = async (req, res) => {
       String(booking.user || ''),
       String(booking.shipper || '')
     ].includes(requesterId);
-    const isAdmin = req.user.userType === 'admin';
+    const isAdmin = isPlatformAdministrator(req.user);
 
     // Transporters can withdraw before they have physically started pickup.
     const transporterCancellableStatuses = [
@@ -1280,12 +1281,30 @@ exports.calculatePricing = async (req, res) => {
 };
 
 // Admin endpoint to update pricing configuration
+// Dotted paths whose values differ between two plain objects.
+const listChangedFields = (before, after, prefix = '') => {
+  const keys = new Set([...Object.keys(before || {}), ...Object.keys(after || {})]);
+  const changed = [];
+  keys.forEach((key) => {
+    const a = before?.[key];
+    const b = after?.[key];
+    const path = prefix ? `${prefix}.${key}` : key;
+    const isObject = (value) => value && typeof value === 'object' && !Array.isArray(value);
+    if (isObject(a) && isObject(b)) {
+      changed.push(...listChangedFields(a, b, path));
+    } else if (JSON.stringify(a) !== JSON.stringify(b)) {
+      changed.push(path);
+    }
+  });
+  return changed;
+};
+
 exports.updatePricingConfig = async (req, res) => {
   try {
     const PricingConfig = require('../models/PricingConfig');
     
     // Only admins should access this
-    if (req.user.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Not authorized to update pricing configuration'
@@ -1297,7 +1316,13 @@ exports.updatePricingConfig = async (req, res) => {
     updates.updatedBy = req.user.id;
     
     let config = await PricingConfig.findOne({ active: true });
-    
+    const sections = Object.keys(updates).filter(key => !['lastUpdated', 'updatedBy'].includes(key));
+    const snapshot = (doc) => {
+      const plain = doc ? (typeof doc.toObject === 'function' ? doc.toObject() : doc) : {};
+      return Object.fromEntries(sections.map(key => [key, plain[key] === undefined ? null : JSON.parse(JSON.stringify(plain[key]))]));
+    };
+    const before = snapshot(config);
+
     if (!config) {
       config = await PricingConfig.create({
         ...updates,
@@ -1308,7 +1333,25 @@ exports.updatePricingConfig = async (req, res) => {
       Object.assign(config, updates);
       await config.save();
     }
-    
+
+    // Pricing changes every new quote, so each save is kept in the audit log
+    // with the fields that changed and their old and new values.
+    const after = snapshot(config);
+    const changedFields = listChangedFields(before, after);
+    if (changedFields.length) {
+      await recordAudit({
+        actor: req.user,
+        action: 'pricing.updated',
+        entityType: 'PricingConfig',
+        entityId: config._id,
+        entityRef: config.configName || 'default',
+        before,
+        after,
+        metadata: { changedFields },
+        req
+      });
+    }
+
     res.status(200).json({
       success: true,
       message: 'Pricing configuration updated successfully',

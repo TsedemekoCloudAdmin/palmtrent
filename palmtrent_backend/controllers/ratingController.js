@@ -3,6 +3,7 @@ const Rating = require('../models/Rating');
 const Booking = require('../models/Booking');
 const User = require('../models/User');
 const mongoose = require('mongoose');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 const isValidId = (value) => mongoose.Types.ObjectId.isValid(String(value || ''));
 const idOf = (value) => (value?._id || value)?.toString?.();
@@ -10,7 +11,7 @@ const idOf = (value) => (value?._id || value)?.toString?.();
 // Booking parties (shipper/owner and transporter) and admins may read its ratings
 const isBookingParty = (booking, user) => {
   const userId = String(user.id || user._id);
-  return user.userType === 'admin' ||
+  return isPlatformAdministrator(user) ||
     [booking.user, booking.shipper, booking.transporter].some(party => idOf(party) === userId);
 };
 
@@ -19,7 +20,7 @@ const isBookingParty = (booking, user) => {
 const hidePrivateReviewText = (rating, viewer) => {
   const plain = rating.toObject ? rating.toObject() : { ...rating };
   const viewerId = String(viewer.id || viewer._id);
-  const canSee = viewer.userType === 'admin' || idOf(plain.ratee?.user) === viewerId || idOf(plain.rater?.user) === viewerId;
+  const canSee = isPlatformAdministrator(viewer) || idOf(plain.ratee?.user) === viewerId || idOf(plain.rater?.user) === viewerId;
   if (plain.review && plain.review.isPublic === false && !canSee) {
     plain.review = { ...plain.review, text: '' };
   }
@@ -346,7 +347,7 @@ exports.flagRating = async (req, res) => {
     // Only the two parties (or staff) may flag; a flag from a party queues the
     // rating for review but does not hide it, or a rated user could remove
     // every bad review of themselves by flagging it
-    const isAdmin = req.user.userType === 'admin';
+    const isAdmin = isPlatformAdministrator(req.user);
     const isParty = [idOf(rating.rater?.user), idOf(rating.ratee?.user)].includes(String(userId));
     if (!isAdmin && !isParty) {
       return res.status(403).json({ success: false, message: 'Only the people on this booking can flag its rating' });

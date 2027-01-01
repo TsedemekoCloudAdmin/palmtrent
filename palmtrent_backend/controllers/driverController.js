@@ -7,18 +7,19 @@ const { canAccessRentalOwnerResource, getRentalOwnerScopeId } = require('../serv
 const { generateRandomToken } = require('../utils/generateCode');
 const { sendSMS } = require('../utils/sendSMS');
 const { normalizeZimbabwePhone } = require('../utils/phone');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 const publicDriverFields = 'fullName phone email address licenseClass experience specialization employmentType status availability marketplace rating performance currentLocation updatedAt user';
 
 function canAccessDriver(driver, user) {
   const userId = String(user._id || user.id);
-  return canAccessRentalOwnerResource(user, driver.owner) || String(driver.user || '') === userId || user.userType === 'admin';
+  return canAccessRentalOwnerResource(user, driver.owner) || String(driver.user || '') === userId || isPlatformAdministrator(user);
 }
 
 // Roster changes (editing, removing) belong to the fleet that owns the record.
 // A linked driver manages their own profile through /drivers/me instead.
 function canManageDriverRecord(driver, user) {
-  return canAccessRentalOwnerResource(user, driver.owner) || user.userType === 'admin';
+  return canAccessRentalOwnerResource(user, driver.owner) || isPlatformAdministrator(user);
 }
 
 const DRIVER_STATUSES = ['available', 'on_duty', 'on_leave', 'suspended', 'inactive'];

@@ -2,6 +2,7 @@ const SupportTicket = require('../models/SupportTicket');
 const Booking = require('../models/Booking');
 const { recordAudit } = require('../services/auditService');
 const notificationService = require('../services/notificationService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 const VALID_CATEGORIES = new Set(['general', 'booking', 'payment', 'technical', 'account', 'safety', 'dispute', 'other']);
 const VALID_STATUSES = new Set(['open', 'pending', 'resolved', 'closed']);
@@ -25,7 +26,7 @@ function normalizeSource(source) {
 }
 
 function isSupportStaff(user) {
-  return user?.userType === 'admin';
+  return isPlatformAdministrator(user);
 }
 
 // Internal notes are staff-only; strip them (and anything about them) before
@@ -39,7 +40,7 @@ function toRequesterView(ticket, user) {
 }
 
 function canAccessTicket(ticket, user) {
-  return user.userType === 'admin' || ticket.requester?.toString?.() === user.id || ticket.requester?._id?.toString?.() === user.id;
+  return isPlatformAdministrator(user) || ticket.requester?.toString?.() === user.id || ticket.requester?._id?.toString?.() === user.id;
 }
 
 async function assertBookingAccess(bookingId, user) {
@@ -53,7 +54,7 @@ async function assertBookingAccess(bookingId, user) {
   }
 
   const userId = user.id;
-  const canAccess = user.userType === 'admin' ||
+  const canAccess = isPlatformAdministrator(user) ||
     booking.user?.toString?.() === userId ||
     booking.user?._id?.toString?.() === userId ||
     booking.shipper?.toString?.() === userId ||
@@ -144,7 +145,7 @@ exports.getMyTickets = async (req, res) => {
     const { status } = req.query;
     const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
     const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 20));
-    const query = req.user.userType === 'admin' ? {} : { requester: req.user.id };
+    const query = isPlatformAdministrator(req.user) ? {} : { requester: req.user.id };
     if (status && status !== 'all') {
       if (!VALID_STATUSES.has(status)) {
         return res.status(400).json({ success: false, message: 'Invalid ticket status' });
@@ -205,11 +206,11 @@ exports.addReply = async (req, res) => {
     if (!canAccessTicket(ticket, req.user)) {
       return res.status(403).json({ success: false, message: 'Not authorized to update this ticket' });
     }
-    if (internal && req.user.userType !== 'admin') {
+    if (internal && !isPlatformAdministrator(req.user)) {
       return res.status(403).json({ success: false, message: 'Only admins can add internal notes' });
     }
 
-    const isInternal = req.user.userType === 'admin' ? Boolean(internal) : false;
+    const isInternal = isPlatformAdministrator(req.user) ? Boolean(internal) : false;
     ticket.conversation.push({
       author: req.user.id,
       authorRole: req.user.userType,
@@ -219,7 +220,7 @@ exports.addReply = async (req, res) => {
     // An internal note is invisible to the requester, so it must not move the
     // ticket's visible status either.
     if (!isInternal) {
-      ticket.status = req.user.userType === 'admin' ? 'pending' : 'open';
+      ticket.status = isPlatformAdministrator(req.user) ? 'pending' : 'open';
     }
     await ticket.save();
 
@@ -234,7 +235,7 @@ exports.addReply = async (req, res) => {
     });
 
     const requesterId = ticket.requester?._id?.toString?.() || ticket.requester?.toString?.();
-    if (req.user.userType === 'admin' && !isInternal && requesterId && requesterId !== req.user.id) {
+    if (isPlatformAdministrator(req.user) && !isInternal && requesterId && requesterId !== req.user.id) {
       notificationService.notify(
         requesterId,
         'system_message',
@@ -252,7 +253,7 @@ exports.addReply = async (req, res) => {
 
 exports.updateTicket = async (req, res) => {
   try {
-    if (req.user.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({ success: false, message: 'Admin access required' });
     }
 

@@ -1,3 +1,4 @@
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 // Incident reporting rules (Safety & Compliance 11.1 "Incident Reporting" and 11.5 "Safety Reporting").
 // Pure helpers only: no model requires, so the SafetyReport model can import the type list.
 
@@ -204,7 +205,7 @@ function claimGuidanceFor(incidentType, booking) {
 }
 
 function isAdmin(user) {
-  return user?.userType === 'admin';
+  return isPlatformAdministrator(user);
 }
 
 // What a viewer may see of a report. Admins see everything. The reporter sees their own report

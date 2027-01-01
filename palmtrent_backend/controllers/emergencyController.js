@@ -26,6 +26,7 @@ const {
 } = require('../services/roadsideQuoteService');
 const { sendSMS } = require('../utils/sendSMS');
 const axios = require('axios');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 // Roadside assistance broadcasts to nearby roadside responders (tow, recovery, mechanic).
 const ROADSIDE_TYPES = new Set(['breakdown', 'vehicle_recovery', 'roadside_assistance']);
@@ -41,7 +42,7 @@ const toIdString = (value) => {
 };
 
 function isPlatformStaff(user) {
-  return user?.userType === 'admin' ||
+  return isPlatformAdministrator(user) ||
     user?.userType === 'clerk' ||
     user?.isPlatformStaff === true ||
     ['main_admin', 'admin', 'clerk'].includes(user?.platformRole);
@@ -547,7 +548,7 @@ exports.getEmergencyHistory = async (req, res) => {
 exports.getEmergencyDecisions = async (req, res) => {
   try {
     const activeStatuses = ['triggered', 'acknowledged', 'responding', 'on_scene'];
-    const isAdmin = req.user?.role === 'admin' || req.user?.userType === 'admin';
+    const isAdmin = req.user?.role === 'admin' || isPlatformAdministrator(req.user);
     const query = { status: { $in: activeStatuses } };
 
     if (!isAdmin) {
@@ -1082,7 +1083,7 @@ exports.createEmergencyPayment = async (req, res) => {
       return res.status(404).json({ success: false, message: 'SOS request not found' });
     }
 
-    const isAdmin = req.user?.role === 'admin' || req.user?.userType === 'admin';
+    const isAdmin = req.user?.role === 'admin' || isPlatformAdministrator(req.user);
     const isRequester = String(emergency.triggeredBy) === String(req.user.id);
     const authority = await resolveEmergencyPaymentAuthority(emergency, req.user);
     if (!isRequester && !isAdmin && !authority.isTransporter && paymentSource !== 'freight_allocation') {
@@ -1749,7 +1750,7 @@ async function notifyParty(emergency, party, partyType, triggeredByUser = null) 
 }
 
 async function resolveEmergencyPaymentAuthority(emergency, user) {
-  const isAdmin = user?.role === 'admin' || user?.userType === 'admin';
+  const isAdmin = user?.role === 'admin' || isPlatformAdministrator(user);
   const isRequester = String(emergency.triggeredBy || '') === String(user.id || user._id);
   const populated = await Emergency.findById(emergency._id)
     .populate({

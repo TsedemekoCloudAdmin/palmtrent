@@ -1,5 +1,6 @@
 // controllers/documentExpiryController.js
 const documentExpiryService = require('../services/documentExpiryService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 /**
  * Run document expiry check (admin/cron endpoint)
@@ -14,7 +15,7 @@ exports.runExpiryCheck = async (req, res) => {
     );
 
     // Only allow admin or authenticated job runners with the configured key.
-    if (req.user?.userType !== 'admin' && !isInternalCall) {
+    if (!isPlatformAdministrator(req.user) && !isInternalCall) {
       return res.status(403).json({
         success: false,
         message: 'Admin access required'
@@ -80,7 +81,7 @@ exports.getUserDocumentSummary = async (req, res) => {
     const { userId } = req.params;
 
     // Only allow admin
-    if (req.user?.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Admin access required'
@@ -117,7 +118,7 @@ exports.getUserDocumentSummary = async (req, res) => {
 exports.getExpiringDocumentsDashboard = async (req, res) => {
   try {
     // Only allow admin
-    if (req.user?.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Admin access required'

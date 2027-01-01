@@ -108,6 +108,11 @@ function getPlaceholderEnv({ production = process.env.NODE_ENV === 'production' 
 function getConfigurationWarnings({ production = process.env.NODE_ENV === 'production' } = {}) {
   const warnings = [];
 
+  // Emergency super user (services/superUserService.js): set up but unusable.
+  if (process.env.SUPERUSER_EMAIL && !process.env.SUPERUSER_PASSWORD_HASH && String(process.env.SUPERUSER_PASSWORD || '').length < 16) {
+    warnings.push('SUPERUSER_EMAIL is set but the super user is disabled: set SUPERUSER_PASSWORD_HASH, or SUPERUSER_PASSWORD with at least 16 characters.');
+  }
+
   if (production) {
     if (process.env.DISABLE_SMS_DELIVERY === 'true') {
       warnings.push('DISABLE_SMS_DELIVERY=true. SMS delivery and phone verification are bypassed for testing only.');

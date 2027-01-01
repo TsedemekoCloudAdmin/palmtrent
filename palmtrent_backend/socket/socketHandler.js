@@ -10,6 +10,7 @@ const chatService = require('../services/chatService');
 const notificationService = require('../services/notificationService');
 const { assertBookingTransition } = require('../services/flowControlService');
 const { isTokenIssuedBeforePasswordChange } = require('../middleware/auth');
+const superUserService = require('../services/superUserService');
 
 // Store active connections
 const connections = new Map();
@@ -98,6 +99,15 @@ const setupSocketHandler = (io) => {
       }
 
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+      if (superUserService.isSuperUserId(decoded.id)) {
+        if (!superUserService.isValidSuperUserToken(decoded)) {
+          return next(new Error('Token is no longer valid; please sign in again'));
+        }
+        socket.user = superUserService.buildSuperUser();
+        return next();
+      }
+
       const user = await User.findById(decoded.id).select('-password');
 
       if (!user) {

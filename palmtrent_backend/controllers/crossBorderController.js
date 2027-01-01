@@ -9,6 +9,7 @@ const locationAddress = (location) => location?.address || (typeof location === 
 
 // Booking.crossBorder.requiredDocuments only has flags for these four documents
 const { LEGACY_REQUIRED_FLAGS, getCrossBorderCompliance } = require('../services/crossBorderComplianceService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 const LEGACY_DOCUMENT_KEYS = { certificateOfOrigin: 'certificateOrigin' };
 
 // Stable key for a destination document: its `key`, else the camel-cased name
@@ -593,7 +594,7 @@ exports.uploadBookingDocument = async (req, res) => {
 
     const canAccess = booking.shipper?.toString() === req.user.id ||
       booking.user?.toString() === req.user.id ||
-      req.user.userType === 'admin';
+      isPlatformAdministrator(req.user);
     if (!canAccess) {
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
@@ -647,7 +648,7 @@ exports.getBookingCompliance = async (req, res) => {
     const canAccess = booking.shipper?.toString() === req.user.id ||
       booking.user?.toString() === req.user.id ||
       booking.transporter?.toString() === req.user.id ||
-      req.user.userType === 'admin';
+      isPlatformAdministrator(req.user);
     if (!canAccess) {
       return res.status(403).json({ success: false, message: 'Not authorized' });
     }
@@ -668,7 +669,7 @@ exports.getBookingCompliance = async (req, res) => {
 
 exports.reviewBookingDocument = async (req, res) => {
   try {
-    if (req.user.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({ success: false, message: 'Admin access required' });
     }
 

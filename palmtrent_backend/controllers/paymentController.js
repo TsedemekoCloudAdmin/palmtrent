@@ -23,6 +23,7 @@ const {
   canRecordEscrowCashCollection,
   isAdmin
 } = require('../services/resourceAccessService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 const notAuthorized = (res, message = 'Not authorized to access this resource') => {
   return res.status(403).json({ success: false, message });
@@ -1357,7 +1358,7 @@ exports.adminReleaseFunds = async (req, res) => {
     const { escrowId } = req.params;
 
     // Check admin role
-    if (req.user.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Admin access required'
@@ -1389,7 +1390,7 @@ exports.adminReleaseFunds = async (req, res) => {
 // Admin: Process all escrow releases whose grace periods have elapsed
 exports.adminProcessScheduledReleases = async (req, res) => {
   try {
-    if (req.user.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Admin access required'
@@ -1424,7 +1425,7 @@ exports.adminResolveDispute = async (req, res) => {
     const { resolution, resolvedInFavorOf, splitPercentage } = req.body;
 
     // Check admin role
-    if (req.user.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Admin access required'
@@ -1470,7 +1471,7 @@ exports.adminResolveDispute = async (req, res) => {
 exports.adminGetEscrowSummary = async (req, res) => {
   try {
     // Check admin role
-    if (req.user.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Admin access required'

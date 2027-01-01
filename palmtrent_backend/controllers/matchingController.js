@@ -19,10 +19,11 @@ const {
 } = require('../services/flowControlService');
 const { claimBookingForTransporter } = require('../services/jobClaimService');
 const { isCashCollectionBooking } = require('../services/cashCommissionService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 // The booking's owner (shipper/user) or an admin may run matching on it
 const canManageMatching = (booking, user) =>
-  user.userType === 'admin' || matchingService.bookingBelongsToUser(booking, user._id || user.id);
+  isPlatformAdministrator(user) || matchingService.bookingBelongsToUser(booking, user._id || user.id);
 
 /**
  * Manually trigger transporter matching for a booking

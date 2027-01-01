@@ -10,6 +10,53 @@ const { sendVerificationSMS } = require('../utils/sendSMS');
 const { sendPasswordResetEmail } = require('../utils/sendEmail');
 const { isSmsDeliveryDisabled } = require('../utils/smsSettings');
 const { normalizeZimbabwePhone } = require('../utils/phone');
+const superUserService = require('../services/superUserService');
+const { recordAudit } = require('../services/auditService');
+
+// The super user lives in the server environment; its details can only be
+// changed there.
+const superUserNotSupported = (res) => res.status(400).json({
+  success: false,
+  code: 'SUPER_USER_READ_ONLY',
+  message: 'The super user account is managed in the server environment settings and cannot be changed here.'
+});
+
+// Sign-in for the environment-only super user. Same answers as a normal
+// sign-in, so the response does not reveal that the account exists.
+const loginSuperUser = async (req, res, password) => {
+  const result = await superUserService.verifySuperUserPassword(password);
+  if (result.locked) {
+    return res.status(429).json({
+      success: false,
+      code: 'ACCOUNT_LOCKED',
+      message: `Too many failed sign-in attempts. Try again in ${result.locked} minute${result.locked === 1 ? '' : 's'} or reset your password.`
+    });
+  }
+  if (!result.ok) {
+    console.warn(`[super user] failed sign-in from ${req.ip}`);
+    return res.status(401).json({ success: false, message: 'Invalid credentials' });
+  }
+
+  const user = superUserService.buildSuperUser();
+  const token = superUserService.generateSuperUserToken();
+  console.warn(`[super user] signed in from ${req.ip}`);
+  await recordAudit({
+    actor: user,
+    action: 'super_user.login',
+    entityType: 'User',
+    entityId: user._id,
+    entityRef: 'super user',
+    req
+  });
+
+  return res.json({
+    success: true,
+    message: 'Login successful',
+    user,
+    token,
+    data: { user, token }
+  });
+};
 
 const MAX_FAILED_LOGINS = 10;
 const LOGIN_LOCK_MS = 15 * 60 * 1000;
@@ -66,6 +113,10 @@ const register = async (req, res) => {
     const { fullName, phone, password, userType } = req.body;
     const email = String(req.body.email || '').trim().toLowerCase();
     const normalizedPhone = normalizeZimbabwePhone(phone);
+
+    if (superUserService.isSuperUserEmail(email)) {
+      return res.status(400).json({ success: false, message: 'Email address is already registered' });
+    }
 
     // Check if user already exists
     const existingUser = await User.findOne({
@@ -234,6 +285,10 @@ const login = async (req, res) => {
         success: false,
         message: 'Enter your email or mobile number to sign in.'
       });
+    }
+
+    if (loginQuery.email && superUserService.isSuperUserEmail(loginQuery.email)) {
+      return loginSuperUser(req, res, password);
     }
 
     // Find user and include password for comparison
@@ -437,7 +492,7 @@ const resetPassword = async (req, res) => {
 // Get current user
 const getMe = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id);
+    const user = req.user?.isSuperUser ? req.user : await User.findById(req.user.id);
 
     res.json({
       success: true,
@@ -458,6 +513,7 @@ const getMe = async (req, res) => {
 // Change password (for logged in users)
 const changePassword = async (req, res) => {
   try {
+    if (req.user?.isSuperUser) return superUserNotSupported(res);
     const { currentPassword, newPassword } = req.body;
 
     if (!currentPassword || !newPassword) {
@@ -531,6 +587,7 @@ const changePassword = async (req, res) => {
 // Update user profile
 const updateProfile = async (req, res) => {
   try {
+    if (req.user?.isSuperUser) return superUserNotSupported(res);
     const { fullName, email, phone, companyName, address, preferences } = req.body;
     const updates = {};
 
@@ -598,6 +655,7 @@ const updateProfile = async (req, res) => {
 // Get user activity history
 const getActivityHistory = async (req, res) => {
   try {
+    if (req.user?.isSuperUser) return superUserNotSupported(res);
     const userId = req.user.id;
     const userType = req.user.userType;
     const { page = 1, limit = 20 } = req.query;
@@ -777,6 +835,7 @@ const getActivityHistory = async (req, res) => {
 // log in until reactivated, but their data is retained.
 const deactivateAccount = async (req, res) => {
   try {
+    if (req.user?.isSuperUser) return superUserNotSupported(res);
     const user = await User.findById(req.user.id);
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
@@ -801,6 +860,7 @@ const deactivateAccount = async (req, res) => {
 // account password as identity verification.
 const deleteAccount = async (req, res) => {
   try {
+    if (req.user?.isSuperUser) return superUserNotSupported(res);
     const { password } = req.body;
     if (!password) {
       return res.status(400).json({ success: false, message: 'Your password is required to delete your account.' });
@@ -844,6 +904,7 @@ const deleteAccount = async (req, res) => {
 // Export the current user's personal data (profile + activity) as JSON for download.
 const exportMyData = async (req, res) => {
   try {
+    if (req.user?.isSuperUser) return superUserNotSupported(res);
     const Booking = require('../models/Booking');
     const Payment = require('../models/Payment');
     const Rating = require('../models/Rating');
@@ -883,6 +944,7 @@ const exportMyData = async (req, res) => {
 // can deliver targeted push notifications to this specific device/user.
 const registerDevice = async (req, res) => {
   try {
+    if (req.user?.isSuperUser) return superUserNotSupported(res);
     const { expoPushToken, fcmToken, platform, deviceInfo } = req.body;
 
     if (!expoPushToken && !fcmToken) {

@@ -4,6 +4,7 @@ const Booking = require('../models/Booking');
 const Shipment = require('../models/Shipment');
 const CourierShipment = require('../models/CourierShipment');
 const { protect } = require('../middleware/auth');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 const getDriverIdForUser = async (user) => {
   const Driver = require('../models/Driver');
@@ -134,7 +135,7 @@ router.get('/:trackingId', protect, async (req, res) => {
     const booking = data.booking;
     const shipment = data.shipment;
     const userId = req.user.id;
-    let hasAccess = req.user.userType === 'admin' ||
+    let hasAccess = isPlatformAdministrator(req.user) ||
       booking?.shipper?.toString?.() === userId ||
       booking?.user?.toString?.() === userId ||
       booking?.transporter?._id?.toString?.() === userId ||

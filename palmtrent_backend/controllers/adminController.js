@@ -188,7 +188,7 @@ exports.getDashboardStats = async (req, res) => {
     // Booking statistics
     const totalBookings = await Booking.countDocuments();
     const activeBookings = await Booking.countDocuments({
-      status: { $in: ['pending', 'accepted', 'in_transit', 'picked_up'] }
+      status: { $in: ACTIVE_JOB_STATUSES }
     });
     const completedBookings = await Booking.countDocuments({ status: 'delivered' });
     const bookingsThisMonth = await Booking.countDocuments({ createdAt: { $gte: startOfMonth } });
@@ -440,7 +440,10 @@ exports.createUser = async (req, res) => {
       isPlatformStaff: Boolean(safePlatformRole || ['admin', 'clerk'].includes(safeUserType)),
       status,
       isActive: status === 'active',
-      governmentId
+      governmentId,
+      // The admin chose this password for someone else: it is temporary, so the
+      // new user must replace it before using anything.
+      mustChangePassword: true
     });
 
     await recordAudit({
@@ -990,6 +993,27 @@ exports.getAuditLogs = async (req, res) => {
 // @desc    Get all bookings for admin
 // @route   GET /api/v1/admin/bookings
 // @access  Private/Admin
+// A job is "active" once a transporter has it and until it is delivered. The
+// old list (pending/accepted/in_transit/picked_up) missed most of the statuses
+// a booking actually passes through, and "accepted" is not one of them.
+const ACTIVE_JOB_STATUSES = [
+  'matched', 'transporter_assigned', 'confirmed', 'en_route_pickup', 'pickup_started',
+  'picked_up', 'in_progress', 'in_transit', 'arrived_delivery'
+];
+exports.ACTIVE_JOB_STATUSES = ACTIVE_JOB_STATUSES;
+
+// ?status= takes one status, several separated by commas, or "active".
+const bookingStatusFilter = (status) => {
+  const wanted = String(status || '')
+    .split(',')
+    .map(item => item.trim())
+    .filter(Boolean)
+    .flatMap(item => (item === 'active' ? ACTIVE_JOB_STATUSES : [item]));
+  const unique = [...new Set(wanted)];
+  if (!unique.length) return null;
+  return unique.length === 1 ? unique[0] : { $in: unique };
+};
+
 exports.getBookings = async (req, res) => {
   try {
     const { status, search, startDate, endDate, userId, page: rawPage = 1, limit: rawLimit = 20, sort = '-createdAt' } = req.query;
@@ -999,7 +1023,8 @@ exports.getBookings = async (req, res) => {
     let query = {};
 
     if (status && status !== 'all') {
-      query.status = status;
+      const statusFilter = bookingStatusFilter(status);
+      if (statusFilter) query.status = statusFilter;
     }
 
     const andConditions = [];
@@ -1662,8 +1687,7 @@ exports.updatePreferences = async (req, res) => {
       },
       notifications: {
         email: notifications.email !== false,
-        sms: notifications.sms !== false,
-        whatsapp: notifications.whatsapp !== false
+        smsAlerts: notifications.smsAlerts === true
       }
     };
 

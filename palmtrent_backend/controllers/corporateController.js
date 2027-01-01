@@ -9,8 +9,9 @@ const { recordAudit } = require('../services/auditService');
 const { finalizeUploadedFile } = require('../services/uploadFinalizationService');
 
 const corporateInvoiceService = require('../services/corporateInvoiceService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
-const isPalmtrentAdmin = (user) => user?.userType === 'admin';
+const isPalmtrentAdmin = (user) => isPlatformAdministrator(user);
 
 // Invoice JSON plus what would settle it today (early-payment discount applied).
 const withAmountDue = (invoice) => {
@@ -944,12 +945,12 @@ exports.updateInvoiceStatus = async (req, res) => {
 
     // Settling or cancelling what an account owes is a Palmtrent finance action,
     // never something the account's own managers can do.
-    if (['paid', 'cancelled'].includes(status) && req.user.userType !== 'admin') {
+    if (['paid', 'cancelled'].includes(status) && !isPlatformAdministrator(req.user)) {
       return res.status(403).json({ success: false, message: 'Only Palmtrent finance can mark invoices paid or cancelled.' });
     }
     // Moving an overdue invoice back to draft/sent would also dodge the
     // reminders and booking restriction, so every status change is finance's.
-    if (status && status !== invoice.status && req.user.userType !== 'admin') {
+    if (status && status !== invoice.status && !isPlatformAdministrator(req.user)) {
       return res.status(403).json({ success: false, message: 'Only Palmtrent finance can change invoice status.' });
     }
     if (status === 'paid' && invoice.status === 'paid') {

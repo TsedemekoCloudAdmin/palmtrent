@@ -2,6 +2,7 @@
 const mongoose = require('mongoose');
 const storageService = require('./storageService');
 const notificationService = require('./notificationService');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
 // POD Document model schema
 const podDocumentSchema = new mongoose.Schema({
@@ -517,7 +518,7 @@ class PODService {
 
   async canReadPDFUpload(user, filename) {
     if (!user) return false;
-    if (user.userType === 'admin') return true;
+    if (isPlatformAdministrator(user)) return true;
 
     const pod = await PODDocument.findOne({
       $or: [

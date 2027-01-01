@@ -33,9 +33,10 @@ const PRE_TRIP_STATUSES = ['assigned', 'en_route_pickup'];
 
 // The transporter, the assigned driver or an admin operates a shipment
 const { canOperateShipment } = require('./shipmentsController');
+const { isPlatformAdministrator } = require('../utils/platformAccess');
 
-function ownsShipment(shipment, userId, userType) {
-  return userType === 'admin' ||
+function ownsShipment(shipment, userId, isAdminUser) {
+  return isAdminUser ||
     shipment?.transporter?.toString() === userId ||
     shipment?.shipper?.toString() === userId;
 }
@@ -171,11 +172,11 @@ exports.getIncidentTypes = (req, res) => {
 
 // Shipper, transporter, assigned driver or admin may tie a report to a shipment
 async function canReportOnShipment(shipment, user) {
-  return ownsShipment(shipment, user.id, user.userType) || await canOperateShipment(shipment, user);
+  return ownsShipment(shipment, user.id, isPlatformAdministrator(user)) || await canOperateShipment(shipment, user);
 }
 
 function isBookingParty(booking, user) {
-  if (user.userType === 'admin') return true;
+  if (isPlatformAdministrator(user)) return true;
   const userId = idOf(user._id || user.id);
   return [booking?.user, booking?.shipper, booking?.transporter].filter(Boolean).some(party => idOf(party) === userId);
 }
@@ -529,7 +530,7 @@ exports.getSafetyReports = async (req, res) => {
 // feedback; `internalNotes` stay with Palmtrent. The reporter is told about every status change.
 exports.resolveSafetyReport = async (req, res) => {
   try {
-    if (req.user.userType !== 'admin') {
+    if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({ success: false, message: 'Admin access required' });
     }
     const status = req.body.status || 'resolved';
