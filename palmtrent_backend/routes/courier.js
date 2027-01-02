@@ -8,6 +8,7 @@ router.use(protect);
 // Depots
 router.get('/depots', courier.listDepots);
 router.post('/depots', courier.createDepot);
+router.patch('/depots/:id', courier.updateDepot);
 
 // Sender / shared-user facing
 router.get('/my-shipments', courier.myShipments);

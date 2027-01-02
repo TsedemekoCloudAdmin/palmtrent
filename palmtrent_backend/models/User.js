@@ -372,6 +372,13 @@ userSchema.methods.toJSON = function() {
   delete user.password;
   delete user.failedLoginAttempts;
   delete user.lockUntil;
+  // Transporters see which mandatory verification documents are still missing,
+  // so the app can send them to upload them (loaded here to avoid a require cycle)
+  const isTransporter = user.userType === 'transporter' || (user.roles || []).includes('transporter');
+  if (isTransporter) {
+    const { getMissingVerificationDocuments } = require('../services/flowControlService');
+    user.verificationMissing = getMissingVerificationDocuments(user);
+  }
   return user;
 };
 

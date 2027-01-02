@@ -160,6 +160,8 @@ const hydrateProfileForm = (user = {}) => ({
 const TrailerOwnerDashboard = () => {
   const currentUser = authAPI.getCurrentUser() || {};
   const isDriverAccount = currentUser.userType === 'driver';
+  // Mandatory verification documents the server says are still missing (transporters only)
+  const missingVerification = Array.isArray(currentUser.verificationMissing) ? currentUser.verificationMissing : [];
   const [activeTab, setActiveTab] = useState('fleet');
   const [stats, setStats] = useState({});
   const [fleet, setFleet] = useState([]);
@@ -1045,6 +1047,15 @@ const TrailerOwnerDashboard = () => {
           </div>
         </header>
 
+        {missingVerification.length > 0 && (
+          <div className="fleet-message" role="alert" style={{ background: '#fffbeb', border: '1px solid #f59e0b', color: '#92400e' }}>
+            <strong>Upload your verification documents.</strong> Palmtrent must check them before you can accept jobs.
+            Open the Palmtrent mobile app and go to Profile &gt; Upload Verification Documents. Still needed:
+            <ul style={{ margin: '0.4rem 0 0', paddingLeft: '1.2rem' }}>
+              {missingVerification.map(item => <li key={item}>{item}</li>)}
+            </ul>
+          </div>
+        )}
         {message && <div className="fleet-message">{message}</div>}
 
         <section className="fleet-stats">

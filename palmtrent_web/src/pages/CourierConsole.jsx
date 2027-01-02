@@ -34,7 +34,8 @@ const s = {
 
 export default function CourierConsole() {
   const user = authAPI.getCurrentUser() || {};
-  const isAdmin = user.userType === 'admin';
+  // Only platform administrators (not clerks) manage depots
+  const isAdmin = ['main_admin', 'admin'].includes(user.platformRole) || (user.userType === 'admin' && user.platformRole !== 'clerk');
   const [tab, setTab] = useState('desk');
   const [shipments, setShipments] = useState([]);
   const [summary, setSummary] = useState(null);
@@ -100,6 +101,7 @@ export default function CourierConsole() {
       <div style={s.header}>
         <h1 style={s.title}>PalmTrent Courier Desk</h1>
         <div>
+          {isAdmin && <a href="/admin" style={{ color: '#fff', marginRight: 16 }}>Admin portal</a>}
           <span style={{ marginRight: 16 }}>{user.fullName || user.email}</span>
           <button onClick={logout} style={{ ...s.btn, background: '#F37021' }}>Log out</button>
         </div>

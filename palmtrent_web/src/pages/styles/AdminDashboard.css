@@ -2537,3 +2537,69 @@
     grid-template-columns: 1fr;
   }
 }
+
+
+/* Pop-up messages (results and errors on every admin screen) */
+.admin-notice-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(12, 45, 72, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2000;
+  padding: 1rem;
+}
+
+.admin-notice {
+  background: #fff;
+  border-radius: 10px;
+  width: min(460px, 100%);
+  padding: 1.25rem 1.5rem;
+  box-shadow: 0 20px 45px rgba(12, 45, 72, 0.3);
+  border-top: 5px solid #0c2d48;
+}
+
+.admin-notice-problem { border-top-color: #dc2626; }
+.admin-notice-done { border-top-color: #16a34a; }
+
+.admin-notice-head {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: 0.6rem;
+}
+
+.admin-notice-head h3 {
+  margin: 0;
+  font-size: 1.05rem;
+  color: #0c2d48;
+}
+
+.admin-notice-head .icon { width: 22px; height: 22px; flex-shrink: 0; color: #0c2d48; }
+.admin-notice-problem .admin-notice-head .icon { color: #dc2626; }
+.admin-notice-done .admin-notice-head .icon { color: #16a34a; }
+
+.admin-notice-text {
+  margin: 0 0 1.1rem;
+  color: #334155;
+  font-size: 0.92rem;
+  line-height: 1.5;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.admin-notice-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.admin-notice-list {
+  margin: -0.6rem 0 1.1rem;
+  padding-left: 1.2rem;
+  color: #334155;
+  font-size: 0.9rem;
+  line-height: 1.6;
+  max-height: 45vh;
+  overflow-y: auto;
+}

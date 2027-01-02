@@ -212,28 +212,91 @@ function denyOtherDepot(res, user, shipment, side) {
 
 // ---- depots ----------------------------------------------------------------
 
+// Clerks are stored either with platformRole clerk or userType clerk
+const CLERK_MATCH = [{ platformRole: 'clerk' }, { userType: 'clerk' }];
+
 exports.listDepots = async (req, res) => {
   try {
-    const depots = await Depot.find({ isActive: true }).sort({ city: 1, name: 1 });
-    // A clerk's own depot, so the forms can fix the origin to it
-    res.json({ success: true, data: depots, myDepot: isDepotScoped(req.user) ? (idOf(req.user.depot) || null) : undefined });
+    // Admins managing depots can ask for closed ones too, with how many clerks work at each
+    const includeInactive = ['1', 'true'].includes(String(req.query?.all)) && isPlatformAdministrator(req.user);
+    const depots = await Depot.find(includeInactive ? {} : { isActive: true }).sort({ city: 1, name: 1 });
+    if (!includeInactive) {
+      // A clerk's own depot, so the forms can fix the origin to it
+      return res.json({ success: true, data: depots, myDepot: isDepotScoped(req.user) ? (idOf(req.user.depot) || null) : undefined });
+    }
+    const counts = await User.aggregate([
+      { $match: { $or: CLERK_MATCH, depot: { $ne: null } } },
+      { $group: { _id: '$depot', count: { $sum: 1 } } }
+    ]);
+    const clerksByDepot = new Map(counts.map(row => [String(row._id), row.count]));
+    const data = depots.map(depot => {
+      const plain = typeof depot.toObject === 'function' ? depot.toObject() : { ...depot };
+      return { ...plain, clerkCount: clerksByDepot.get(String(plain._id)) || 0 };
+    });
+    res.json({ success: true, data });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
 };
+
+// Only these depot fields can be set from the admin screens
+const DEPOT_FIELDS = ['name', 'code', 'city', 'address', 'phone', 'coordinates', 'isActive'];
+const pickDepotFields = (body = {}) => {
+  const out = {};
+  for (const field of DEPOT_FIELDS) {
+    if (body[field] === undefined) continue;
+    out[field] = typeof body[field] === 'string' ? body[field].trim() : body[field];
+  }
+  if (out.isActive !== undefined) out.isActive = out.isActive === true || out.isActive === 'true';
+  return out;
+};
+
+const depotSaveError = (res, error) => res.status(error.code === 11000 || error.name === 'ValidationError' ? 400 : 500).json({
+  success: false,
+  message: error.code === 11000 ? 'A depot with this code already exists' : error.message
+});
 
 exports.createDepot = async (req, res) => {
   try {
     if (!isPlatformAdministrator(req.user)) {
       return res.status(403).json({ success: false, message: 'Only admins can create depots' });
     }
-    const depot = await Depot.create({ ...req.body, createdBy: req.user.id });
+    const fields = pickDepotFields(req.body);
+    if (!fields.name || !fields.code || !fields.city) {
+      return res.status(400).json({ success: false, message: 'Name, code and city are required' });
+    }
+    const depot = await Depot.create({ ...fields, createdBy: req.user.id });
     res.status(201).json({ success: true, data: depot });
   } catch (error) {
-    res.status(error.code === 11000 ? 400 : 500).json({
-      success: false,
-      message: error.code === 11000 ? 'A depot with this code already exists' : error.message
-    });
+    depotSaveError(res, error);
+  }
+};
+
+// Edit a depot, or close/reopen it (isActive). Closed depots disappear from the
+// shipment forms; parcels already booked through them are unaffected.
+exports.updateDepot = async (req, res) => {
+  try {
+    if (!isPlatformAdministrator(req.user)) {
+      return res.status(403).json({ success: false, message: 'Only admins can change depots' });
+    }
+    const fields = pickDepotFields(req.body);
+    for (const required of ['name', 'code', 'city']) {
+      if (fields[required] !== undefined && !fields[required]) {
+        return res.status(400).json({ success: false, message: 'Name, code and city cannot be empty' });
+      }
+    }
+    const depot = await Depot.findById(req.params.id);
+    if (!depot) return res.status(404).json({ success: false, message: 'Depot not found' });
+    Object.assign(depot, fields);
+    await depot.save();
+    let warning;
+    if (fields.isActive === false) {
+      const clerks = await User.countDocuments({ $or: CLERK_MATCH, depot: depot._id });
+      if (clerks) warning = `Depot closed. ${clerks} clerk(s) are still assigned to it; move them to another depot under Users.`;
+    }
+    res.json({ success: true, data: depot, message: warning || 'Depot saved', warning });
+  } catch (error) {
+    depotSaveError(res, error);
   }
 };
 

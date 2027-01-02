@@ -172,6 +172,8 @@ const AdminDashboard = () => {
         return <CorporateInvoicesView />;
       case 'rentals':
         return <RentalsView />;
+      case 'depots':
+        return <DepotsView />;
       case 'monetization':
         return <MonetizationView />;
       case 'insurance':
@@ -271,6 +273,13 @@ const AdminDashboard = () => {
             active={activeTab === 'rentals'}
             sidebarOpen={sidebarOpen}
             onClick={() => handleNavClick('rentals')}
+          />
+          <NavItem
+            icon={<MapPin />}
+            label="Depots"
+            active={activeTab === 'depots'}
+            sidebarOpen={sidebarOpen}
+            onClick={() => handleNavClick('depots')}
           />
           <NavItem
             icon={<DollarSign />}
@@ -964,12 +973,7 @@ const UsersView = ({ setActiveTab, setJobsUserFilter, verificationMode = false, 
       </div>
 
       <div className="admin-content">
-        {userMessage && (
-          <div className="integration-message">
-            <AlertCircle className="icon" />
-            <span>{userMessage}</span>
-          </div>
-        )}
+        <AdminNotice message={userMessage} onClose={() => setUserMessage('')} />
         {/* Filters */}
         <div className="filters-bar">
           <div className="search-box">
@@ -1635,12 +1639,7 @@ const VehicleVerificationView = ({ onVerificationChanged }) => {
       </div>
 
       <div className="admin-content">
-        {message && (
-          <div className="integration-message">
-            <AlertCircle className="icon" />
-            <span>{message}</span>
-          </div>
-        )}
+        <AdminNotice message={message} onClose={() => setMessage('')} />
 
         <div className="filters-bar">
           <div className="search-box">
@@ -2219,7 +2218,7 @@ const RentalsView = () => {
       </div>
 
       <div className="admin-content">
-        {message && <div className="integration-message">{message}</div>}
+        <AdminNotice message={message} onClose={() => setMessage('')} />
         <div className="stats-grid stats-grid-4">
           <StatCard title="Rental Value" value={`$${totalValue.toLocaleString()}`} icon={<DollarSign className="icon" />} color="success" />
           <StatCard title="Pending Ops" value={pendingCount} icon={<Clock className="icon" />} color="accent" />
@@ -2524,12 +2523,7 @@ const PaymentsView = () => {
       </div>
 
       <div className="admin-content">
-        {paymentMessage && (
-          <div className="integration-message">
-            <AlertCircle className="icon" />
-            <span>{paymentMessage}</span>
-          </div>
-        )}
+        <AdminNotice message={paymentMessage} onClose={() => setPaymentMessage('')} />
         {/* Payment Stats */}
         <div className="stats-grid stats-grid-4">
           <StatCard title="Total Revenue" value={`$${totalRevenue.toLocaleString()}`} icon={<DollarSign className="icon" />} color="success" />
@@ -2905,12 +2899,7 @@ const CorporateInvoicesView = () => {
       </div>
 
       <div className="admin-content">
-        {message && (
-          <div className="integration-message">
-            <AlertCircle className="icon" />
-            <span>{message}</span>
-          </div>
-        )}
+        <AdminNotice message={message} onClose={() => setMessage('')} />
 
         <div className="stats-grid stats-grid-4">
           <StatCard title="Outstanding" value={`$${outstandingTotal.toLocaleString(undefined, { maximumFractionDigits: 2 })}`} icon={<DollarSign className="icon" />} color="accent" />
@@ -3306,12 +3295,7 @@ const DisputesView = ({ onDisputesChanged }) => {
       </div>
 
       <div className="admin-content">
-        {disputeMessage && (
-          <div className="integration-message">
-            <AlertCircle className="icon" />
-            <span>{disputeMessage}</span>
-          </div>
-        )}
+        <AdminNotice message={disputeMessage} onClose={() => setDisputeMessage('')} />
         {/* Disputes Stats */}
         <div className="stats-grid stats-grid-4">
           <StatCard title="Open" value={disputes.filter(d => d.status === 'open').length} icon={<AlertCircle className="icon" />} color="error" />
@@ -3968,12 +3952,7 @@ const MonetizationView = () => {
       </div>
 
       <div className="admin-content">
-        {monetizationMessage && (
-          <div className="integration-message">
-            <AlertCircle className="icon" />
-            <span>{monetizationMessage}</span>
-          </div>
-        )}
+        <AdminNotice message={monetizationMessage} onClose={() => setMonetizationMessage('')} />
         <div className="stats-grid stats-grid-4">
           <StatCard title="Platform Fees" value={`$${Number(ledgerTotals.credit_platform_fee || 0).toLocaleString()}`} icon={<DollarSign className="icon" />} color="success" />
           <StatCard title="Commissions" value={`$${Number(ledgerTotals.credit_commission || 0).toLocaleString()}`} icon={<TrendingUp className="icon" />} color="primary" />
@@ -4730,7 +4709,7 @@ const InsuranceView = () => {
       </div>
 
       <div className="admin-content">
-        {message && <div className="alert-info">{message}</div>}
+        <AdminNotice message={message} onClose={() => setMessage('')} />
         <div className="data-table-container">
           <table className="data-table">
             <thead><tr><th>Provider</th><th>Products</th><th>Rates</th><th>Commission</th><th>Claims</th><th>Status</th><th>Actions</th></tr></thead>
@@ -4960,7 +4939,7 @@ const InsuranceClaimsPanel = () => {
         <button className="btn-secondary" onClick={loadClaims}><RefreshCw className="icon" /> Refresh</button>
       </div>
       <p className="page-subtitle">Palmtrent reviews claims and sends approved ones to the insurer. The insurer decides and pays the claimant; record what the insurer reports here.</p>
-      {message && <div className="alert-info">{message}</div>}
+      <AdminNotice message={message} onClose={() => setMessage('')} />
       <table className="data-table">
         <thead><tr><th>Claim</th><th>Booking</th><th>Claimant</th><th>Insurer</th><th>Claimed</th><th>Status</th><th>Insurer status</th><th>Actions</th></tr></thead>
         <tbody>
@@ -4993,7 +4972,6 @@ const InsuranceClaimsPanel = () => {
               <button className="modal-close" onClick={() => setSelected(null)}><XCircle className="icon" /></button>
             </div>
             <div className="modal-body">
-              {message && <div className="alert-info">{message}</div>}
               <div className="detail-grid">
                 <div><span>Claimant</span><strong>{selected.claimant?.name || '-'} ({selected.claimant?.role})</strong></div>
                 <div><span>Booking</span><strong>{selected.booking?.bookingReference || '-'}</strong></div>
@@ -5322,7 +5300,7 @@ const EmergencyView = () => {
       </div>
 
       <div className="admin-content">
-        {message && <div className="integration-message"><AlertCircle className="icon" /><span>{message}</span></div>}
+        <AdminNotice message={message} onClose={() => setMessage('')} />
 
         <div className="stats-grid">
           <StatCard title="Active SOS" value={activeCount} icon={<AlertCircle className="icon" />} color="error" />
@@ -5499,6 +5477,235 @@ const SafetyIncidentPhoto = ({ url }) => {
   );
 };
 
+// ============ Depots View ============
+const EMPTY_DEPOT_FORM = { name: '', code: '', city: '', address: '', phone: '', latitude: '', longitude: '' };
+
+const depotFormFrom = (depot) => ({
+  name: depot.name || '',
+  code: depot.code || '',
+  city: depot.city || '',
+  address: depot.address || '',
+  phone: depot.phone || '',
+  latitude: depot.coordinates?.latitude ?? '',
+  longitude: depot.coordinates?.longitude ?? ''
+});
+
+const DepotsView = () => {
+  const [depots, setDepots] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState('');
+  const [editing, setEditing] = useState(null); // null = closed, 'new' or a depot
+  const [form, setForm] = useState(EMPTY_DEPOT_FORM);
+  const [saving, setSaving] = useState(false);
+  const [showClosed, setShowClosed] = useState(false);
+
+  const loadDepots = useCallback(async () => {
+    setLoading(true);
+    try {
+      const response = await courierAPI.getAllDepots();
+      setDepots(response.data || []);
+    } catch (error) {
+      setMessage(error.message || 'Unable to load depots.');
+      setDepots([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadDepots();
+  }, [loadDepots]);
+
+  const openForm = (depot) => {
+    setEditing(depot || 'new');
+    setForm(depot ? depotFormFrom(depot) : EMPTY_DEPOT_FORM);
+  };
+
+  const setField = (key, value) => setForm(prev => ({ ...prev, [key]: value }));
+
+  const saveDepot = async () => {
+    if (!form.name.trim() || !form.code.trim() || !form.city.trim()) {
+      setMessage('Name, code and city are required.');
+      return;
+    }
+    const latitude = form.latitude === '' ? null : Number(form.latitude);
+    const longitude = form.longitude === '' ? null : Number(form.longitude);
+    if ((latitude === null) !== (longitude === null) || [latitude, longitude].some(value => value !== null && !Number.isFinite(value))) {
+      setMessage('Enter both latitude and longitude as numbers, or leave both empty.');
+      return;
+    }
+    const payload = {
+      name: form.name,
+      code: form.code,
+      city: form.city,
+      address: form.address,
+      phone: form.phone,
+      ...(latitude !== null ? { coordinates: { latitude, longitude } } : {})
+    };
+    setSaving(true);
+    try {
+      if (editing === 'new') {
+        await courierAPI.createDepot(payload);
+        setMessage(`Depot ${payload.name} added.`);
+      } else {
+        await courierAPI.updateDepot(editing._id, payload);
+        setMessage(`Depot ${payload.name} saved.`);
+      }
+      setEditing(null);
+      await loadDepots();
+    } catch (error) {
+      setMessage(error.message || 'Unable to save the depot.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const setDepotOpen = async (depot, isActive) => {
+    const question = isActive
+      ? `Reopen ${depot.name}? It will appear again when clerks book parcels.`
+      : `Close ${depot.name}? It will no longer appear when booking parcels. Parcels already booked through it are not affected.`;
+    if (!window.confirm(question)) return;
+    try {
+      const response = await courierAPI.updateDepot(depot._id, { isActive });
+      setMessage(response.warning || (isActive ? `${depot.name} reopened.` : `${depot.name} closed.`));
+      await loadDepots();
+    } catch (error) {
+      setMessage(error.message || 'Unable to update the depot.');
+    }
+  };
+
+  const openCount = depots.filter(depot => depot.isActive !== false).length;
+  const shown = showClosed ? depots : depots.filter(depot => depot.isActive !== false);
+
+  return (
+    <>
+      <div className="admin-topbar">
+        <div className="topbar-content">
+          <div className="topbar-left">
+            <h1 className="page-title">Depots</h1>
+            <p className="page-subtitle">{openCount} open depot(s) where clerks book in and release bus parcels</p>
+          </div>
+          <div className="topbar-right">
+            <button className="btn-secondary" onClick={loadDepots} disabled={loading}>
+              <RefreshCw className="icon" /> Refresh
+            </button>
+            <button className="btn-secondary" onClick={() => window.open('/courier', '_blank', 'noopener')}>
+              <Package className="icon" /> Open Courier Desk
+            </button>
+            <button className="btn-primary" onClick={() => openForm(null)}>
+              <MapPin className="icon" /> Add Depot
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="admin-content">
+        <AdminNotice message={message} onClose={() => setMessage('')} />
+
+        <div className="settings-section">
+          <div className="settings-section-header">
+            <div>
+              <h3>All Depots</h3>
+              <p>Assign clerks to a depot under Users (Platform Access: Clerk). A clerk only sees parcels leaving from or arriving at their depot.</p>
+            </div>
+            <label className="checkbox-row">
+              <input type="checkbox" checked={showClosed} onChange={(event) => setShowClosed(event.target.checked)} />
+              <span>Show closed depots</span>
+            </label>
+          </div>
+          <div className="data-table-container">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Code</th>
+                  <th>Name</th>
+                  <th>City</th>
+                  <th>Address</th>
+                  <th>Phone</th>
+                  <th>Clerks</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map(depot => (
+                  <tr key={depot._id}>
+                    <td><span className="booking-ref">{depot.code}</span></td>
+                    <td>{depot.name}</td>
+                    <td>{depot.city}</td>
+                    <td>{depot.address || '-'}</td>
+                    <td>{depot.phone || '-'}</td>
+                    <td>{depot.clerkCount || 0}</td>
+                    <td>
+                      <span className={`status-badge status-${depot.isActive === false ? 'suspended' : 'active'}`}>
+                        {depot.isActive === false ? 'closed' : 'open'}
+                      </span>
+                    </td>
+                    <td>
+                      <div className="table-actions">
+                        <button className="action-btn" title="Edit depot" onClick={() => openForm(depot)}><Edit className="icon" /></button>
+                        {depot.isActive === false ? (
+                          <button className="action-btn success" title="Reopen depot" onClick={() => setDepotOpen(depot, true)}><CheckCircle className="icon" /></button>
+                        ) : (
+                          <button className="action-btn danger" title="Close depot" onClick={() => setDepotOpen(depot, false)}><Ban className="icon" /></button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {shown.length === 0 && (
+                  <tr><td colSpan="8">{loading ? 'Loading...' : 'No depots yet. Use Add Depot to create the first one.'}</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {editing && (
+        <div className="modal-overlay" onClick={() => setEditing(null)}>
+          <div className="modal-content user-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-header">
+              <h2>{editing === 'new' ? 'Add Depot' : `Edit ${editing.name}`}</h2>
+              <button className="modal-close" onClick={() => setEditing(null)}><XCircle className="icon" /></button>
+            </div>
+            <div className="modal-body">
+              <div className="settings-form compact-form">
+                <label>Depot Name *</label>
+                <input value={form.name} placeholder="Harare Roadport" onChange={(event) => setField('name', event.target.value)} />
+
+                <label>Code *</label>
+                <input value={form.code} placeholder="HRE01" onChange={(event) => setField('code', event.target.value.toUpperCase())} />
+                <small>Short and unique. It is printed on parcel labels.</small>
+
+                <label>City *</label>
+                <input value={form.city} onChange={(event) => setField('city', event.target.value)} />
+
+                <label>Address</label>
+                <input value={form.address} onChange={(event) => setField('address', event.target.value)} />
+
+                <label>Phone</label>
+                <input value={form.phone} placeholder="+263..." onChange={(event) => setField('phone', event.target.value)} />
+
+                <label>Latitude and Longitude</label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input value={form.latitude} placeholder="-17.8292" onChange={(event) => setField('latitude', event.target.value)} />
+                  <input value={form.longitude} placeholder="31.0522" onChange={(event) => setField('longitude', event.target.value)} />
+                </div>
+                <small>Optional. Used as the pickup point when a parcel is delivered on from this depot. In Google Maps, right-click the depot and click the numbers to copy them.</small>
+              </div>
+            </div>
+            <div className="modal-actions">
+              <button className="btn-secondary" onClick={() => setEditing(null)}>Cancel</button>
+              <button className="btn-primary" onClick={saveDepot} disabled={saving}>{saving ? 'Saving...' : 'Save Depot'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};
+
 const SafetyReportsView = () => {
   const [reports, setReports] = useState([]);
   const [types, setTypes] = useState([]);
@@ -5603,7 +5810,7 @@ const SafetyReportsView = () => {
       </div>
 
       <div className="admin-content">
-        {message && <div className="integration-message"><AlertCircle className="icon" /><span>{message}</span></div>}
+        <AdminNotice message={message} onClose={() => setMessage('')} />
 
         <div className="stats-grid">
           <StatCard title="Open Reports" value={summary.open} icon={<Shield className="icon" />} color="primary" />
@@ -5844,7 +6051,7 @@ const SupportView = () => {
       </div>
 
       <div className="admin-content">
-        {message && <div className="integration-message">{message}</div>}
+        <AdminNotice message={message} onClose={() => setMessage('')} />
 
         <div className="stats-grid stats-grid-4">
           <StatCard title="Open" value={tickets.filter(ticket => ticket.status === 'open').length} icon={<MessageSquare className="icon" />} color="error" />
@@ -6161,7 +6368,7 @@ const PricingSettings = () => {
           Platform fees per payment method and the transporter commission are set in
           Monetization &gt; Commission Rules. Changes here apply to new quotes and bookings.
         </p>
-        {message && <p>{message}</p>}
+        <AdminNotice message={message} onClose={() => setMessage('')} />
       </div>
       {PRICING_SECTIONS.map(section => (
         <div className="settings-section" key={section.title}>
@@ -6274,7 +6481,7 @@ const CrossBorderDestinationFees = () => {
     <div className="settings-section">
       <h3>Cross-border fees by destination (USD)</h3>
       <p>Charged on cross-border bookings to each country. The border, documentation, customs and transit fees are platform revenue; the Yellow Card premium goes to the insurer.</p>
-      {message && <p>{message}</p>}
+      <AdminNotice message={message} onClose={() => setMessage('')} />
       {destinations.length === 0 && <p>No destinations yet.</p>}
       <button className="btn-secondary" onClick={seedDefaults} disabled={savingCode === 'seed'}>
         {savingCode === 'seed' ? 'Adding...' : 'Add default destinations'}
@@ -6542,12 +6749,7 @@ const SettingsView = () => {
 
       <div className="admin-content">
         <div className="settings-sections">
-          {integrationMessage && (
-            <div className="integration-message">
-              <AlertCircle className="icon" />
-              <span>{integrationMessage}</span>
-            </div>
-          )}
+          <AdminNotice message={integrationMessage} onClose={() => setIntegrationMessage('')} />
 
           <div className="settings-tabs">
             {[
@@ -6768,6 +6970,74 @@ const NavItem = ({ icon, label, active, badge, sidebarOpen, onClick }) => (
     )}
   </button>
 );
+
+// ============ Pop-up messages ============
+// Every admin screen shows its results and errors in this pop-up, so they are
+// seen even when the page is scrolled. Problems stay until OK is clicked;
+// confirmations close by themselves after a few seconds.
+const NOTICE_PROBLEM = /\b(unable|cannot|can't|could not|couldn't|failed|fail|error|missing|required|invalid|denied|not allowed|not found|no longer|must|choose|enter|add feedback|please|too (short|long|many)|already exists|expired|forbidden|only admins|not permitted|needs attention|not configured)\b/i;
+const NOTICE_DONE = /\b(saved|created|added|approved|rejected|sent|reopened|closed|marked|recorded|deleted|removed|updated|notified|assigned|resolved|suspended|reactivated|refunded|released|copied|exported|done|success|successfully|verified|cancelled|dismissed|escalated|submitted|paid|issued|checked|ready|confirmed|extended|enabled|disabled|started)\b/i;
+
+const noticeToneOf = (text) => {
+  if (NOTICE_PROBLEM.test(text)) return 'problem';
+  if (NOTICE_DONE.test(text)) return 'done';
+  return 'info';
+};
+
+const NOTICE_TITLES = { problem: 'Action needed', done: 'Done', info: 'Notice' };
+
+const AdminNotice = ({ message, onClose }) => {
+  const text = typeof message === 'string' ? message : (message?.message || '');
+  const tone = text ? noticeToneOf(text) : 'info';
+  // Screens pass a new onClose on every render; keep the latest without restarting the timer
+  const closeRef = React.useRef(onClose);
+  closeRef.current = onClose;
+
+  useEffect(() => {
+    if (!text) return undefined;
+    const close = () => closeRef.current();
+    const onKey = (event) => { if (event.key === 'Escape' || event.key === 'Enter') close(); };
+    window.addEventListener('keydown', onKey);
+    // Short confirmations close by themselves; longer ones may say something to act on
+    const timer = tone === 'done' && text.length <= 60 ? setTimeout(close, 5000) : null;
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (timer) clearTimeout(timer);
+    };
+  }, [text, tone]);
+
+  if (!text) return null;
+  // "Cannot approve: missing A, B, C" reads better as a list
+  const missingMatch = text.match(/^(.*?\bmissing)\s+(.+?)\.?$/i);
+  const missingItems = missingMatch ? missingMatch[2].split(/,\s+/).filter(Boolean) : [];
+  const missingList = missingItems.length > 1
+    ? { intro: `${missingMatch[1].replace(/^Cannot approve:\s*/i, 'This cannot be approved yet. It is ')}:`, items: missingItems }
+    : null;
+  const Icon = tone === 'problem' ? AlertCircle : tone === 'done' ? CheckCircle : MessageSquare;
+  return (
+    <div className="admin-notice-overlay" onClick={onClose}>
+      <div className={`admin-notice admin-notice-${tone}`} role={tone === 'problem' ? 'alertdialog' : 'status'} aria-live="assertive" onClick={(event) => event.stopPropagation()}>
+        <div className="admin-notice-head">
+          <Icon className="icon" />
+          <h3>{NOTICE_TITLES[tone]}</h3>
+        </div>
+        {missingList ? (
+          <>
+            <p className="admin-notice-text">{missingList.intro}</p>
+            <ul className="admin-notice-list">
+              {missingList.items.map(item => <li key={item}>{item}</li>)}
+            </ul>
+          </>
+        ) : (
+          <p className="admin-notice-text">{text}</p>
+        )}
+        <div className="admin-notice-actions">
+          <button className="btn-primary" onClick={onClose} autoFocus>OK</button>
+        </div>
+      </div>
+    </div>
+  );
+};
 
 const StatCard = ({ title, value, change, icon, color, alert }) => {
   const colorClass = `stat-card-${color}`;

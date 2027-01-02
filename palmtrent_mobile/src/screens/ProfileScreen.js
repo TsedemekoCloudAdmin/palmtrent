@@ -19,6 +19,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import useAuth from '../hook/useAuth';
 import apiService from '../services/apiService';
+import { missingVerificationDocuments } from '../utils/transporterVerification';
 
 const normalizeZimbabwePhone = (phone = '') => {
   const digits = String(phone || '').replace(/\D/g, '');
@@ -836,10 +837,11 @@ const ProfileScreen = ({ navigation }) => {
                 onPress={() => setShowSubscriptionModal(true)}
               />
               {user?.userType === 'transporter'
-                && !(user?.isVerified || ['approved', 'verified', 'pending'].includes(user?.verification?.status)) && (
+                && (missingVerificationDocuments(user).length > 0
+                  || !(user?.isVerified || ['approved', 'verified', 'pending'].includes(user?.verification?.status))) && (
                 <ActionItem
                   icon="verified-user"
-                  label="Complete Verification"
+                  label={missingVerificationDocuments(user).length > 0 ? 'Upload Verification Documents' : 'Complete Verification'}
                   onPress={() => navigation.navigate('TransporterVerification')}
                 />
               )}

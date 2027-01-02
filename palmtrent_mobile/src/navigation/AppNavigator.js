@@ -1,8 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, StyleSheet, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createStackNavigator } from '@react-navigation/stack';
 import useAuth from '../hook/useAuth';
+import { navigationRef } from '../services/notificationRouting';
+import {
+  isVerificationApproved,
+  missingVerificationDocuments,
+  mustUploadVerificationDocuments
+} from '../utils/transporterVerification';
 
 // Import tab navigators
 import ShipperTabs from './ShipperTabs';
@@ -107,7 +113,14 @@ const AppNavigator = () => {
     const resolveInitialRoute = async () => {
       const showSubscriptionPrompt = await AsyncStorage.getItem(POST_REGISTRATION_SUBSCRIPTION_KEY);
       if (mounted) {
-        setInitialRouteName(showSubscriptionPrompt === 'true' ? 'SubscriptionOnboarding' : 'MainTabs');
+        // Transporters upload their verification documents before anything else,
+        // straight after sign-up and at each sign-in until they are all in.
+        // The subscription prompt follows from the verification screen.
+        setInitialRouteName(
+          mustUploadVerificationDocuments(user)
+            ? 'TransporterVerification'
+            : showSubscriptionPrompt === 'true' ? 'SubscriptionOnboarding' : 'MainTabs'
+        );
       }
     };
 
@@ -117,6 +130,30 @@ const AppNavigator = () => {
       mounted = false;
     };
   }, [user?._id]);
+
+  // Already approved but a mandatory document is now missing (added after they
+  // joined, or expired): remind them once each time they sign in or open the app.
+  useEffect(() => {
+    if (!initialRouteName || !user || !isVerificationApproved(user)) return undefined;
+    const missing = missingVerificationDocuments(user);
+    if (!missing.length) return undefined;
+    const timer = setTimeout(() => {
+      Alert.alert(
+        'Upload your documents',
+        `Palmtrent needs these on your account:\n\n• ${missing.join('\n• ')}\n\nUpload them now so you can keep taking jobs.`,
+        [
+          { text: 'Later', style: 'cancel' },
+          {
+            text: 'Upload now',
+            onPress: () => {
+              if (navigationRef.isReady()) navigationRef.navigate('TransporterVerification');
+            }
+          }
+        ]
+      );
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [initialRouteName, user?._id]);
 
   if (!initialRouteName) {
     return (

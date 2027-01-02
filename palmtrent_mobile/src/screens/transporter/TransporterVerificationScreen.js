@@ -17,6 +17,9 @@ import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
 import apiService from '../../services/apiService';
 import useAuth from '../../hook/useAuth';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { POST_REGISTRATION_SUBSCRIPTION_KEY } from '../SubscriptionOnboardingScreen';
+import { missingVerificationDocuments } from '../../utils/transporterVerification';
 
 const STEPS = [
   { id: 1, title: 'Personal Info', icon: 'person' },
@@ -49,6 +52,22 @@ const TransporterVerificationScreen = ({ navigation }) => {
   const [currentStep, setCurrentStep] = useState(1);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const missingDocuments = missingVerificationDocuments(user);
+
+  // Leave the screen: straight after sign-up the subscription step comes next;
+  // when this screen opened the app there is nothing to go back to.
+  const continueToApp = async () => {
+    const showSubscriptionPrompt = await AsyncStorage.getItem(POST_REGISTRATION_SUBSCRIPTION_KEY);
+    navigation.reset({
+      index: 0,
+      routes: [{ name: showSubscriptionPrompt === 'true' ? 'SubscriptionOnboarding' : 'MainTabs' }]
+    });
+  };
+
+  const leaveScreen = () => {
+    if (navigation.canGoBack()) navigation.goBack();
+    else continueToApp();
+  };
 
   const [formData, setFormData] = useState({
     // Personal Info
@@ -220,17 +239,17 @@ const TransporterVerificationScreen = ({ navigation }) => {
     if (currentStep > 1) {
       setCurrentStep(prev => prev - 1);
     } else {
-      navigation.goBack();
+      leaveScreen();
     }
   };
 
   const handleSkipForNow = () => {
     Alert.alert(
       'Skip verification?',
-      'You can complete verification later from your profile. Some features stay locked until you are verified.',
+      'You cannot accept jobs until your documents are uploaded and approved. We will bring you back here each time you sign in until they are uploaded. You can also upload them from your profile.',
       [
         { text: 'Keep going', style: 'cancel' },
-        { text: 'Skip for now', onPress: () => navigation.navigate('MainTabs', { screen: 'Home' }) }
+        { text: 'Skip for now', onPress: leaveScreen }
       ]
     );
   };
@@ -346,7 +365,7 @@ const TransporterVerificationScreen = ({ navigation }) => {
           'Verification Submitted',
           'Your verification documents have been submitted. We will review them within 24-48 hours.',
           [
-            { text: 'OK', onPress: () => navigation.navigate('MainTabs', { screen: 'Home' }) }
+            { text: 'OK', onPress: continueToApp }
           ]
         );
       } else {
@@ -805,6 +824,20 @@ const TransporterVerificationScreen = ({ navigation }) => {
 
       {/* Content */}
       <ScrollView style={styles.scrollView} showsVerticalScrollIndicator={false}>
+        {currentStep === 1 && missingDocuments.length > 0 && (
+          <View style={styles.requiredCard}>
+            <View style={styles.requiredCardHeader}>
+              <MaterialIcons name="assignment-late" size={22} color="#b45309" />
+              <Text style={styles.requiredCardTitle}>Upload your documents first</Text>
+            </View>
+            <Text style={styles.requiredCardText}>
+              Palmtrent must check these before you can accept jobs. Go through the steps below to add them:
+            </Text>
+            {missingDocuments.map(item => (
+              <Text key={item} style={styles.requiredCardItem}>• {item}</Text>
+            ))}
+          </View>
+        )}
         {currentStep === 1 && renderStep1()}
         {currentStep === 2 && renderStep2()}
         {currentStep === 3 && renderStep3()}
@@ -848,6 +881,37 @@ const TransporterVerificationScreen = ({ navigation }) => {
 };
 
 const styles = StyleSheet.create({
+  requiredCard: {
+    margin: 16,
+    marginBottom: 0,
+    padding: 14,
+    borderRadius: 12,
+    backgroundColor: '#fffbeb',
+    borderWidth: 1,
+    borderColor: '#f59e0b'
+  },
+  requiredCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 6
+  },
+  requiredCardTitle: {
+    marginLeft: 8,
+    fontSize: 15,
+    fontWeight: '800',
+    color: '#92400e'
+  },
+  requiredCardText: {
+    fontSize: 13,
+    color: '#78350f',
+    marginBottom: 6,
+    lineHeight: 18
+  },
+  requiredCardItem: {
+    fontSize: 13,
+    color: '#78350f',
+    lineHeight: 20
+  },
   container: {
     flex: 1,
     backgroundColor: '#f9fafb',

@@ -15,6 +15,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
 import useAuth from '../hook/useAuth';
 import apiService from '../services/apiService';
+import { missingVerificationDocuments } from '../utils/transporterVerification';
 
 const { width } = Dimensions.get('window');
 
@@ -49,7 +50,9 @@ const AvailableJobsScreen = ({ navigation, onNavigate }) => {
   const transporterVerified = isUserVerifiedForJobs(user);
   const hasActiveSubscription = isUsableSubscription(subscription);
   const accessBlocker = !transporterVerified
-    ? 'Your transporter verification must be approved before you can accept jobs.'
+    ? (missingVerificationDocuments(user).length
+      ? 'Upload your verification documents. Palmtrent must approve them before you can accept jobs.'
+      : 'Your transporter verification must be approved before you can accept jobs.')
     : subscriptionLoading
       ? 'Checking your subscription before accepting jobs.'
       : !hasActiveSubscription
@@ -57,7 +60,9 @@ const AvailableJobsScreen = ({ navigation, onNavigate }) => {
         : '';
   // Where the user goes to clear the blocker (verification submission or a
   // subscription plan). A submitted verification awaiting review has no action.
-  const verificationPending = ['pending', 'submitted', 'under_review'].includes(user?.verification?.status);
+  // New accounts start as "pending" with nothing uploaded, so missing documents win
+  const documentsMissing = missingVerificationDocuments(user).length > 0;
+  const verificationPending = !documentsMissing && ['pending', 'submitted', 'under_review'].includes(user?.verification?.status);
   const accessAction = !transporterVerified
     ? (verificationPending ? null : { screen: 'TransporterVerification', label: 'Submit verification documents' })
     : (!subscriptionLoading && !hasActiveSubscription)

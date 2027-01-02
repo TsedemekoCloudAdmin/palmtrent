@@ -1105,6 +1105,9 @@ export const notificationsAPI = {
 export const courierAPI = {
   getDepots: () => apiFetch('/courier/depots'),
   createDepot: (data) => apiFetch('/courier/depots', { method: 'POST', body: JSON.stringify(data) }),
+  // Admin: every depot, closed ones included, with the number of clerks at each
+  getAllDepots: () => apiFetch('/courier/depots?all=1'),
+  updateDepot: (id, data) => apiFetch(`/courier/depots/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   quote: (data) => apiFetch('/courier/quote', { method: 'POST', body: JSON.stringify(data) }),
   listShipments: (params = {}) => {
     const q = new URLSearchParams(params).toString();
